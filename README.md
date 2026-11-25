@@ -257,6 +257,62 @@ Save after a completed step and call `zero_grad()` before the next forward and b
 
 `SafeWriter.add(name, typed_tensor)` stores logical tensor values. `SafeWriter.save(path, metadata=...)` replaces the destination with a complete safetensors file. `SafeArchive(path)` reads only the header until `load[dtype](name, device=...)` materializes an entry. Both support the 13 concrete `TypedTensor` dtypes. `load_state_dict(model, archive)` loads model state from an archive, checks dtype and shape, and updates existing handles. Use `strict=False` for partial weights. `FileTensor[dtype](path, shape, offset=...)` opens a read-only little-endian byte region. Call `materialize()` to read it into a tensor on CPU or pass `device=gpu` for upload.
 
+## ONNX inference
+
+`OnnxRunner(path)` loads a standard-domain FP32 inference graph. Supply
+named tensors to `run` and look up the returned outputs by name. Each run
+binds symbolic input dimensions from the supplied tensors. Initializers
+can use embedded FP32 fields or a byte range in a sibling file.
+
+```mojo
+from mojograd import OnnxRunner, Tensor
+
+def main() raises:
+    var model = OnnxRunner("model.onnx")
+    var inputs = Dict[String, Tensor]()
+    inputs["features"] = Tensor([0.5, -1.0, 2.0], [1, 3])
+    print(model.run(inputs)["logits"].values())
+```
+
+The runner accepts opset 13 or newer for `Gemm`, `MatMul`, `Add`, `Sub`,
+`Mul`, `Div`, `Exp`, `Relu`, `Sigmoid`, `Tanh`, `Softmax` and `Identity`.
+Pass `device=gpu` to place the initializer tensors and supply feeds on
+that context.
+
+## GGUF inference
+
+`GGUFArchive(path)` indexes a little-endian GGUF v2 or v3 file. For a split
+archive, pass the first numbered file. Use `shape`, `dtype`, `ggml_type`,
+`scalar` and `array` to inspect metadata, then call `load[dtype](name)` to
+materialize a weight. The archive supports eight native GGML dtypes and
+Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS, MXFP4 and Q1_0.
+Dequantization runs on the host before optional upload.
+
+```mojo
+from mojograd import GGUFArchive, GGUFTokenizer, GGUFTransformer
+
+def main() raises:
+    var archive = GGUFArchive("model.gguf")
+    var tokenizer = GGUFTokenizer(archive)
+    var model = GGUFTransformer(archive, max_context=256)
+    var ids = tokenizer.encode("Hello")
+    var logits = model.prefill(ids)
+    var next_token = Int(logits.as_typed().argmax().item())
+    if not tokenizer.is_end(next_token):
+        print(model.decode(next_token).shape())
+```
+
+The tokenizer handles ASCII ordinary text and literal special tokens.
+`decode_bytes` returns the original byte sequence, including partial UTF-8.
+The caller can use `bos_id` to prepend a beginning-of-sequence token when the
+model expects one. Dense Llama, Qwen2 and Qwen3 inference accepts one token
+sequence at a time. `prefill` replaces the cache and `decode` appends one
+token. Both return the last position's FP32 logits. Loaded weights and
+cached keys and values use dense FP32 storage, with FP16 rounding at load
+and cache boundaries by default. Use `half_weights=False` to preserve
+weight precision during loading. See the inventory for verified formats
+and model variants. [Behavior inventory](docs/tinygrad-inventory.md)
+
 ## Reductions and scans
 
 `Tensor` provides `sum`, `prod`, `mean`, `min`, `max`, `variance`, `std`, and `logsumexp`. Pass one axis, use `axes=[...]` for multiple axes, or omit axes to reduce the whole tensor. Negative axes count from the end. With `keepdim=True`, reduced dimensions have length one. Call `backward(gradient)` to seed a tracked output with a tensor of the same shape and placement.

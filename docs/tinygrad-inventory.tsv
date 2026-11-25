@@ -349,16 +349,18 @@ nn.state.get_parameters	api	15	tinygrad/nn/state.py:167::get_parameters	-	per op
 nn.state.load_state_dict	api	15	tinygrad/nn/state.py:181::load_state_dict	test/backend/test_nn.py::TestNN.test_load_state_dict	per operation	per backend	load_state_dict	-	open	open	-
 nn.state.zip_extract	api	15	tinygrad/nn/state.py:221::zip_extract	-	per operation	per backend	-	-	open	open	-
 nn.state.tar_extract	api	15	tinygrad/nn/state.py:241::tar_extract	-	per operation	per backend	-	-	open	open	-
-nn.state.torch_load	api	15	tinygrad/nn/state.py:260::torch_load	-	per operation	per backend	-	-	open	open	-
-nn.onnx.OnnxRunner	api	21	tinygrad/nn/onnx.py:368::OnnxRunner	-	per operation	per backend	-	-	open	open	-
+nn.state.torch_load	api	15	tinygrad/nn/state.py:260::torch_load	test/unit/test_disk_tensor.py::TestTorchLoad.test_shared_storage	per operation	per backend	-	-	open	open	-
+nn.onnx.OnnxRunner	api	21	tinygrad/nn/onnx.py:368::OnnxRunner	test/external/external_test_onnx_runner.py::TestOnnxRunner.test_external_data_loading	per operation	per backend	OnnxRunner (selected FP32 inference ops)	-	open	open	-
 nn.onnx.OnnxPBParser	api	21	tinygrad/nn/onnx.py:120::OnnxPBParser	-	per operation	per backend	-	-	open	open	-
 nn.onnx.get_onnx_ops	api	21	tinygrad/nn/onnx.py:476::get_onnx_ops	-	per operation	per backend	-	-	open	open	-
-llm.gguf.gguf_load	api	21	tinygrad/llm/gguf.py:157::gguf_load	test/unit/test_gguf.py::TestGGUF.test_multi_part_load	per operation	per backend	-	-	open	open	-
-llm.gguf.ggml_data_to_tensor	api	21	tinygrad/llm/gguf.py:23::ggml_data_to_tensor	test/unit/test_gguf.py::TestGGUF.test_dequantization_q8_0_hardcoded	per operation	per backend	-	-	open	open	-
-llm.model.Transformer	api	21	tinygrad/llm/model.py:354::Transformer	-	per operation	per backend	-	-	open	open	-
+llm.gguf.gguf_load	api	21	tinygrad/llm/gguf.py:157::gguf_load	test/unit/test_gguf.py::TestGGUF.test_multi_part_load	per operation	per backend	GGUFArchive (little-endian file input)	-	open	open	-
+llm.gguf.ggml_data_to_tensor	api	21	tinygrad/llm/gguf.py:23::ggml_data_to_tensor	test/unit/test_gguf.py::TestGGUF.test_dequantization_q8_0_hardcoded	per operation	per backend	GGUFArchive.load (selected encodings)	-	open	open	-
+llm.model.Transformer	api	21	tinygrad/llm/model.py:354::Transformer	-	per operation	per backend	GGUFTransformer (single dense sequence)	-	open	open	-
 llm.model.TransformerConfig	api	21	tinygrad/llm/model.py:53::TransformerConfig	-	per operation	per backend	-	-	open	open	-
-llm.model.Transformer.from_gguf	api	21	tinygrad/llm/model.py:384::Transformer.from_gguf	-	per operation	per backend	-	-	open	open	-
+llm.model.Transformer.from_gguf	api	21	tinygrad/llm/model.py:384::Transformer.from_gguf	-	per operation	per backend	GGUFTransformer	-	open	open	-
 llm.model.Transformer.generate	api	21	tinygrad/llm/model.py:478::Transformer.generate	-	per operation	per backend	-	-	open	open	-
+llm.cli.SimpleTokenizer	api	21	tinygrad/llm/cli.py:11::SimpleTokenizer	-	per operation	per backend	GGUFTokenizer (ASCII text)	-	open	open	-
+llm.cli.SimpleTokenizer.from_gguf_kv	api	21	tinygrad/llm/cli.py:40::SimpleTokenizer.from_gguf_kv	-	per operation	per backend	GGUFTokenizer	-	open	open	-
 llm.serve.LLMServer	api	21	tinygrad/llm/serve.py:164::LLMServer	-	per operation	per backend	-	-	open	open	-
 TinyJit	api	18	tinygrad/engine/jit.py:298::TinyJit	test/backend/test_jit.py::TestJit.test_simple_jit	per operation	per backend	TinyJit (specialized FP32 schedules)	-	open	open	-
 TinyJit.reset	api	18	tinygrad/engine/jit.py:230::_TinyJit.reset	-	per operation	per backend	TinyJit.reset	-	open	open	-
@@ -417,6 +419,11 @@ dtype.float16	dtype	4	tinygrad/dtype.py:130::DTypes.float16	test/backend/test_dt
 dtype.bfloat16	dtype	4	tinygrad/dtype.py:131::DTypes.bfloat16	test/backend/test_dtype.py::TestBFloat16Type.test_casts_to	bfloat16	per renderer and architecture	-	-	open	open	16-bit scalar
 dtype.float32	dtype	4	tinygrad/dtype.py:132::DTypes.float32	test/backend/test_dtype.py::TestFloatDType.test_casts_to	float32	per renderer and architecture	-	-	open	open	32-bit scalar
 dtype.float64	dtype	4	tinygrad/dtype.py:133::DTypes.float64	test/backend/test_dtype.py::TestDoubleDType.test_casts_to	float64	per renderer and architecture	-	-	open	open	64-bit scalar
+onnx_fp32_inference	behavior	21	nn.onnx.OnnxRunner	test/external/external_test_onnx_runner.py::TestOnnxRunner.test_external_data_loading	float32	CPU, RTX	OnnxRunner.run	tests/compare_onnx.py	oracle-pass	blocked	opset 18 FP32 inference with Gemm, MatMul, elementwise ops and Softmax, raw and packed initializers, sibling byte ranges and symbolic batch
+gguf_archive	behavior	21	llm.gguf.gguf_load	test/unit/test_gguf.py::TestGGUF.test_multi_part_load	int8-64, float16, bfloat16, float32, float64	CPU, RTX	GGUFArchive	tests/compare_gguf.py:check_archives	oracle-pass	blocked	little-endian v2/v3 split files, aligned payloads, scalar and array metadata, exact native bytes and malformed file rejection
+gguf_dequantization	behavior	21	llm.gguf.ggml_data_to_tensor	test/unit/test_gguf.py::TestGGUF.test_dequantization_q8_0_hardcoded	11 GGML formats to float16 or float32	CPU, RTX	GGUFArchive.load	tests/compare_gguf.py:check_archives	oracle-pass	blocked	four exact blocks per encoding for Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS, MXFP4 and Q1_0
+gguf_tokenizer_ascii	behavior	21	llm.cli.SimpleTokenizer.from_gguf_kv	-	UTF-8 metadata, ASCII text, integer IDs	CPU (host tokenizer)	GGUFTokenizer	tests/compare_gguf.py:check_model	oracle-pass	unrun	GGUF byte-level BPE for ASCII text, literal specials, decoded bytes and beginning and stop IDs
+gguf_cached_logits	behavior	21	llm.model.Transformer.from_gguf	test/unit/test_llm_server.py::TestTransformerGenerate.test_kv_cache_resume_matches_fresh	float32	CPU, RTX	GGUFTransformer.prefill + GGUFTransformer.decode	tests/compare_gguf.py:check_model	oracle-pass	blocked	two-layer Llama, Qwen2 and Qwen3 with FP32 logits, two cache appends and reset compared with complete prompt recomputation
 device_transfer	behavior	20	Tensor.to	test/backend/test_multitensor.py::TestMultiTensor.test_to	float32, int64	CPU, two RTX devices	GPU + Tensor.to + TypedTensor.to	tests/run_fixtures.mojo:device_transfer	oracle-pass	blocked	strided FP32 round-trip and adjoint, INT64 view transfer, scalar and empty placement, GPU copy counts and snapshot independence
 deferred_multi_device	behavior	20	Tensor.to	test/backend/test_multitensor.py::TestMultiTensor.test_copy_jit	float32	CPU, two RTX devices	DeferredTensor.to + realize_all	tests/run_fixtures.mojo:deferred_multi_device	oracle-pass	blocked	mixed-device roots with a shared producer, deferred adjoints on their input streams, unused gradient and repeated realization
 sharded_collectives	behavior	20	Tensor.shard	test/backend/test_multitensor.py::TestMultiTensor.test_allreduce_naive	float32	CPU, two RTX devices	ShardedTensor.split + ShardedTensor.gather + all_reduce_sum	tests/run_fixtures.mojo:sharded_collectives	oracle-pass	blocked	equal shards, sum replicas and adjoints, uneven default rejection and explicit empty rank

@@ -99,6 +99,8 @@ DIRECT_TESTS = {
     "Tensor.T": ("backend/test_ops", "TestOps.test_permute"),
     "TinyJit": ("backend/test_jit", "TestJit.test_simple_jit"),
     "Variable": ("backend/test_tensor_variable", "TestTensorVariable.test_variable_mul_tensor"),
+    "nn.onnx.OnnxRunner": ("external/external_test_onnx_runner", "TestOnnxRunner.test_external_data_loading"),
+    "nn.state.torch_load": ("unit/test_disk_tensor", "TestTorchLoad.test_shared_storage"),
     "nn.state.safe_load": ("unit/test_disk_tensor", "TestSafetensors.test_real_safetensors"),
     "nn.state.safe_save": ("unit/test_disk_tensor", "TestSafetensors.test_save_all_dtypes"),
     "nn.state.load_state_dict": ("backend/test_nn", "TestNN.test_load_state_dict"),
@@ -179,6 +181,7 @@ MODULES = {
     "nn.onnx": (21, "OnnxRunner OnnxPBParser get_onnx_ops"),
     "llm.gguf": (21, "gguf_load ggml_data_to_tensor"),
     "llm.model": (21, "Transformer TransformerConfig Transformer.from_gguf Transformer.generate"),
+    "llm.cli": (21, "SimpleTokenizer SimpleTokenizer.from_gguf_kv"),
     "llm.serve": (21, "LLMServer"),
     "engine.jit": (18, "TinyJit _TinyJit.reset"),
     "function": (18, "function"),
@@ -191,6 +194,21 @@ MODULES = {
 # Scoped contracts where a partial implementation or a gap is already known.
 # Named differential fixtures and native assertion-only coverage are identified below.
 BEHAVIORS = [
+    ("onnx_fp32_inference", 21, "nn.onnx.OnnxRunner", "external/external_test_onnx_runner::TestOnnxRunner.test_external_data_loading",
+     "OnnxRunner.run", "tests/compare_onnx.py", "oracle-pass", "blocked",
+     "opset 18 FP32 inference with Gemm, MatMul, elementwise ops and Softmax, raw and packed initializers, sibling byte ranges and symbolic batch"),
+    ("gguf_archive", 21, "llm.gguf.gguf_load", "unit/test_gguf::TestGGUF.test_multi_part_load",
+     "GGUFArchive", "tests/compare_gguf.py:check_archives", "oracle-pass", "blocked",
+     "little-endian v2/v3 split files, aligned payloads, scalar and array metadata, exact native bytes and malformed file rejection"),
+    ("gguf_dequantization", 21, "llm.gguf.ggml_data_to_tensor", "unit/test_gguf::TestGGUF.test_dequantization_q8_0_hardcoded",
+     "GGUFArchive.load", "tests/compare_gguf.py:check_archives", "oracle-pass", "blocked",
+     "four exact blocks per encoding for Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS, MXFP4 and Q1_0"),
+    ("gguf_tokenizer_ascii", 21, "llm.cli.SimpleTokenizer.from_gguf_kv", "-",
+     "GGUFTokenizer", "tests/compare_gguf.py:check_model", "oracle-pass", "unrun",
+     "GGUF byte-level BPE for ASCII text, literal specials, decoded bytes and beginning and stop IDs"),
+    ("gguf_cached_logits", 21, "llm.model.Transformer.from_gguf", "unit/test_llm_server::TestTransformerGenerate.test_kv_cache_resume_matches_fresh",
+     "GGUFTransformer.prefill + GGUFTransformer.decode", "tests/compare_gguf.py:check_model", "oracle-pass", "blocked",
+     "two-layer Llama, Qwen2 and Qwen3 with FP32 logits, two cache appends and reset compared with complete prompt recomputation"),
     ("device_transfer", 20, "Tensor.to", "backend/test_multitensor::TestMultiTensor.test_to",
      "GPU + Tensor.to + TypedTensor.to", "tests/run_fixtures.mojo:device_transfer",
      "oracle-pass", "blocked", "strided FP32 round-trip and adjoint, INT64 view transfer, scalar and empty placement, GPU copy counts and snapshot independence"),
@@ -414,6 +432,9 @@ BEHAVIORS = [
      "native-pass", "blocked", "broadcast and reduce gradients, including repeated backward"),
 ]
 BEHAVIOR_DTYPES = {
+    "gguf_archive": "int8-64, float16, bfloat16, float32, float64",
+    "gguf_dequantization": "11 GGML formats to float16 or float32",
+    "gguf_tokenizer_ascii": "UTF-8 metadata, ASCII text, integer IDs",
     "device_transfer": "float32, int64",
     "variable_binding": "float32, int64",
     "safetensors_exchange": "bool, int8-64, uint8-64, float16, bfloat16, float32, float64",
@@ -616,6 +637,13 @@ def inventory(upstream):
                 "nn.optim.Optimizer.zero_grad": "Optimizer.zero_grad",
                 "nn.optim.OptimizerGroup": "OptimizerGroup",
                 "nn.optim.OptimizerGroup.zero_grad": "OptimizerGroup.zero_grad",
+                "nn.onnx.OnnxRunner": "OnnxRunner (selected FP32 inference ops)",
+                "llm.gguf.gguf_load": "GGUFArchive (little-endian file input)",
+                "llm.gguf.ggml_data_to_tensor": "GGUFArchive.load (selected encodings)",
+                "llm.cli.SimpleTokenizer": "GGUFTokenizer (ASCII text)",
+                "llm.cli.SimpleTokenizer.from_gguf_kv": "GGUFTokenizer",
+                "llm.model.Transformer": "GGUFTransformer (single dense sequence)",
+                "llm.model.Transformer.from_gguf": "GGUFTransformer",
                 "nn.state.safe_load_metadata": "SafeArchive",
                 "nn.state.safe_load": "SafeArchive.load",
                 "nn.state.safe_save": "SafeWriter",
@@ -672,6 +700,8 @@ def inventory(upstream):
         scope = BEHAVIOR_DTYPES.get(case, "float32")
         upstream_test = test_ids(upstream, test) if test != "-" else "-"
         devices = "CPU, two RTX devices" if target == 20 else "CPU, RTX"
+        if case == "gguf_tokenizer_ascii":
+            devices = "CPU (host tokenizer)"
         yield (case, "behavior", target, symbol, upstream_test, scope, devices, mojo, local, cpu, rtx, contract)
 
     yield ("typed_movement", "behavior", 5, "Tensor.permute", test_ids(upstream, "backend/test_ops::TestOps.test_permute"),

@@ -1,6 +1,6 @@
 # tinygrad 0.14.0 behavior inventory
 
-The [tracked report](tinygrad-inventory.tsv) has 513 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 79 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 95 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
+The [tracked report](tinygrad-inventory.tsv) has 520 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 81 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 100 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
 
 ## Reproduce
 
@@ -21,7 +21,7 @@ Use `--write` after editing the inventory rules. Omit both flags to emit TSV on 
 ## Read the report
 
 - `milestone` is the first release responsible for the surface or behavior. Each invariant with different dtype or device requirements should get its own behavior row as it is specified. The report already splits empty reshape from general reshape and axis sum from whole-tensor sum.
-- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 336 rows, including 329 with exact test IDs.
+- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 342 rows, including 335 with exact test IDs.
 - `dtype_scope` and `device_scope` describe scope at the granularity currently known. For runtime and Tensor surface rows, the per-renderer and per-operation entries need expansion. Upstream dynamically filters dtypes by renderer, architecture, and emulation flags. For example, WebGPU has a restricted WGSL dtype set, and the native NV runtime provides the HEVC execution path. CUDA and NV have separate upstream runtime rows even though they can target the same hardware. [Base renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/__init__.py#L82) · [WGSL renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/wgsl.py#L114) · [NV allocator](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/runtime/ops_nv.py#L349)
 - `mojo` records an existing entry point where one is known. `local_test` identifies native or oracle coverage. `open` means evidence or behavior is incomplete, `unrun` means there is no run for that backend, and `blocked` means GPU verification was attempted and stopped at device initialization. `native-pass` means the named Mojo assertion passed. `oracle-pass` means the differential comparison against the CPU oracle passed within its tolerances. `compile-pass` means the expected compiler outcome was observed without a runtime assertion. These statuses apply to the scoped local behavior only.
 
@@ -350,3 +350,38 @@ runtime gate remains open. Cross-stream copies stage through the host. The
 current collectives cover gather and first-rank sum all-reduce. Peer-to-peer
 transfers, ring collectives, general sharded operators, and TinyJit calls with
 inputs and outputs on multiple devices remain open.
+
+
+## Session 21 model interchange evidence
+
+| Fixture | CPU comparison with tinygrad 0.14.0 |
+| --- | --- |
+| `onnx_fp32_inference` | Opset 18 with 12 standard FP32 operators, raw and packed initializers, an external initializer at a nonzero file offset, symbolic batch sizes and five named outputs. The 34 values use relative tolerance `3e-5` and absolute tolerance `2e-6`. Native checks cover output independence, shape errors and 12 rejected models. |
+| `gguf_archive` | A v2/v3 split archive with 64-byte and 32-byte alignments, Unicode and typed metadata, and exact shape, dtype and bytes for eight native dtypes. Native checks cover 13 malformed files and repeatable reads. |
+| `gguf_dequantization` | Four blocks per encoding across eleven encodings. Output comparison checks exact bytes, including signed zero and the Q1_0 FP16 result. |
+| `gguf_tokenizer_ascii` | Exact token IDs for the model prompt and four other prompts with whitespace, punctuation, contractions and special tokens. Native checks cover decoded bytes and beginning and stop IDs. |
+| `gguf_cached_logits` | Two-layer Llama, Qwen2 and Qwen3 with mixed native and quantized weights. For each model, compare six 265-value FP32 arrays covering prefill, two cached decode steps, full-prompt recomputation and cache reset. Use relative tolerance `2e-4` and absolute tolerance `2e-5`. |
+
+The GGUF inference oracle sets `HALF=1` and calls tinygrad's
+`Transformer.from_gguf` with `realize=True` so the CPU reference actually
+rounds loaded weights before inference. It reads logits from the packaged
+model immediately before sampling. Use the pinned source tree from the
+reproduction instructions for the LLM kernels package, which the 0.14.0
+wheel omits.
+
+```sh
+uv run --script tests/compare_onnx.py
+PYTHONPATH="$source_dir/tinygrad-$pin" uv run --script tests/compare_gguf.py
+pixi run --locked mojo build -I . --target-accelerator sm_120 tests/test_onnx.mojo -o /tmp/mojograd-onnx
+pixi run --locked mojo build -I . --target-accelerator sm_120 tests/test_gguf.mojo -o /tmp/mojograd-gguf
+uv run --script tests/compare_onnx.py --runner /tmp/mojograd-onnx --gpu
+PYTHONPATH="$source_dir/tinygrad-$pin" uv run --script tests/compare_gguf.py --runner /tmp/mojograd-gguf --gpu
+```
+
+Both `sm_120` binaries passed the CPU comparison. NVML initialization
+returned code 9 before either GPU run could reach a device assertion.
+The v0.21 gate remains open. Torch checkpoints, richer ONNX operators and
+dtypes, IQ2_S, IQ3_S and IQ3_XXS, Unicode prompt tokenization, compressed
+weight execution, and packaged sampling, templates and serving still
+need coverage. The decoder caches one sequence and stages FP16 rounding
+through the host on the GPU path.
