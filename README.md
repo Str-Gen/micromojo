@@ -78,7 +78,7 @@ Pooling operates over the trailing axes specified by the kernel. Stride defaults
 
 ## Layers, losses, and offline data
 
-Layers with random weights take an explicit `RNG`. Their FP32 parameters are tracked leaves. Pass `device=gpu` when constructing layers for GPU inputs. BatchNorm uses batch statistics and updates running state with `training=True`. The default call uses the running statistics when tracking is enabled. Read the state through `running_mean()`, `running_var()`, and `num_batches_tracked`.
+Layers with random weights take an explicit `RNG`. Their FP32 parameters are tracked leaves. Pass `device=gpu` when constructing layers for GPU inputs. BatchNorm uses batch statistics and updates running state with `training=True`. The default call uses the running statistics when tracking is enabled. Read the state through `running_mean()`, `running_var()`, and `num_batches_tracked()`.
 
 ```mojo
 from mojograd import BatchNorm, Conv2d, Linear, RNG, Tensor, TypedTensor, cross_entropy
@@ -104,6 +104,28 @@ def main() raises:
 `Embedding` accepts typed integer indices. `LSTMCell` returns the next hidden and cell state as a tuple. `scaled_dot_product_attention` takes an explicit RNG and supports causal, boolean and additive masks, grouped-query attention, and training dropout.
 
 `mnist(directory)` reads extracted MNIST or Fashion-MNIST IDX files. `cifar(directory)` reads the five CIFAR-10 binary training batches and the test batch. Both return `((train_images, train_labels), (test_images, test_labels))` with UINT8 NCHW images and labels. Use `decode_idx` or `decode_cifar` for bytes already in memory.
+
+## State and checkpoints
+
+Built-in layers implement `Stateful`. A composite model implements `add_state` to register its tensor fields and call each child's `add_state` with a dotted prefix. `get_state_dict(model)` gives live handles. `get_parameters(model)` returns tracked FP32 leaves for an optimizer. State dictionaries also carry untracked buffers, including BatchNorm's running statistics and INT64 batch count.
+
+```mojo
+from mojograd import AdamW, Linear, RNG, StateDict, get_parameters, load_checkpoint, save_checkpoint
+
+def main() raises:
+    var rng = RNG(42)
+    var layer = Linear(rng, 3, 2)
+    var adam = AdamW(get_parameters(layer))
+    var state = StateDict()
+    layer.add_state(state, "model")
+    adam.add_state(state, "optimizer")
+    save_checkpoint("training.safetensors", state, rng)
+    load_checkpoint("training.safetensors", state, rng)
+```
+
+Save after a completed step and call `zero_grad()` before the next forward and backward. To resume into fresh objects, construct the same layers, optimizer algorithms and options, register them under the same names and in the same parameter order, and bind the RNG to the intended device. The checkpoint restores tensor buffers, learning rates, and CPU and GPU RNG stream positions. The caller supplies the architecture, static optimizer options, and data position.
+
+`SafeWriter.add(name, typed_tensor)` stores logical tensor values. `SafeWriter.save(path, metadata=...)` replaces the destination with a complete safetensors file. `SafeArchive(path)` reads only the header until `load[dtype](name, device=...)` materializes an entry. Both support the 13 concrete `TypedTensor` dtypes. `load_state_dict(model, archive)` loads model state from an archive, checks dtype and shape, and updates existing handles. Use `strict=False` for partial weights. `FileTensor[dtype](path, shape, offset=...)` opens a read-only little-endian byte region. Call `materialize()` to read it into a tensor on CPU or pass `device=gpu` for upload.
 
 ## Reductions and scans
 

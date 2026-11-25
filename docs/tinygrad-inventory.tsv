@@ -339,14 +339,14 @@ nn.state.TensorIO	api	15	tinygrad/nn/state.py:8::TensorIO	-	per operation	per ba
 nn.state.safe_dtypes	api	15	tinygrad/nn/state.py:33::safe_dtypes	-	per operation	per backend	-	-	open	open	-
 nn.state.inverse_safe_dtypes	api	15	tinygrad/nn/state.py:36::inverse_safe_dtypes	-	per operation	per backend	-	-	open	open	-
 nn.state.accept_filename	api	15	tinygrad/nn/state.py:38::accept_filename	-	per operation	per backend	-	-	open	open	-
-nn.state.safe_load_metadata	api	15	tinygrad/nn/state.py:44::safe_load_metadata	-	per operation	per backend	-	-	open	open	-
-nn.state.safe_load	api	15	tinygrad/nn/state.py:51::safe_load	test/unit/test_disk_tensor.py::TestSafetensors.test_real_safetensors	per operation	per backend	-	-	open	open	-
-nn.state.safe_save	api	15	tinygrad/nn/state.py:64::safe_save	test/unit/test_disk_tensor.py::TestSafetensors.test_save_all_dtypes	per operation	per backend	-	-	open	open	-
+nn.state.safe_load_metadata	api	15	tinygrad/nn/state.py:44::safe_load_metadata	-	per operation	per backend	SafeArchive	-	open	open	-
+nn.state.safe_load	api	15	tinygrad/nn/state.py:51::safe_load	test/unit/test_disk_tensor.py::TestSafetensors.test_real_safetensors	per operation	per backend	SafeArchive.load	-	open	open	-
+nn.state.safe_save	api	15	tinygrad/nn/state.py:64::safe_save	test/unit/test_disk_tensor.py::TestSafetensors.test_save_all_dtypes	per operation	per backend	SafeWriter	-	open	open	-
 nn.state.fs_store	api	15	tinygrad/nn/state.py:89::fs_store	-	per operation	per backend	-	-	open	open	-
 nn.state.fs_load	api	15	tinygrad/nn/state.py:114::fs_load	-	per operation	per backend	-	-	open	open	-
-nn.state.get_state_dict	api	15	tinygrad/nn/state.py:142::get_state_dict	-	per operation	per backend	-	-	open	open	-
-nn.state.get_parameters	api	15	tinygrad/nn/state.py:167::get_parameters	-	per operation	per backend	-	-	open	open	-
-nn.state.load_state_dict	api	15	tinygrad/nn/state.py:181::load_state_dict	test/backend/test_nn.py::TestNN.test_load_state_dict	per operation	per backend	-	-	open	open	-
+nn.state.get_state_dict	api	15	tinygrad/nn/state.py:142::get_state_dict	-	per operation	per backend	Stateful + get_state_dict	-	open	open	-
+nn.state.get_parameters	api	15	tinygrad/nn/state.py:167::get_parameters	-	per operation	per backend	get_parameters (tracked FP32 leaves)	-	open	open	-
+nn.state.load_state_dict	api	15	tinygrad/nn/state.py:181::load_state_dict	test/backend/test_nn.py::TestNN.test_load_state_dict	per operation	per backend	load_state_dict	-	open	open	-
 nn.state.zip_extract	api	15	tinygrad/nn/state.py:221::zip_extract	-	per operation	per backend	-	-	open	open	-
 nn.state.tar_extract	api	15	tinygrad/nn/state.py:241::tar_extract	-	per operation	per backend	-	-	open	open	-
 nn.state.torch_load	api	15	tinygrad/nn/state.py:260::torch_load	-	per operation	per backend	-	-	open	open	-
@@ -415,6 +415,10 @@ dtype.float16	dtype	4	tinygrad/dtype.py:130::DTypes.float16	test/backend/test_dt
 dtype.bfloat16	dtype	4	tinygrad/dtype.py:131::DTypes.bfloat16	test/backend/test_dtype.py::TestBFloat16Type.test_casts_to	bfloat16	per renderer and architecture	-	-	open	open	16-bit scalar
 dtype.float32	dtype	4	tinygrad/dtype.py:132::DTypes.float32	test/backend/test_dtype.py::TestFloatDType.test_casts_to	float32	per renderer and architecture	-	-	open	open	32-bit scalar
 dtype.float64	dtype	4	tinygrad/dtype.py:133::DTypes.float64	test/backend/test_dtype.py::TestDoubleDType.test_casts_to	float64	per renderer and architecture	-	-	open	open	64-bit scalar
+safetensors_exchange	behavior	15	nn.state.safe_load	test/unit/test_disk_tensor.py::TestSafetensors.test_save_all_dtypes	bool, int8-64, uint8-64, float16, bfloat16, float32, float64	CPU, RTX	SafeArchive + SafeWriter	tests/compare_checkpoint.py	oracle-pass	blocked	two-way exact bytes, shapes, dtypes, Unicode metadata, scalar, empty and logical views
+file_tensor_regions	behavior	15	runtime.DISK	test/unit/test_disk_tensor.py::TestDiskTensor.test_simple_read_bitcast	int32	CPU, RTX	FileTensor.materialize	tests/compare_checkpoint.py	oracle-pass	blocked	read-only offset range and independent CPU or GPU tensor; compare a sliced transpose after materialization
+model_state_load	behavior	15	nn.state.load_state_dict	test/backend/test_nn.py::TestNN.test_load_state_dict	float32, int64	CPU, RTX	Stateful + StateDict + load_state_dict	tests/compare_checkpoint.py	oracle-pass	blocked	Conv2d and BatchNorm buffers, stable tensor handles, scalar compatibility, missing keys and rejection before mutation
+checkpoint_resume	behavior	15	nn.optim.OptimizerGroup	-	float32, int64, uint64	CPU, RTX	save_checkpoint + load_checkpoint	tests/compare_checkpoint.py	oracle-pass	blocked	matched next dropout update, parameter gradients, AdamW and Muon buffers, BatchNorm state and RNG stream
 offline_classifier	behavior	13	nn.BatchNorm	test/models/test_end2end.py::TestEnd2End.test_conv_mnist	float32 model, uint8 images and labels, int64 count	CPU, RTX	Conv2d + BatchNorm + Linear + cross_entropy	tests/run_fixtures.mojo:offline_classifier	oracle-pass	blocked	fixed offline images and labels; two training steps with logits, losses, six parameter gradients, running mean and unbiased variance; final parameters and eval
 normalization_layers	behavior	13	nn.LayerNorm	test/backend/test_nn.py::TestNN.test_layernorm	float32	CPU, RTX	LayerNorm + GroupNorm + RMSNorm + BatchNorm	tests/run_fixtures.mojo:normalization_layers	oracle-pass	blocked	seeded input gradients, multi-axis normalization and eval without running state
 spatial_layers	behavior	13	nn.ConvTranspose2d	test/backend/test_nn.py::TestNN.test_conv_transpose2d	float32	CPU, RTX	Conv2d + ConvTranspose2d + LayerNorm2d + InstanceNorm	tests/run_fixtures.mojo:spatial_layers	oracle-pass	blocked	seeded grouped kernels, same padding with anisotropic dilation, output padding, and weight and input gradients

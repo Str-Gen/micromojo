@@ -187,6 +187,18 @@ MODULES = {
 # Scoped contracts where a partial implementation or a gap is already known.
 # Named differential fixtures and native assertion-only coverage are identified below.
 BEHAVIORS = [
+    ("safetensors_exchange", 15, "nn.state.safe_load", "unit/test_disk_tensor::TestSafetensors.test_save_all_dtypes",
+     "SafeArchive + SafeWriter", "tests/compare_checkpoint.py",
+     "oracle-pass", "blocked", "two-way exact bytes, shapes, dtypes, Unicode metadata, scalar, empty and logical views"),
+    ("file_tensor_regions", 15, "runtime.DISK", "unit/test_disk_tensor::TestDiskTensor.test_simple_read_bitcast",
+     "FileTensor.materialize", "tests/compare_checkpoint.py",
+     "oracle-pass", "blocked", "read-only offset range and independent CPU or GPU tensor; compare a sliced transpose after materialization"),
+    ("model_state_load", 15, "nn.state.load_state_dict", "backend/test_nn::TestNN.test_load_state_dict",
+     "Stateful + StateDict + load_state_dict", "tests/compare_checkpoint.py",
+     "oracle-pass", "blocked", "Conv2d and BatchNorm buffers, stable tensor handles, scalar compatibility, missing keys and rejection before mutation"),
+    ("checkpoint_resume", 15, "nn.optim.OptimizerGroup", "-",
+     "save_checkpoint + load_checkpoint", "tests/compare_checkpoint.py",
+     "oracle-pass", "blocked", "matched next dropout update, parameter gradients, AdamW and Muon buffers, BatchNorm state and RNG stream"),
     ("offline_classifier", 13, "nn.BatchNorm", "models/test_end2end::TestEnd2End.test_conv_mnist",
      "Conv2d + BatchNorm + Linear + cross_entropy", "tests/run_fixtures.mojo:offline_classifier",
      "oracle-pass", "blocked",
@@ -350,6 +362,10 @@ BEHAVIORS = [
      "native-pass", "blocked", "broadcast and reduce gradients, including repeated backward"),
 ]
 BEHAVIOR_DTYPES = {
+    "safetensors_exchange": "bool, int8-64, uint8-64, float16, bfloat16, float32, float64",
+    "file_tensor_regions": "int32",
+    "model_state_load": "float32, int64",
+    "checkpoint_resume": "float32, int64, uint64",
     "offline_classifier": "float32 model, uint8 images and labels, int64 count",
     "embedding_lookup": "float32 weights, int32 indices",
     "attention_layer": "float32 tensors, bool mask",
@@ -546,6 +562,12 @@ def inventory(upstream):
                 "nn.optim.Optimizer.zero_grad": "Optimizer.zero_grad",
                 "nn.optim.OptimizerGroup": "OptimizerGroup",
                 "nn.optim.OptimizerGroup.zero_grad": "OptimizerGroup.zero_grad",
+                "nn.state.safe_load_metadata": "SafeArchive",
+                "nn.state.safe_load": "SafeArchive.load",
+                "nn.state.safe_save": "SafeWriter",
+                "nn.state.get_state_dict": "Stateful + get_state_dict",
+                "nn.state.get_parameters": "get_parameters (tracked FP32 leaves)",
+                "nn.state.load_state_dict": "load_state_dict",
                 "Buffer": "_Buffer",
             }.get(api, NN_ENTRY_POINTS.get(api, "-"))
             yield (api, "api", target, source_location(path, name, definitions_by_name[name]),

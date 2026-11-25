@@ -5,6 +5,7 @@ from .indexing import _Selection
 from .layout import _size
 from .random import RNG
 from .spatial import _kernel_extent, _spatial_args
+from .state import StateDict, Stateful, _state_key
 from .storage import GPU
 from .tensor import Tensor
 from .typed_tensor import TypedTensor
@@ -41,7 +42,7 @@ def linear(
     return output^
 
 
-struct Linear:
+struct Linear(Stateful):
     var weight: Tensor
     var bias: Optional[Tensor]
 
@@ -62,11 +63,15 @@ struct Linear:
         if bias:
             self.bias = _uniform(rng, [out_features], bound, device)
 
+    def add_state(self, mut state: StateDict, prefix: String) raises:
+        state.add(_state_key(prefix, "weight"), self.weight)
+        state.add(_state_key(prefix, "bias"), self.bias)
+
     def __call__(self, x: Tensor) raises -> Tensor:
         return linear(x, self.weight, self.bias)
 
 
-struct _Convolution[transposed: Bool]:
+struct _Convolution[transposed: Bool](Stateful):
     var weight: Tensor
     var bias: Optional[Tensor]
     var _groups: Int
@@ -151,6 +156,10 @@ struct _Convolution[transposed: Bool]:
         self._padding = pads^
         self._output_padding = output_padding.copy()
 
+    def add_state(self, mut state: StateDict, prefix: String) raises:
+        state.add(_state_key(prefix, "weight"), self.weight)
+        state.add(_state_key(prefix, "bias"), self.bias)
+
     def __call__(self, x: Tensor) raises -> Tensor:
         comptime if Self.transposed:
             return x.conv_transpose2d(
@@ -199,14 +208,14 @@ def _channel_shape(shape: List[Int], channels: Int) raises -> List[Int]:
     return broadcast^
 
 
-struct BatchNorm:
+struct BatchNorm(Stateful):
     """Normalize channel axis 1, with optional affine parameters and running state.
     """
 
     var weight: Optional[Tensor]
     var bias: Optional[Tensor]
     var _running: Optional[Tuple[Tensor, Tensor]]
-    var num_batches_tracked: Int
+    var _batch_count: TypedTensor[.int64]
     var _channels: Int
     var _eps: Float32
     var _momentum: Float32
@@ -237,7 +246,10 @@ struct BatchNorm:
                 _constant([channels], 0, device),
                 _constant([channels], 1, device),
             )
-        self.num_batches_tracked = 0
+        self._batch_count = TypedTensor[.int64].scalar(0)
+
+    def num_batches_tracked(self) -> Int:
+        return Int(self._batch_count._buffer._allocation[].host[0])
 
     def running_mean(self) -> Optional[Tensor]:
         if case .Some(state) = self._running:
@@ -248,6 +260,13 @@ struct BatchNorm:
         if case .Some(state) = self._running:
             return state[1].copy()
         return None
+
+    def add_state(self, mut state: StateDict, prefix: String) raises:
+        state.add(_state_key(prefix, "weight"), self.weight)
+        state.add(_state_key(prefix, "bias"), self.bias)
+        state.add(_state_key(prefix, "num_batches_tracked"), self._batch_count)
+        state.add(_state_key(prefix, "running_mean"), self.running_mean())
+        state.add(_state_key(prefix, "running_var"), self.running_var())
 
     def __call__(
         mut self, x: Tensor, *, training: Bool = False
@@ -277,7 +296,7 @@ struct BatchNorm:
             var next_var = running_var._scaled(1 - momentum) + variance_update
             running_mean.assign(next_mean)
             running_var.assign(next_var)
-            self.num_batches_tracked += 1
+            self._batch_count._buffer._allocation[].host[0] += 1
             return output^
         var stats = self._batch_stats(x, axes, broadcast)
         return self._normalize(x, stats[0], stats[1], eps, broadcast)
@@ -325,7 +344,7 @@ def layer_norm(
     )
 
 
-struct _LayerNorm[channels_first: Bool]:
+struct _LayerNorm[channels_first: Bool](Stateful):
     var weight: Optional[Tensor]
     var bias: Optional[Tensor]
     var _shape: List[Int]
@@ -350,6 +369,10 @@ struct _LayerNorm[channels_first: Bool]:
         if elementwise_affine:
             self.weight = _constant(shape.copy(), 1, device, tracked=True)
             self.bias = _constant(shape.copy(), 0, device, tracked=True)
+
+    def add_state(self, mut state: StateDict, prefix: String) raises:
+        state.add(_state_key(prefix, "weight"), self.weight)
+        state.add(_state_key(prefix, "bias"), self.bias)
 
     def __call__(self, x: Tensor) raises -> Tensor:
         comptime if Self.channels_first:
@@ -381,7 +404,7 @@ comptime LayerNorm = _LayerNorm[False]
 comptime LayerNorm2d = _LayerNorm[True]
 
 
-struct GroupNorm:
+struct GroupNorm(Stateful):
     var weight: Optional[Tensor]
     var bias: Optional[Tensor]
     var _groups: Int
@@ -410,6 +433,10 @@ struct GroupNorm:
             self.weight = _constant([channels], 1, device, tracked=True)
             self.bias = _constant([channels], 0, device, tracked=True)
 
+    def add_state(self, mut state: StateDict, prefix: String) raises:
+        state.add(_state_key(prefix, "weight"), self.weight)
+        state.add(_state_key(prefix, "bias"), self.bias)
+
     def __call__(self, x: Tensor) raises -> Tensor:
         var shape = x.shape()
         var broadcast = _channel_shape(shape, self._channels)
@@ -431,7 +458,7 @@ def InstanceNorm(
     return GroupNorm(channels, channels, eps=eps, affine=affine, device=device)
 
 
-struct RMSNorm:
+struct RMSNorm(Stateful):
     var weight: Optional[Tensor]
     var _features: Int
     var _eps: Float32
@@ -452,6 +479,9 @@ struct RMSNorm:
         if elementwise_affine:
             self.weight = _constant([features], 1, device, tracked=True)
 
+    def add_state(self, mut state: StateDict, prefix: String) raises:
+        state.add(_state_key(prefix, "weight"), self.weight)
+
     def __call__(self, x: Tensor) raises -> Tensor:
         var shape = x.shape()
         if len(shape) == 0 or shape[len(shape) - 1] != self._features:
@@ -465,7 +495,7 @@ struct RMSNorm:
         )
 
 
-struct Embedding:
+struct Embedding(Stateful):
     var weight: Tensor
 
     def __init__(
@@ -482,6 +512,9 @@ struct Embedding:
             rng.glorot_uniform([vocab_size, embed_size], device=device),
             requires_grad=True,
         )
+
+    def add_state(self, mut state: StateDict, prefix: String) raises:
+        state.add(_state_key(prefix, "weight"), self.weight)
 
     def __call__[idx: DType](self, indices: TypedTensor[idx]) raises -> Tensor:
         comptime assert (
@@ -501,7 +534,7 @@ struct Embedding:
         return self.weight._take(_Selection(shape^, positions^))
 
 
-struct LSTMCell:
+struct LSTMCell(Stateful):
     var weight_ih: Tensor
     var weight_hh: Tensor
     var bias_ih: Optional[Tensor]
@@ -531,6 +564,12 @@ struct LSTMCell:
         if bias:
             self.bias_ih = _constant([gates], 0, device, tracked=True)
             self.bias_hh = _constant([gates], 0, device, tracked=True)
+
+    def add_state(self, mut state: StateDict, prefix: String) raises:
+        state.add(_state_key(prefix, "weight_ih"), self.weight_ih)
+        state.add(_state_key(prefix, "weight_hh"), self.weight_hh)
+        state.add(_state_key(prefix, "bias_ih"), self.bias_ih)
+        state.add(_state_key(prefix, "bias_hh"), self.bias_hh)
 
     def __call__(
         self, x: Tensor, state: Optional[Tuple[Tensor, Tensor]] = None

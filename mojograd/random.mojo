@@ -27,7 +27,7 @@ def _threefry(
 
 
 @fieldwise_init
-struct _Stream:
+struct _Stream(Copyable):
     var key: UInt32
     var offset: UInt64
 
@@ -51,6 +51,50 @@ struct _Stream:
             start += length
         self.offset += UInt64(count)
         return bits^
+
+
+comptime _FIRST_KEY = UInt32(0x14B81119)
+comptime _SECOND_KEY = UInt32(0x764F528D)
+
+
+@fieldwise_init
+struct RNGState(Copyable):
+    """Snapshot of the seed, first-use device order and word offsets."""
+
+    var _seed: UInt32
+    var _cpu: _Stream
+    var _gpu: _Stream
+
+    def _words(self) -> List[UInt64]:
+        return [
+            UInt64(self._seed),
+            UInt64(self._cpu.key),
+            self._cpu.offset,
+            UInt64(self._gpu.key),
+            self._gpu.offset,
+        ]
+
+    @staticmethod
+    def _from_words(words: List[UInt64]) raises -> Self:
+        if len(words) != 5 or words[0] > UInt64(UInt32.MAX):
+            raise Error("invalid RNG checkpoint seed or state length")
+        var cpu = words[1]
+        var gpu = words[3]
+        if (
+            cpu not in (UInt64(0), UInt64(_FIRST_KEY), UInt64(_SECOND_KEY))
+            or gpu not in (UInt64(0), UInt64(_FIRST_KEY), UInt64(_SECOND_KEY))
+            or (cpu == 0 and words[2] != 0)
+            or (gpu == 0 and words[4] != 0)
+            or (cpu != 0 and cpu == gpu)
+            or (cpu == 0 and gpu == UInt64(_SECOND_KEY))
+            or (gpu == 0 and cpu == UInt64(_SECOND_KEY))
+        ):
+            raise Error("invalid RNG checkpoint stream state")
+        return Self(
+            UInt32(words[0]),
+            _Stream(UInt32(cpu), words[2]),
+            _Stream(UInt32(gpu), words[4]),
+        )
 
 
 def _fan_in(shape: List[Int]) raises -> Int:
@@ -85,17 +129,27 @@ struct RNG:
         self._cpu = _Stream(0, 0)
         self._gpu = _Stream(0, 0)
 
+    def snapshot(self) -> RNGState:
+        return RNGState(self._seed, self._cpu.copy(), self._gpu.copy())
+
+    def restore(mut self, state: RNGState):
+        """Restore stream positions while keeping this generator's device binding.
+        """
+        self._seed = state._seed
+        self._cpu = state._cpu.copy()
+        self._gpu = state._gpu.copy()
+
     def _words(mut self, count: Int, on_gpu: Bool) -> List[UInt32]:
         # Low 32 bits of SHA-256 of the first and second device ordinals,
         # encoded as big-endian uint32, as in tinygrad's device seed derivation.
-        comptime first_key = UInt32(0x14B81119)
-        comptime second_key = UInt32(0x764F528D)
         if on_gpu:
             if self._gpu.key == 0:
-                self._gpu.key = first_key if self._cpu.key == 0 else second_key
+                self._gpu.key = (
+                    _FIRST_KEY if self._cpu.key == 0 else _SECOND_KEY
+                )
             return self._gpu.words(self._seed, count)
         if self._cpu.key == 0:
-            self._cpu.key = first_key if self._gpu.key == 0 else second_key
+            self._cpu.key = _FIRST_KEY if self._gpu.key == 0 else _SECOND_KEY
         return self._cpu.words(self._seed, count)
 
     def _uniform_values[

@@ -17,6 +17,7 @@ from .storage import (
 )
 from .layout import _size
 from .pointwise import RECIPROCAL
+from .state import StateDict, Stateful, _state_key
 from .tensor import Tensor, _LEAF
 
 
@@ -78,10 +79,10 @@ struct _OptimizerState:
     var momentum: Optional[_Momentum]
     var adaptive: Optional[_Adaptive]
     var weight_decay: Float32
-    var lr: Float32
+    var lr: ArcPointer[Float32]
 
 
-struct Optimizer(Copyable):
+struct Optimizer(Copyable, Stateful):
     """An eager optimizer over ordered FP32 leaves on one device.
 
     Copies share the optimizer state and parameter handles.
@@ -111,7 +112,7 @@ struct Optimizer(Copyable):
                 momentum^,
                 adaptive^,
                 weight_decay,
-                0,
+                ArcPointer(Float32(0)),
             )
         )
         self.set_learning_rate(lr)
@@ -190,12 +191,21 @@ struct Optimizer(Copyable):
         return self._state[].powers.copy()
 
     def learning_rate(self) -> Float32:
-        return self._state[].lr
+        return self._state[].lr[]
 
     def set_learning_rate(self, lr: Float32) raises:
         if not isfinite(lr) or lr < 0:
             raise Error("learning rate must be finite and nonnegative")
-        self._state[].lr = lr
+        self._state[].lr[] = lr
+
+    def add_state(self, mut state: StateDict, prefix: String) raises:
+        """Register mutable optimizer state. Model tensors are registered separately.
+        """
+        state._add_lr(_state_key(prefix, "lr"), self._state[].lr)
+        _register_buffers(state, prefix, "momentum", self.momentum_buffers())
+        _register_buffers(state, prefix, "first", self.first_moments())
+        _register_buffers(state, prefix, "second", self.second_moments())
+        _register_buffers(state, prefix, "beta_power", self.beta_powers())
 
     def zero_grad(self):
         for p in self._state[].params:
@@ -257,7 +267,7 @@ struct Optimizer(Copyable):
                         _squared_norm(direction)
                     )
                     direction = direction.binary[MUL](ratio)
-                var updated = weight.binary[AXPBY](direction, 1, -state.lr)
+                var updated = weight.binary[AXPBY](direction, 1, -state.lr[])
                 next_params.append(Tensor(updated^, shape.copy(), False))
                 next_first.append(Tensor(m^, shape.copy(), False))
                 next_second.append(Tensor(v^, shape^, False))
@@ -277,7 +287,7 @@ struct Optimizer(Copyable):
                 if options.pre_decay and state.weight_decay > 0:
                     grad = grad.binary[AXPBY](weight, 1, state.weight_decay)
                 if options.classic:
-                    grad = _scale_update(grad^, ratio, state.lr)
+                    grad = _scale_update(grad^, ratio, state.lr[])
                 if options.coefficient != 0:
                     var velocity = (
                         state.first[i]
@@ -302,10 +312,10 @@ struct Optimizer(Copyable):
                         options.ns_coefficients,
                     )
                 if not options.classic:
-                    grad = _scale_update(grad^, ratio, state.lr)
+                    grad = _scale_update(grad^, ratio, state.lr[])
                 if not options.pre_decay and state.weight_decay > 0:
                     grad = grad.binary[AXPBY](
-                        weight, 1, state.weight_decay * state.lr
+                        weight, 1, state.weight_decay * state.lr[]
                     )
                 next_params.append(
                     Tensor(weight.binary[SUB](grad), shape^, False)
@@ -321,6 +331,13 @@ struct Optimizer(Copyable):
         _assign_all(state.first, next_first)
         _assign_all(state.second, next_second)
         _assign_all(state.powers, next_powers)
+
+
+def _register_buffers(
+    mut state: StateDict, prefix: String, name: String, buffers: List[Tensor]
+) raises:
+    for i in range(len(buffers)):
+        state.add(_state_key(prefix, String(t"{name}.{i}")), buffers[i])
 
 
 def _check_training(training: Bool) raises:
@@ -363,7 +380,7 @@ def _filled(anchor: _Array, shape: List[Int], value: Float32) raises -> Tensor:
     return Tensor(anchor.filled(_size(shape), value), shape.copy(), False)
 
 
-struct OptimizerGroup(Movable):
+struct OptimizerGroup(Movable, Stateful):
     """Run optimizers in order with independently configured hyperparameters."""
 
     var _optimizers: List[Optimizer]
@@ -390,6 +407,10 @@ struct OptimizerGroup(Movable):
             for p in optimizer._state[].buffers:
                 buffers.append(p.copy())
         return buffers^
+
+    def add_state(self, mut state: StateDict, prefix: String) raises:
+        for i in range(len(self._optimizers)):
+            self._optimizers[i].add_state(state, _state_key(prefix, String(i)))
 
     def zero_grad(self):
         for optimizer in self._optimizers:
@@ -496,7 +517,7 @@ def Adam(
     return LAMB(params, lr=lr, b1=b1, b2=b2, eps=eps, adam=True, fused=fused)
 
 
-struct AdamW(Movable):
+struct AdamW(Movable, Stateful):
     var optimizer: Optimizer
 
     def __init__(
@@ -545,6 +566,9 @@ struct AdamW(Movable):
     def parameter(self, index: Int = 0) -> Tensor:
         return self.optimizer.parameter(index)
 
+    def add_state(self, mut state: StateDict, prefix: String) raises:
+        self.optimizer.add_state(state, prefix)
+
     def zero_grad(self):
         self.optimizer.zero_grad()
 
@@ -552,7 +576,7 @@ struct AdamW(Movable):
         self.optimizer.step(training=training)
 
 
-struct Muon(Movable):
+struct Muon(Movable, Stateful):
     var optimizer: Optimizer
 
     def __init__(
@@ -607,6 +631,9 @@ struct Muon(Movable):
 
     def parameter(self, index: Int = 0) -> Tensor:
         return self.optimizer.parameter(index)
+
+    def add_state(self, mut state: StateDict, prefix: String) raises:
+        self.optimizer.add_state(state, prefix)
 
     def zero_grad(self):
         self.optimizer.zero_grad()

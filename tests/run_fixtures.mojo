@@ -1431,7 +1431,7 @@ def offline_classifier(fixture: Fixture) raises:
     fixture.emit(
         "batches",
         TypedTensor[.int64].scalar(
-            Int64(norm.num_batches_tracked), device=fixture.device
+            Int64(norm.num_batches_tracked()), device=fixture.device
         ),
     )
 
