@@ -138,6 +138,14 @@ struct _Layout(Copyable):
         self.offset = offset
         self.maps = []
 
+    def axis_size(self, axis: Int) raises -> Int:
+        return self.shape[_axis(axis, len(self.shape))]
+
+    def nbytes(self, element_size: Int) raises -> Int:
+        if self.size > Int.MAX // element_size:
+            raise Error("logical byte size exceeds Int")
+        return self.size * element_size
+
     @staticmethod
     def strided(
         var shape: List[Int], strides: List[Int], offset: Int, capacity: Int

@@ -2,6 +2,7 @@ from std.collections import Dict, Set
 from std.math import inf
 from std.memory import ArcPointer
 
+from .dtype import _width
 
 from .storage import (
     GPU,
@@ -269,6 +270,22 @@ struct Tensor(Copyable):
 
     def shape(self) -> List[Int]:
         return self._node[].layout.shape.copy()
+
+    def ndim(self) -> Int:
+        return len(self._node[].layout.shape)
+
+    def numel(self) -> Int:
+        return self._node[].layout.size
+
+    def size(self, axis: Int) raises -> Int:
+        return self._node[].layout.axis_size(axis)
+
+    def element_size(self) -> Int:
+        return _width[DType.float32]()
+
+    def nbytes(self) raises -> Int:
+        """Count bytes of logical elements, including repeated elements."""
+        return self._node[].layout.nbytes(self.element_size())
 
     def dtype(self) -> DType:
         return self._node[].data.buffer.dtype

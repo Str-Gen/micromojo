@@ -145,8 +145,16 @@ BASELINE_ENTRY_POINTS = {
     "full": "TypedTensor.full", "zeros": "TypedTensor.zeros", "ones": "TypedTensor.ones",
     "cast": "TypedTensor.cast", "bitcast": "TypedTensor.bitcast", "dtype": "TypedTensor.dtype",
     "arange": "TypedTensor.arange (integer)", "element_size": "TypedTensor.element_size",
+    "ndim": "Tensor.ndim; TypedTensor.ndim", "numel": "Tensor.numel; TypedTensor.numel",
+    "size": "Tensor.shape + Tensor.size; TypedTensor.shape + TypedTensor.size",
+    "nbytes": "Tensor.nbytes; TypedTensor.nbytes",
+    "linspace": "TypedTensor.linspace", "eye": "TypedTensor.eye",
     "custom_kernel": "Tensor.custom_kernel; DeferredTensor.custom_kernel (single FP32 output)",
     "schedule_linear": "inspect_schedule (deferred FP32)", "uop": "inspect_schedule (deferred FP32 snapshot)",
+}
+TENSOR_FIXTURES = {
+    **dict.fromkeys(("ndim", "numel", "size", "nbytes"), "tests/run_fixtures.mojo:tensor_metadata"),
+    **dict.fromkeys(("linspace", "eye"), "tests/run_fixtures.mojo:tensor_creation"),
 }
 NN_ENTRY_POINTS = {
     f"nn.{name}": name for name in (
@@ -388,6 +396,16 @@ BEHAVIORS = [
     ("scalar_roundtrip", 3, "Tensor.reshape", "backend/test_ops::TestOps.test_reshape",
      "Tensor.reshape + Tensor.shares_storage", "tests/run_fixtures.mojo:scalar_roundtrip", "oracle-pass", "blocked",
      "round-trip rank zero through singleton axes on shared storage"),
+    ("tensor_metadata", 3, "Tensor.size", "backend/test_tensor::TestTinygrad.test_size",
+     "Tensor + TypedTensor rank, axis size, element count and logical byte size",
+     "tests/run_fixtures.mojo:tensor_metadata", "oracle-pass", "blocked",
+     "scalar, empty and broadcast permuted views; negative axes and out-of-bounds rejection"),
+    ("creation_linspace", 4, "Tensor.linspace", "backend/test_ops::TestOps.test_linspace",
+     "TypedTensor.linspace", "tests/run_fixtures.mojo:tensor_creation", "oracle-pass", "blocked",
+     "ascending, descending, empty, singleton, integer truncation and invalid steps or bool dtype"),
+    ("creation_eye", 4, "Tensor.eye", "backend/test_ops::TestOps.test_eye",
+     "TypedTensor.eye", "tests/run_fixtures.mojo:tensor_creation", "oracle-pass", "blocked",
+     "square, tall, wide and empty matrices; reject a negative extent"),
     ("transposed_offset_view", 3, "Tensor.permute", "unit/test_assign::TestAssign.test_permuted_assignment",
      "Tensor.as_strided + Tensor.shares_storage", "tests/run_fixtures.mojo:transposed_offset_view", "oracle-pass", "blocked",
      "read transposed offset view; observe storage writes through both handles"),
@@ -443,6 +461,9 @@ BEHAVIORS = [
      "native-pass", "blocked", "broadcast and reduce gradients, including repeated backward"),
 ]
 BEHAVIOR_DTYPES = {
+    "tensor_metadata": "float32, int16",
+    "creation_linspace": "float16, float32, float64, int32, bool rejection",
+    "creation_eye": "float32, bool, int16, int32",
     "gguf_archive": "int8-64, float16, bfloat16, float32, float64",
     "gguf_dequantization": "11 GGML formats to float16 or float32",
     "gguf_tokenizer_ascii": "UTF-8 metadata, ASCII text, integer IDs",
@@ -621,7 +642,8 @@ def inventory(upstream):
             devices = "transfers and sharding"
         yield (identifier, "overload" if name in overloads else "tensor", target,
                source_location(path, symbol, nodes[symbol]), find_test(upstream, identifier, target),
-               "per operation", devices, BASELINE_ENTRY_POINTS.get(name, "-"), "-", "open", "open", "-")
+               "per operation", devices, BASELINE_ENTRY_POINTS.get(name, "-"),
+               TENSOR_FIXTURES.get(name, "-"), "open", "open", "-")
 
     for identifier, (target, selected) in MODULES.items():
         path = Path("tinygrad", *identifier.split(".")).with_suffix(".py")

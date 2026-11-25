@@ -473,6 +473,76 @@ def scalar_roundtrip(fixture: Fixture) raises:
     fixture.emit_bool("shared_storage", scalar.shares_storage(restored))
 
 
+def tensor_metadata(fixture: Fixture) raises:
+    var scalar = fixture.tensor("x")
+    var empty = scalar.unsqueeze(0).expand([2, 0, 1])
+    var view = scalar.expand([2, 1, 3]).permute([2, 1, 0])
+    var typed = (
+        scalar.as_typed().cast[.int16]().expand([2, 1, 3]).permute([2, 1, 0])
+    )
+    print(
+        t"{fixture.name}.scalar\t{[scalar.ndim(), scalar.numel(), scalar.nbytes()]}"
+    )
+    print(
+        t"{fixture.name}.empty\t{[empty.ndim(), empty.numel(), empty.nbytes()]}"
+    )
+    print(t"{fixture.name}.shape\t{view.shape()}")
+    print(
+        t"{fixture.name}.view\t{[view.ndim(), view.numel(), view.nbytes(), view.size(0), view.size(-1)]}"
+    )
+    print(
+        t"{fixture.name}.typed\t{[typed.ndim(), typed.numel(), typed.nbytes(), typed.size(0), typed.size(-1)]}"
+    )
+    with assert_raises():
+        _ = scalar.size(0)
+    with assert_raises():
+        _ = view.size(-4)
+    with assert_raises():
+        _ = typed.size(3)
+    with assert_raises():
+        _ = scalar.expand([Int.MAX]).nbytes()
+    fixture.emit_string("bad_scalar_axis", "error")
+    fixture.emit_string("bad_negative_axis", "error")
+    fixture.emit_string("bad_positive_axis", "error")
+
+
+def tensor_creation(fixture: Fixture) raises:
+    ref device = fixture.device
+    fixture.emit(
+        "ascending", TypedTensor[.float32].linspace(5, 10, 30, device=device)
+    )
+    fixture.emit(
+        "descending",
+        TypedTensor[.float32].linspace(5.5, -5.5, 10, device=device),
+    )
+    fixture.emit(
+        "integer", TypedTensor[.int32].linspace(5, -5, 20, device=device)
+    )
+    fixture.emit(
+        "half", TypedTensor[.float16].linspace(-2, 2, 5, device=device)
+    )
+    fixture.emit(
+        "empty", TypedTensor[.float32].linspace(1, 9, 0, device=device)
+    )
+    fixture.emit(
+        "singleton",
+        TypedTensor[.float64].linspace(1.0000000001, 9, 1, device=device),
+    )
+    fixture.emit("square_eye", TypedTensor[.float32].eye(3, device=device))
+    fixture.emit("wide_eye", TypedTensor[.bool].eye(2, 5, device=device))
+    fixture.emit("tall_eye", TypedTensor[.int16].eye(3, 2, device=device))
+    fixture.emit("empty_eye", TypedTensor[.int32].eye(3, 0, device=device))
+    with assert_raises():
+        _ = TypedTensor[.float32].linspace(0, 1, -1, device=device)
+    with assert_raises():
+        _ = TypedTensor[.bool].linspace(0, 1, 0, device=device)
+    with assert_raises():
+        _ = TypedTensor[.float32].eye(0, -1, device=device)
+    fixture.emit_string("bad_steps", "error")
+    fixture.emit_string("bad_dtype", "error")
+    fixture.emit_string("bad_eye", "error")
+
+
 def transposed_offset_view(fixture: Fixture) raises:
     var x = fixture.tensor("x")
     var view = x.as_strided([2, 2], [1, 3], offset=1)
@@ -2771,6 +2841,10 @@ def main() raises:
                 empty_view(fixture)
             case "scalar_roundtrip":
                 scalar_roundtrip(fixture)
+            case "tensor_metadata":
+                tensor_metadata(fixture)
+            case "tensor_creation":
+                tensor_creation(fixture)
             case "transposed_offset_view":
                 transposed_offset_view(fixture)
             case "movement_chain":

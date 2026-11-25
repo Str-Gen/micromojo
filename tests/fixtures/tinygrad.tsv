@@ -202,3 +202,4 @@ sharded_collectives.x	2,2	1,2,4,-5
 sharded_training.x	3,2	1,2,-2,1,1,-1
 sharded_training.weight	2,3	1,-0.5,0.25,0.5,1,-1
 sharded_training.target	3,3	0,1,1,-1,0,0.5,1,-0.5,0
+tensor_metadata.x	-	3

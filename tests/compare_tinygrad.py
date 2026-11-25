@@ -229,6 +229,51 @@ def scalar_roundtrip(tensor):
             "output": tensor_result(restored), "shared_storage": restored.uop.base is x.uop.base}
 
 
+def tensor_metadata(tensor):
+    scalar = tensor("x")
+    empty = scalar.unsqueeze(0).expand(2, 0, 1)
+    view = scalar.expand(2, 1, 3).permute(2, 1, 0)
+    typed = view.cast(dtypes.int16)
+
+    def summary(x):
+        return [x.ndim, x.numel(), x.nbytes()]
+
+    expected_error(lambda: scalar.size(0), IndexError)
+    expected_error(lambda: view.size(-4), IndexError)
+    expected_error(lambda: typed.size(3), IndexError)
+    return {
+        "scalar": summary(scalar),
+        "empty": summary(empty),
+        "shape": list(view.size()),
+        "view": summary(view) + [view.size(0), view.size(-1)],
+        "typed": summary(typed) + [typed.size(0), typed.size(-1)],
+        "bad_scalar_axis": "error",
+        "bad_negative_axis": "error",
+        "bad_positive_axis": "error",
+    }
+
+
+def tensor_creation(_):
+    outputs = {
+        "ascending": Tensor.linspace(5, 10, 30),
+        "descending": Tensor.linspace(5.5, -5.5, 10),
+        "integer": Tensor.linspace(5, -5, 20, dtype=dtypes.int32),
+        "half": Tensor.linspace(-2, 2, 5, dtype=dtypes.float16),
+        "empty": Tensor.linspace(1, 9, 0),
+        "singleton": Tensor.linspace(1.0000000001, 9, 1, dtype=dtypes.float64),
+        "square_eye": Tensor.eye(3),
+        "wide_eye": Tensor.eye(2, 5, dtype=dtypes.bool),
+        "tall_eye": Tensor.eye(3, 2, dtype=dtypes.int16),
+        "empty_eye": Tensor.eye(3, 0, dtype=dtypes.int32),
+    }
+    expected_error(lambda: Tensor.linspace(0, 1, -1), ValueError)
+    expected_error(lambda: Tensor.linspace(0, 1, 0, dtype=dtypes.bool), ValueError)
+    expected_error(lambda: Tensor.eye(0, -1), ValueError)
+    return {name: typed_tensor_result(x) for name, x in outputs.items()} | {
+        "bad_steps": "error", "bad_dtype": "error", "bad_eye": "error",
+    }
+
+
 def transposed_offset_view(tensor):
     x = tensor("x").realize()
     view = x[:, 1:].T.realize()
@@ -1418,6 +1463,8 @@ REFERENCE_CASES = {
     "scans_ordering": scans_ordering,
     "empty_view": empty_view,
     "scalar_roundtrip": scalar_roundtrip,
+    "tensor_metadata": tensor_metadata,
+    "tensor_creation": tensor_creation,
     "transposed_offset_view": transposed_offset_view,
     "movement_chain": movement_chain,
     "movement_padding": movement_padding,
@@ -1430,7 +1477,7 @@ BASELINE = {
     "cpu": ("layer_relu_backward", "train_sgd", "train_muon_adamw"),
     "gpu": ("layer_relu_backward", "train_muon_adamw"),
 }
-STORAGE_CASES = ("scalar_roundtrip", "empty_view", "transposed_offset_view")
+STORAGE_CASES = ("scalar_roundtrip", "empty_view", "transposed_offset_view", "tensor_metadata", "tensor_creation")
 MOVEMENT_CASES = ("movement_chain", "movement_padding")
 REDUCTION_CASES = ("axis_sum", "axis_reductions", "reduction_backward", "stable_normalization",
                    "typed_reductions", "scans_ordering")
@@ -1754,6 +1801,9 @@ def compare_keys(actual, expected, path):
 
 
 def fp32_tolerance(case, field):
+    if case == "tensor_creation" and field in ("ascending", "descending"):
+        # Allow for FP32 rounding or contraction in multiply and add.
+        return 1e-7, 1e-6
     if case in MULTI_CASES:
         # Reduction order and AdamW arithmetic can change FP32 rounding.
         return (2e-6, 2e-6) if case == "sharded_training" else (0, 0)

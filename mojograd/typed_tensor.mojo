@@ -341,6 +341,49 @@ struct TypedTensor[element: DType = DType.float32](Copyable):
                 value += step
         return Self(data^, [size], device=device)
 
+    @staticmethod
+    def linspace(
+        start: Float64,
+        stop: Float64,
+        steps: Int,
+        *,
+        device: Optional[GPU] = None,
+    ) raises -> Self:
+        """Create an inclusive linear sequence using FP32 interpolation."""
+        if steps < 0:
+            raise Error("number of steps must be nonnegative")
+        if Self.element == DType.bool:
+            raise Error("linspace does not support bool")
+        if steps == 0:
+            return Self([], [0], device=device)
+        if steps == 1:
+            return Self.full([1], start, device=device)
+        var step = Float32((stop - start) / Float64(steps - 1))
+        var first = Float32(start)
+        var data = List[Scalar[Self.element]](capacity=steps)
+        for i in range(steps):
+            var value = first + Float32(i) * step
+            data.append(_cast_value[Self.element](value))
+        return Self(data^, [steps], device=device)
+
+    @staticmethod
+    def eye(rows: Int, *, device: Optional[GPU] = None) raises -> Self:
+        """Create a square identity matrix."""
+        return Self.eye(rows, rows, device=device)
+
+    @staticmethod
+    def eye(
+        rows: Int, cols: Int, *, device: Optional[GPU] = None
+    ) raises -> Self:
+        """Create a matrix with ones on its main diagonal."""
+        var shape: List[Int] = [rows, cols]
+        var data = List[Scalar[Self.element]](
+            length=_size(shape), fill=Scalar[Self.element](0)
+        )
+        for i in range(min(rows, cols)):
+            data[i * cols + i] = Scalar[Self.element](1)
+        return Self(data^, shape^, device=device)
+
     def dtype(self) -> DType:
         return Self.element
 
@@ -349,6 +392,19 @@ struct TypedTensor[element: DType = DType.float32](Copyable):
 
     def shape(self) -> List[Int]:
         return self._layout.shape.copy()
+
+    def ndim(self) -> Int:
+        return len(self._layout.shape)
+
+    def numel(self) -> Int:
+        return self._layout.size
+
+    def size(self, axis: Int) raises -> Int:
+        return self._layout.axis_size(axis)
+
+    def nbytes(self) raises -> Int:
+        """Count bytes of logical elements, including repeated elements."""
+        return self._layout.nbytes(self.element_size())
 
     def is_gpu(self) -> Bool:
         return Bool(self._buffer.device)
