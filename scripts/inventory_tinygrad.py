@@ -187,6 +187,15 @@ MODULES = {
 # Scoped contracts where a partial implementation or a gap is already known.
 # Named differential fixtures and native assertion-only coverage are identified below.
 BEHAVIORS = [
+    ("deferred_fusion", 17, "Tensor.realize", "backend/test_schedule::TestFusionOp.test_contiguous_add",
+     "realize_all + GPU.execution_stats", "tests/run_fixtures.mojo:deferred_fusion",
+     "oracle-pass", "blocked", "three FP32 pointwise operations in one scheduled region, eager fallback and shared roots"),
+    ("deferred_training", 17, "nn.optim.SGD", "backend/test_optim::TestOptim.test_sgd",
+     "DeferredTensor.gradient + DeferredTensor.sgd_step + realize_all", "tests/run_fixtures.mojo:deferred_training",
+     "oracle-pass", "blocked", "one matmul and ReLU training step with bias, gradients and versioned plain SGD"),
+    ("deferred_adjoint", 17, "Tensor.gradient", "unit/test_gradient::TestTensorGradient.test_with_custom_gradient",
+     "DeferredTensor.gradient", "tests/run_fixtures.mojo:deferred_adjoint",
+     "oracle-pass", "blocked", "seeded reciprocal and batched vector-matrix adjoints through a reversed view"),
     ("deferred_realization", 16, "Tensor.realize", "unit/test_realize_is_realize::TestRealizeIsRealized.test_contiguous",
      "DeferredTensor.realize + DeferredTensor.to_tensor", "tests/run_fixtures.mojo:deferred_realization",
      "oracle-pass", "blocked", "shared FP32 matmul and pointwise graph, lazy metadata, retained inputs, cached reuse and isolated eager export"),

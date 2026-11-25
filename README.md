@@ -76,7 +76,13 @@ def main() raises:
     print(shared.values())           # [2.0, 3.0, 4.0]
 ```
 
-`realize()` caches the reachable graph on its originating device. `values()` and `item()` realize before reading, while `to_tensor()` exports an independent untracked eager copy. Copies and views of a deferred handle share pending writes. Each expression reads the versions visible when it was built, even if a later write is realized first. GPU execution uses the existing MAX kernels, and strided assignment uses the eager host-staging path. Deferred training and kernel fusion remain on the roadmap.
+`realize()` caches the requested value on its originating device. Use `realize_all` to schedule several outputs together, share their dependencies, and count materialized expressions and fused regions. Linear pointwise chains can run in a single CPU loop or GPU kernel. An intermediate evaluated inside a fused region can be realized separately later. Pass `fuse=False` to run the scheduled expressions individually.
+
+`values()` and `item()` realize before reading, while `to_tensor()` exports an independent untracked eager copy. Copies and views of a deferred handle share pending writes. Each expression reads the versions visible when it was built, even if a later write is realized first. Strided GPU assignment uses host staging.
+
+Set `requires_grad=True` on deferred input snapshots to retain the graph for first-order differentiation. `loss.gradient([weight.copy()])` records the gradient of a scalar loss with respect to a watched tensor. Non-scalar outputs take an explicit seed. Targets must cover their full backing in order. Call `weight.sgd_step(gradient, learning_rate)` to queue a plain SGD update. An assignment starts a new version and ends gradient propagation at that version. Compute gradients before advancing the parameters. Realize the loss and updated parameters together to share scheduled work.
+
+On a GPU, call `GPU.reset_execution_stats()` before realization and `GPU.execution_stats()` afterward to read kernel launches, copies, fills and peak live allocation bytes for that stream. Measure before calling `values()` to exclude readback. Peak live bytes count allocations owned by mojograd, including device metadata buffers. The count excludes host staging and GPU allocator or driver memory.
 
 ## Spatial operations
 

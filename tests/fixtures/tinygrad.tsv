@@ -167,3 +167,12 @@ deferred_assignment.one	-	1
 deferred_assignment.two	-	2
 deferred_views.x	2,4	1,2,3,4,5,6,7,8
 deferred_views.update	2	10,20
+deferred_fusion.x	2,3	-2,-1,0,1,2,3
+deferred_fusion.y	2,3	1,-2,3,-4,5,-6
+deferred_training.input	2,3	1,-2,3,4,0,-1
+deferred_training.weight	3,2	1,2,-1,1,2,-1
+deferred_training.bias	2	-1,2
+deferred_training.target	2,2	4,1,2,8
+deferred_adjoint.vector	2	1,2
+deferred_adjoint.matrices	2,2,2	1,0,0,1,2,1,0,2
+deferred_adjoint.seed	2,2	1,2,4,8

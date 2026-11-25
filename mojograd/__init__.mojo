@@ -1,7 +1,7 @@
 from .optim import Adam, AdamW, LAMB, LARS, Muon, Optimizer, OptimizerGroup, SGD
-from .storage import GPU
+from .storage import GPU, GPUExecutionStats
 from .tensor import Tensor
-from .deferred import DeferredTensor
+from .deferred import DeferredTensor, ScheduleStats, realize_all
 from .dtype import promote_dtype
 from .typed_tensor import TypedTensor
 from .layout import Slice

@@ -1,5 +1,7 @@
-"""Deferred FP32 forward graphs lowered through eager Tensor kernels."""
+"""Versioned FP32 expressions, scheduling, and first-order differentiation."""
 
+from std.collections import Set
+from std.math import isfinite
 from std.memory import ArcPointer
 
 from .layout import Slice, _Layout, _expand, _permute, _size, _slice
@@ -11,40 +13,95 @@ from .storage import (
     MAT,
     MUL,
     RELU,
+    RELU_BACK,
+    _Array,
+    _FUSION_STEPS,
+    _run_fused_pointwise,
     SUB,
     _broadcast_shape,
     _check_device,
 )
-from .tensor import Tensor, _MatmulShape
+from .tensor import (
+    Tensor,
+    _MatmulShape,
+    _kept_axes,
+    _matrix_shape,
+    _take_adjoint,
+)
 
 comptime _SUM = 50
 comptime _CLONE = 51
 comptime _ASSIGN = 52
+comptime _REPLACE = 53
+comptime _FILL = 54
+comptime _VIEW_ADJOINT = 55
+
+
+@fieldwise_init
+struct ScheduleStats(Copyable):
+    """Materialized expressions and fused pointwise regions in one realization.
+    """
+
+    var expressions: Int
+    var fused_regions: Int
+    var fused_operations: Int
 
 
 struct _Expression:
     # Each result has a dense backing tensor. Operand layouts index that backing.
     var op: Int
+    var shape: List[Int]
+    var size: Int
+    var tracked: Bool
+    var fill: Float32
+    var projection: Optional[_Layout]
     var inputs: List[Tuple[ArcPointer[Self], _Layout]]
     var sum_axes: List[Int]
     var keepdim: Bool
     var value: Optional[Tensor]
 
-    def __init__(out self, var value: Tensor):
-        self.op = 0
-        self.inputs = []
-        self.sum_axes = []
-        self.keepdim = False
+    def __init__(out self, var value: Tensor, tracked: Bool):
+        self = Self(0, [], value._node[].layout)
+        self.tracked = tracked
         self.value = value^
 
     def __init__(
-        out self, op: Int, var inputs: List[Tuple[ArcPointer[Self], _Layout]]
+        out self,
+        op: Int,
+        var inputs: List[Tuple[ArcPointer[Self], _Layout]],
+        layout: _Layout,
     ):
         self.op = op
+        self.shape = layout.shape.copy()
+        self.size = layout.size
+        self.tracked = False
+        for input in inputs:
+            self.tracked = self.tracked or input[0][].tracked
         self.inputs = inputs^
+        self.fill = 0
+        self.projection = None
         self.sum_axes = []
         self.keepdim = False
         self.value = None
+
+    def key(self) -> Int:
+        return Int(Pointer(to=self))
+
+    def differentiable(self) -> Bool:
+        return self.tracked and self.op != _ASSIGN and self.op != _REPLACE
+
+    def pointwise(self) -> Bool:
+        if self.size == 0:
+            return False
+        match self.op:
+            case == ADD | == SUB | == MUL | == RELU | == RECIPROCAL | == RELU_BACK:
+                for input in self.inputs:
+                    # Only scalar and linear element indexing in this kernel.
+                    if input[1].size != 1 and input[1].shape != self.shape:
+                        return False
+                return True
+            case _:
+                return False
 
     def _view(self, layout: _Layout) raises -> Tensor:
         if case .Some(value) = self.value:
@@ -54,7 +111,7 @@ struct _Expression:
     def _operand(self, index: Int) raises -> Tensor:
         return self.inputs[index][0][]._view(self.inputs[index][1])
 
-    def _execute(self) raises -> Tensor:
+    def _execute(self, device: Optional[GPU]) raises -> Tensor:
         match self.op:
             case == ADD:
                 return self._operand(0) + self._operand(1)
@@ -68,6 +125,36 @@ struct _Expression:
                 return self._operand(0).reciprocal()
             case == RELU:
                 return self._operand(0).relu()
+            case == RELU_BACK:
+                return Tensor(
+                    self._operand(0)
+                    ._node[]
+                    .dense()
+                    .binary[RELU_BACK](self._operand(1)._node[].dense()),
+                    self.shape.copy(),
+                    False,
+                )
+            case == _FILL:
+                var data: _Array
+                if case .Some(gpu) = device:
+                    data = _Array(gpu, 0)
+                else:
+                    data = _Array([])
+                return Tensor(
+                    data.filled(self.size, self.fill), self.shape.copy(), False
+                )
+            case == _VIEW_ADJOINT:
+                ref layout = self.projection.value()
+                var positions = List[Int](capacity=layout.size)
+                for index in range(layout.size):
+                    positions.append(layout.position(index))
+                return _take_adjoint(
+                    self._operand(0), self.shape, self.size, positions
+                )
+            case == _REPLACE:
+                return Tensor(
+                    self._operand(0)._node[].dense(), self.shape.copy(), False
+                )
             case == _SUM:
                 return self._operand(0).sum(self.sum_axes, keepdim=self.keepdim)
             case == _CLONE:
@@ -92,7 +179,7 @@ struct _Binding:
 
 
 struct DeferredTensor(Copyable):
-    """An opt-in FP32 forward graph with explicit realization.
+    """An opt-in FP32 graph with explicit realization.
 
     Construct from an eager tensor to snapshot its logical values. Views and
     handle copies follow assignments to their shared binding. Operations
@@ -102,12 +189,14 @@ struct DeferredTensor(Copyable):
     var _binding: ArcPointer[_Binding]
     var _layout: _Layout
 
-    def __init__(out self, source: Tensor) raises:
+    def __init__(
+        out self, source: Tensor, *, requires_grad: Bool = False
+    ) raises:
         var snapshot = source.detach().clone()
         self._layout = snapshot._node[].layout.copy()
         var device = snapshot._node[].data.buffer.device.copy()
         self._binding = ArcPointer(
-            _Binding(ArcPointer(_Expression(snapshot^)), device^)
+            _Binding(ArcPointer(_Expression(snapshot^, requires_grad)), device^)
         )
 
     def __init__(out self, binding: ArcPointer[_Binding], var layout: _Layout):
@@ -130,6 +219,20 @@ struct DeferredTensor(Copyable):
     def _capture(self) -> Tuple[ArcPointer[_Expression], _Layout]:
         return (self._binding[].current.copy(), self._layout.copy())
 
+    def _record(
+        self,
+        op: Int,
+        var inputs: List[Tuple[ArcPointer[_Expression], _Layout]],
+        var layout: _Layout,
+    ) -> Self:
+        var expr = _Expression(op, inputs^, layout)
+        return self._result(expr^, layout^)
+
+    def _filled(self, var layout: _Layout, value: Float32) -> Self:
+        var expr = _Expression(_FILL, [], layout)
+        expr.fill = value
+        return self._result(expr^, layout^)
+
     def _result(self, var expr: _Expression, var layout: _Layout) -> Self:
         var binding = ArcPointer(
             _Binding(ArcPointer(expr^), self._binding[].device.copy())
@@ -140,8 +243,9 @@ struct DeferredTensor(Copyable):
         _check_device(self._binding[].device, other._binding[].device)
         var shape = _broadcast_shape(self._layout.shape, other._layout.shape)
         var size = _size(shape)
-        return self._result(
-            _Expression(op, [self._capture(), other._capture()]),
+        return self._record(
+            op,
+            [self._capture(), other._capture()],
             _Layout(shape^, size),
         )
 
@@ -160,8 +264,9 @@ struct DeferredTensor(Copyable):
     def matmul(self, other: Self) raises -> Self:
         _check_device(self._binding[].device, other._binding[].device)
         var plan = _MatmulShape(self._layout.shape, other._layout.shape)
-        return self._result(
-            _Expression(MAT, [self._capture(), other._capture()]),
+        return self._record(
+            MAT,
+            [self._capture(), other._capture()],
             _Layout(plan.output.copy(), plan.size),
         )
 
@@ -169,8 +274,9 @@ struct DeferredTensor(Copyable):
         return self.matmul(other)
 
     def _unary[op: Int](self) -> Self:
-        return self._result(
-            _Expression(op, [self._capture()]),
+        return self._record(
+            op,
+            [self._capture()],
             _Layout(self.shape(), self._layout.size),
         )
 
@@ -214,10 +320,11 @@ struct DeferredTensor(Copyable):
         var plan = _Reduction(self._layout.shape, axes, keepdim)
         if plan.size == self._layout.size:
             return self.reshape(plan.shape.copy())
-        var expr = _Expression(_SUM, [self._capture()])
+        var layout = _Layout(plan.shape.copy(), plan.size)
+        var expr = _Expression(_SUM, [self._capture()], layout)
         expr.sum_axes = axes.copy()
         expr.keepdim = keepdim
-        return self._result(expr^, _Layout(plan.shape.copy(), plan.size))
+        return self._result(expr^, layout^)
 
     def assign(self, source: Self) raises:
         """Record a broadcast write through this handle or view."""
@@ -235,32 +342,29 @@ struct DeferredTensor(Copyable):
         ):
             raise Error("assignment source cannot broadcast to the destination")
 
-        # Reuse eager assignment's logical write order for repeated addresses.
-        self._binding[].current = ArcPointer(
-            _Expression(_ASSIGN, [self._capture(), source._capture()])
-        )
+        ref current = self._binding[].current[]
+        var backing = _Layout(current.shape.copy(), current.size)
+        var expr: _Expression
+        if (
+            self._layout.contiguous()
+            and self._layout.offset == 0
+            and self._layout.size == backing.size
+            and source._layout.shape == self._layout.shape
+        ):
+            expr = _Expression(_REPLACE, [source._capture()], backing)
+        else:
+            # Use the eager logical write order for repeated addresses.
+            expr = _Expression(
+                _ASSIGN, [self._capture(), source._capture()], backing
+            )
+        expr.tracked = current.tracked
+        self._binding[].current = ArcPointer(expr^)
 
     def realize(self) raises -> Self:
         """Cache the current expression and retain this tensor's logical view.
         """
-        if self.is_realized():
-            return self.copy()
-        var pending = List[Tuple[ArcPointer[_Expression], Bool]]()
-        pending.append((self._binding[].current.copy(), False))
-        while pending:
-            var entry = pending.pop()
-            ref node = entry[0][]
-            if node.value:
-                continue
-            if entry[1]:
-                node.value = node._execute()
-                # The cached allocation owns the result independently of its inputs.
-                node.inputs.clear()
-                node.sum_axes.clear()
-                continue
-            pending.append((entry[0].copy(), True))
-            for index in reversed(range(len(node.inputs))):
-                pending.append((node.inputs[index][0].copy(), False))
+        if not self.is_realized():
+            _ = realize_all([self.copy()])
         return self.copy()
 
     def _realized_view(self) raises -> Tensor:
@@ -278,3 +382,337 @@ struct DeferredTensor(Copyable):
         if self._layout.size != 1:
             raise Error("item requires exactly one element")
         return self._realized_view().item()
+
+    def gradient(self, targets: List[Self]) raises -> List[Self]:
+        """Record first-order gradients of a scalar without realizing it."""
+        if self._layout.shape:
+            raise Error(
+                "a non-scalar output requires an explicit gradient seed"
+            )
+        return self.gradient(targets, self._filled(_Layout([], 1), 1))
+
+    def gradient(self, targets: List[Self], seed: Self) raises -> List[Self]:
+        """Record first-order gradients of the current versions of watched tensors.
+        """
+        var device = self._binding[].device.copy()
+        _check_device(device, seed._binding[].device)
+        if self._layout.shape != seed._layout.shape:
+            raise Error("gradient seed shape must match the output")
+        for target in targets:
+            _check_device(device, target._binding[].device)
+            ref backing = target._binding[].current[]
+            if not backing.tracked:
+                raise Error("gradient targets must be watched")
+            if (
+                not target._layout.contiguous()
+                or target._layout.offset != 0
+                or target._layout.size != backing.size
+            ):
+                raise Error(
+                    "gradient targets must cover the full backing in order"
+                )
+        var outputs: List[ArcPointer[_Expression]] = [
+            self._binding[].current.copy()
+        ]
+        var order = _expression_order[True](outputs)
+        var incoming = Dict[Int, Self]()
+        _add_adjoint(incoming, self._capture(), seed)
+        for index in reversed(range(len(order))):
+            var node = order[index].copy()
+            var key = node[].key()
+            if node[].differentiable() and node[].inputs and key in incoming:
+                var grad = incoming[key].copy()
+                _propagate(node, grad, device, incoming)
+        var gradients = List[Self](capacity=len(targets))
+        for target in targets:
+            var key = target._binding[].current[].key()
+            if key in incoming:
+                gradients.append(incoming[key].reshape(target.shape()))
+            else:
+                gradients.append(
+                    self._filled(
+                        _Layout(target.shape(), target._layout.size), 0
+                    )
+                )
+        return gradients^
+
+    def sgd_step(self, gradient: Self, learning_rate: Float32) raises:
+        """Queue a plain SGD update on the current parameter version."""
+        _check_device(self._binding[].device, gradient._binding[].device)
+        if self._layout.shape != gradient._layout.shape:
+            raise Error("SGD gradient shape must match the parameter")
+        if not isfinite(learning_rate) or learning_rate < 0:
+            raise Error("learning rate must be finite and nonnegative")
+        var scale = self._filled(_Layout([], 1), learning_rate)
+        self.assign(self - gradient * scale)
+
+
+def _expression_view(
+    input: Tuple[ArcPointer[_Expression], _Layout], device: Optional[GPU]
+) -> DeferredTensor:
+    var binding = ArcPointer(_Binding(input[0].copy(), device.copy()))
+    return DeferredTensor(binding, input[1].copy())
+
+
+def _add_adjoint(
+    mut incoming: Dict[Int, DeferredTensor],
+    input: Tuple[ArcPointer[_Expression], _Layout],
+    gradient: DeferredTensor,
+) raises:
+    ref backing = input[0][]
+    ref layout = input[1]
+    var update = gradient.sum(
+        _kept_axes(layout.shape, gradient.shape())
+    ).reshape(layout.shape.copy())
+    if (
+        layout.contiguous()
+        and layout.offset == 0
+        and layout.size == backing.size
+    ):
+        update = update.reshape(backing.shape.copy())
+    else:
+        var output_layout = _Layout(backing.shape.copy(), backing.size)
+        var expr = _Expression(
+            _VIEW_ADJOINT, [update._capture()], output_layout
+        )
+        expr.projection = layout.copy()
+        update = update._result(expr^, output_layout^)
+    var key = backing.key()
+    if key in incoming:
+        incoming[key] = incoming[key] + update
+    else:
+        incoming[key] = update^
+
+
+def _transpose(value: DeferredTensor) raises -> DeferredTensor:
+    var rank = len(value._layout.shape)
+    var order = _all_axes(rank)
+    order[rank - 2] = rank - 1
+    order[rank - 1] = rank - 2
+    return value.permute(order)
+
+
+def _matmul_adjoint(
+    left: DeferredTensor,
+    right: DeferredTensor,
+    grad: DeferredTensor,
+    index: Int,
+) raises -> DeferredTensor:
+    var plan = _MatmulShape(left._layout.shape, right._layout.shape)
+    var matrix_grad = grad.reshape(_matrix_shape(plan.batch, plan.m, plan.n))
+    if index == 0:
+        var b = right.reshape([plan.k, 1]) if plan.b_vector else right.copy()
+        var update = matrix_grad @ _transpose(b)
+        if plan.a_vector:
+            var shape = plan.batch.copy()
+            shape.append(plan.k)
+            return update.reshape(shape^)
+        return update^
+    var a = left.reshape([1, plan.k]) if plan.a_vector else left.copy()
+    var update = _transpose(a) @ matrix_grad
+    if plan.b_vector:
+        var shape = plan.batch.copy()
+        shape.append(plan.k)
+        return update.reshape(shape^)
+    return update^
+
+
+def _propagate(
+    node: ArcPointer[_Expression],
+    grad: DeferredTensor,
+    device: Optional[GPU],
+    mut incoming: Dict[Int, DeferredTensor],
+) raises:
+    for i in range(len(node[].inputs)):
+        ref input = node[].inputs[i]
+        if not input[0][].tracked:
+            continue
+        var update: DeferredTensor
+        match node[].op:
+            case == ADD | == _CLONE:
+                update = grad.copy()
+            case == SUB:
+                update = grad.copy() if i == 0 else grad * grad._filled(
+                    _Layout([], 1), -1
+                )
+            case == MUL:
+                update = grad * _expression_view(node[].inputs[1 - i], device)
+            case == RELU:
+                update = grad._binary[RELU_BACK](
+                    _expression_view(input, device)
+                )
+            case == RECIPROCAL:
+                var output = _expression_view(
+                    (node.copy(), _Layout(node[].shape.copy(), node[].size)),
+                    device,
+                )
+                update = grad * (
+                    output * output * grad._filled(_Layout([], 1), -1)
+                )
+            case == _SUM:
+                var plan = _Reduction(input[1].shape, node[].sum_axes, True)
+                update = grad.reshape(plan.shape.copy()).expand(
+                    input[1].shape.copy()
+                )
+            case == MAT:
+                update = _matmul_adjoint(
+                    _expression_view(node[].inputs[0], device),
+                    _expression_view(node[].inputs[1], device),
+                    grad,
+                    i,
+                )
+            case _:
+                raise Error(
+                    "gradient of this deferred operation is unavailable"
+                )
+        _add_adjoint(incoming, input, update)
+
+
+def _expression_order[
+    gradient: Bool
+](outputs: List[ArcPointer[_Expression]],) -> List[ArcPointer[_Expression]]:
+    var order = List[ArcPointer[_Expression]]()
+    var seen = Set[Int]()
+    var pending = List[Tuple[ArcPointer[_Expression], Bool]]()
+    for output in reversed(outputs):
+        pending.append((output.copy(), False))
+    while pending:
+        var entry = pending.pop()
+        ref node = entry[0][]
+        if entry[1]:
+            order.append(entry[0].copy())
+            continue
+        comptime if gradient:
+            if not node.tracked:
+                continue
+        else:
+            if node.value:
+                continue
+        var key = node.key()
+        if key in seen:
+            continue
+        seen.add(key)
+        pending.append((entry[0].copy(), True))
+        comptime if gradient:
+            if not node.differentiable():
+                continue
+        for index in reversed(range(len(node.inputs))):
+            pending.append((node.inputs[index][0].copy(), False))
+    return order^
+
+
+def _pointwise_chain(
+    root: ArcPointer[_Expression], uses: Dict[Int, Int]
+) -> List[ArcPointer[_Expression]]:
+    var chain: List[ArcPointer[_Expression]] = [root.copy()]
+    if not root[].pointwise():
+        return chain^
+    while len(chain) < _FUSION_STEPS:
+        ref output = chain[len(chain) - 1][]
+        var next_index = -1
+        for index in range(len(output.inputs)):
+            ref input = output.inputs[index]
+            ref node = input[0][]
+            ref layout = input[1]
+            # A fused producer must be read in full and in its original order.
+            if (
+                not node.value
+                and uses.get(node.key(), 0) == 1
+                and layout.contiguous()
+                and layout.offset == 0
+                and layout.size == output.size
+                and layout.size == node.size
+                and node.pointwise()
+            ):
+                next_index = index
+                break
+        if next_index < 0:
+            break
+        chain.append(output.inputs[next_index][0].copy())
+    return chain^
+
+
+def _execute_chain(chain: List[ArcPointer[_Expression]]) raises -> Tensor:
+    var operands = List[_Array](capacity=_FUSION_STEPS + 1)
+    var program: UInt32 = 0
+    for step in range(len(chain)):
+        var index = len(chain) - 1 - step
+        ref node = chain[index][]
+        var instruction = UInt32(node.op)
+        if step == 0:
+            operands.append(node._operand(0)._node[].dense())
+        if len(node.inputs) == 2:
+            var right = 1
+            if (
+                step != 0
+                and node.inputs[1][0][].key() == chain[index + 1][].key()
+            ):
+                right = 0
+                instruction |= 64
+            instruction |= UInt32(len(operands)) << 4
+            operands.append(node._operand(right)._node[].dense())
+        program |= instruction << UInt32(8 * step)
+    ref root = chain[0][]
+    return Tensor(
+        _run_fused_pointwise(operands, root.size, program),
+        root.shape.copy(),
+        False,
+    )
+
+
+def realize_all(
+    outputs: List[DeferredTensor], *, fuse: Bool = True
+) raises -> ScheduleStats:
+    """Realize outputs on one device, sharing their already computed dependencies.
+    """
+    var stats = ScheduleStats(0, 0, 0)
+    if not outputs:
+        return stats^
+    var device = outputs[0]._binding[].device.copy()
+    var roots = List[ArcPointer[_Expression]](capacity=len(outputs))
+    for output in outputs:
+        _check_device(device, output._binding[].device)
+        roots.append(output._binding[].current.copy())
+    var order = _expression_order[False](roots)
+    var chains = Dict[Int, List[ArcPointer[_Expression]]]()
+    var inlined = Set[Int]()
+    if fuse:
+        var uses = Dict[Int, Int]()
+        for root in roots:
+            var key = root[].key()
+            uses[key] = uses.get(key, 0) + 1
+        for expression in order:
+            for input in expression[].inputs:
+                var key = input[0][].key()
+                uses[key] = uses.get(key, 0) + 1
+        for i in reversed(range(len(order))):
+            var key = order[i][].key()
+            if key in inlined:
+                continue
+            var chain = _pointwise_chain(order[i], uses)
+            if len(chain) > 1:
+                for j in range(1, len(chain)):
+                    inlined.add(chain[j][].key())
+                chains[key] = chain^
+    # Pop ownership as work completes so the schedule itself cannot extend
+    # the lifetime of materialized inputs beyond their final consumer.
+    order.reverse()
+    while order:
+        var expression = order.pop()
+        ref node = expression[]
+        var key = node.key()
+        if key in inlined:
+            continue
+        if key in chains:
+            var chain = chains.pop(key)
+            node.value = _execute_chain(chain)
+            stats.fused_regions += 1
+            stats.fused_operations += len(chain)
+        else:
+            node.value = node._execute(device)
+        stats.expressions += 1
+        if not node.differentiable():
+            node.inputs.clear()
+            node.sum_axes.clear()
+            node.projection = None
+    return stats^

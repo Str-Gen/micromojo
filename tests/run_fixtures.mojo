@@ -5,7 +5,15 @@ from std.math import inf, isnan, nan
 from std.testing import assert_equal, assert_false, assert_raises, assert_true
 
 from mojograd import Adam, AdamW, GPU, LAMB, LARS, Muon, OptimizerGroup, RNG
-from mojograd import DeferredTensor, SGD, Slice, Tensor, TypedTensor
+from mojograd import (
+    DeferredTensor,
+    GPUExecutionStats,
+    realize_all,
+    SGD,
+    Slice,
+    Tensor,
+    TypedTensor,
+)
 from mojograd import (
     BatchNorm,
     Conv2d,
@@ -1795,6 +1803,169 @@ def deferred_views(fixture: Fixture) raises:
     fixture.emit("scalar", scalar.to_tensor())
 
 
+def pointwise_chain(
+    x: DeferredTensor, y: DeferredTensor
+) raises -> DeferredTensor:
+    return (y - x * y).relu()
+
+
+def deferred_fusion(fixture: Fixture) raises:
+    var x = DeferredTensor(fixture.tensor("x"))
+    var y = DeferredTensor(fixture.tensor("y"))
+    var product = x * y
+    var output = (y - product).relu()
+    var unfused = pointwise_chain(x, y)
+    if case .Some(device) = fixture.device:
+        device.reset_execution_stats()
+    var stats = realize_all([output.copy()])
+    assert_equal(stats.expressions, 1)
+    assert_equal(stats.fused_regions, 1)
+    assert_equal(stats.fused_operations, 3)
+    assert_false(product.is_realized())
+    assert_equal(realize_all([output.copy()]).expressions, 0)
+    if case .Some(device) = fixture.device:
+        var fused = device.execution_stats()
+        assert_equal(fused.kernel_launches, 1)
+        assert_equal(fused.host_to_device, 0)
+        assert_equal(fused.device_to_host, 0)
+        assert_equal(fused.device_to_device, 0)
+        assert_equal(fused.peak_live_bytes, fused.live_bytes)
+        report_gpu_stats("pointwise fused", fused)
+        device.reset_execution_stats()
+    var separate = realize_all([unfused.copy()], fuse=False)
+    assert_equal(separate.expressions, 3)
+    assert_equal(separate.fused_regions, 0)
+    if case .Some(device) = fixture.device:
+        var stats = device.execution_stats()
+        assert_equal(stats.kernel_launches, 3)
+        assert_equal(stats.host_to_device, 0)
+        assert_equal(stats.device_to_host, 0)
+        assert_true(stats.peak_live_bytes > stats.live_bytes)
+        report_gpu_stats("pointwise unfused", stats)
+    print(
+        t"# pointwise expressions"
+        t" fused={stats.expressions} unfused={separate.expressions}"
+    )
+    assert_equal(
+        product.values(), (fixture.tensor("x") * fixture.tensor("y")).values()
+    )
+    assert_equal(output.values(), unfused.values())
+    fixture.emit("output", output.to_tensor())
+
+    # Multiple roots keep a shared producer available to both consumers.
+    var shared = x * y
+    var left = (x - shared).relu()
+    var right = (shared - y).relu()
+    var joint = realize_all([left.copy(), right.copy()])
+    assert_true(shared.is_realized())
+    assert_equal(joint.expressions, 3)
+    assert_equal(joint.fused_regions, 2)
+    fixture.emit("left", left.to_tensor())
+    fixture.emit("right", right.to_tensor())
+
+
+def report_gpu_stats(label: String, stats: GPUExecutionStats):
+    print(
+        t"# {label} launches={stats.kernel_launches} "
+        t"uploads={stats.host_to_device} downloads={stats.device_to_host} "
+        t"device_copies={stats.device_to_device} fills={stats.fills} "
+        t"live_bytes={stats.live_bytes} peak_live_bytes={stats.peak_live_bytes}"
+    )
+
+
+def deferred_training(fixture: Fixture) raises:
+    var input = fixture.tensor("input")
+    var weight = fixture.tensor("weight", tracked=True)
+    var bias = fixture.tensor("bias", tracked=True)
+    var target = fixture.tensor("target")
+    var eager_logits = (input @ weight + bias).relu()
+    var residual = eager_logits - target
+    var eager_loss = (residual * residual).sum()
+    eager_loss.backward()
+    var optimizer = SGD([weight.copy(), bias.copy()], lr=0.0625)
+
+    var x = DeferredTensor(input)
+    var w = DeferredTensor(weight, requires_grad=True)
+    var b = DeferredTensor(bias, requires_grad=True)
+    var answer = DeferredTensor(target)
+    var weight_alias = w.copy()
+    var logits = (x @ w + b).relu()
+    var error = logits - answer
+    var loss = (error * error).sum()
+    var before = w.clone()
+    if case .Some(device) = fixture.device:
+        device.reset_execution_stats()
+    var gradients = loss.gradient([w.copy(), b.copy()])
+    with assert_raises():
+        w.sgd_step(gradients[1], 0.0625)
+    w.sgd_step(gradients[0], 0.0625)
+    b.sgd_step(gradients[1], 0.0625)
+    assert_false(loss.is_realized())
+    assert_false(gradients[0].is_realized())
+    assert_false(weight_alias.is_realized())
+    if case .Some(device) = fixture.device:
+        assert_equal(device.execution_stats().kernel_launches, 0)
+        assert_equal(device.execution_stats().host_to_device, 0)
+    var outputs: List[DeferredTensor] = [
+        weight_alias.copy(),
+        b.copy(),
+        loss.copy(),
+        logits.copy(),
+        gradients[0].copy(),
+        gradients[1].copy(),
+        before.copy(),
+    ]
+    var stats = realize_all(outputs)
+    assert_true(stats.fused_regions >= 2)
+    assert_equal(realize_all(outputs).expressions, 0)
+    if case .Some(device) = fixture.device:
+        assert_equal(device.execution_stats().device_to_host, 0)
+        report_gpu_stats("training step", device.execution_stats())
+    print(
+        t"# training"
+        t" expressions={stats.expressions} fused_regions={stats.fused_regions} fused_operations={stats.fused_operations}"
+    )
+    assert_equal(before.values(), weight.values())
+    assert_equal(logits.values(), eager_logits.values())
+    assert_equal(loss.item(), eager_loss.item())
+    assert_equal(gradients[0].values(), weight.grad_tensor().values())
+    assert_equal(gradients[1].values(), bias.grad_tensor().values())
+    optimizer.step()
+    assert_equal(weight_alias.values(), weight.values())
+    assert_equal(b.values(), bias.values())
+    fixture.emit("logits", logits.to_tensor())
+    fixture.emit("loss", loss.to_tensor())
+    fixture.emit("dw", gradients[0].to_tensor())
+    fixture.emit("db", gradients[1].to_tensor())
+    fixture.emit("weight", weight_alias.to_tensor())
+    fixture.emit("bias", b.to_tensor())
+
+
+def deferred_adjoint(fixture: Fixture) raises:
+    var vector = fixture.tensor("vector", tracked=True)
+    var matrices = fixture.tensor("matrices", tracked=True)
+    var seed = fixture.tensor("seed")
+    var x = DeferredTensor(vector, requires_grad=True)
+    var m = DeferredTensor(matrices, requires_grad=True)
+    var unused = DeferredTensor(vector, requires_grad=True)
+    var reverse: List[Slice] = [Slice(step=-1)]
+    var output = (x.slice(reverse) @ m).reciprocal()
+    var reference = (vector.slice(reverse) @ matrices).reciprocal()
+    assert_equal(output.values(), reference.values())
+    # Watched edges are available even when the forward result is cached.
+    var gradients = output.gradient(
+        [x.copy(), m.copy(), unused.copy()], DeferredTensor(seed)
+    )
+    var expected = reference.gradient([vector.copy(), matrices.copy()], seed)
+    for i in range(2):
+        assert_equal(gradients[i].values(), expected[i].values())
+    assert_equal(gradients[2].values(), [0.0, 0.0])
+    fixture.emit("output", output.to_tensor())
+    fixture.emit("dx", gradients[0].to_tensor())
+    fixture.emit("dm", gradients[1].to_tensor())
+    fixture.emit("unused", gradients[2].to_tensor())
+
+
 def main() raises:
     var args = argv()
     if len(args) < 4:
@@ -1811,6 +1982,12 @@ def main() raises:
     for index in range(3, len(args)):
         fixture.name = String(args[index])
         match fixture.name:
+            case "deferred_fusion":
+                deferred_fusion(fixture)
+            case "deferred_training":
+                deferred_training(fixture)
+            case "deferred_adjoint":
+                deferred_adjoint(fixture)
             case "deferred_realization":
                 deferred_realization(fixture)
             case "deferred_assignment":

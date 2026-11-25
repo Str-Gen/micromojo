@@ -4,7 +4,7 @@ from max.gpu import global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
 from std.math import ceildiv, sqrt
 from std.memory import ArcPointer
-from std.sys import has_accelerator
+from std.sys import has_accelerator, size_of
 
 from .layout import _Layout, _layout_position
 from .pointwise import _float_unary, RECIPROCAL, LOG2, SIGMOID, TANH
@@ -37,16 +37,41 @@ comptime LAMB_RATIO = 41
 comptime _BLOCK = 128
 
 
+@fieldwise_init
+struct GPUExecutionStats(Copyable):
+    """Per-stream enqueues and bytes owned by live mojograd GPU allocations."""
+
+    var kernel_launches: Int
+    var host_to_device: Int
+    var device_to_host: Int
+    var device_to_device: Int
+    var fills: Int
+    var live_bytes: Int
+    var peak_live_bytes: Int
+
+    @staticmethod
+    def _starting_at(live_bytes: Int) -> Self:
+        return Self(0, 0, 0, 0, 0, live_bytes, live_bytes)
+
+
 struct GPU(Copyable):
     """A shared execution stream. Use one instance for tensors in a graph."""
 
     var _ctx: ArcPointer[DeviceContext]
+    var _stats: ArcPointer[GPUExecutionStats]
 
     def __init__(out self) raises:
         comptime if has_accelerator():
             self._ctx = ArcPointer(DeviceContext())
+            self._stats = ArcPointer(GPUExecutionStats._starting_at(0))
         else:
             raise Error("Mojo could not detect a GPU")
+
+    def execution_stats(self) -> GPUExecutionStats:
+        return self._stats[].copy()
+
+    def reset_execution_stats(self):
+        self._stats[] = GPUExecutionStats._starting_at(self._stats[].live_bytes)
 
 
 def _check_device(left: Optional[GPU], right: Optional[GPU]) raises:
@@ -62,6 +87,12 @@ def _check_device(left: Optional[GPU], right: Optional[GPU]) raises:
 struct _Allocation[dtype: DType]:
     var host: List[Scalar[Self.dtype]]
     var device: Optional[ArcPointer[DeviceBuffer[Self.dtype]]]
+    var stats: Optional[ArcPointer[GPUExecutionStats]]
+    var bytes: Int
+
+    def __deinit__(deinit self):
+        if case .Some(stats) = self.stats:
+            stats[].live_bytes -= self.bytes
 
 
 struct _Buffer[dtype: DType](Copyable):
@@ -75,11 +106,16 @@ struct _Buffer[dtype: DType](Copyable):
     def __init__(out self, var data: List[Scalar[Self.dtype]]):
         self.size = len(data)
         self.device = None
-        self._allocation = ArcPointer(_Allocation[Self.dtype](data^, None))
+        self._allocation = ArcPointer(
+            _Allocation[Self.dtype](data^, None, None, 0)
+        )
 
     def __init__(out self, device: GPU, size: Int) raises:
         if size < 0:
             raise Error("buffer size must be nonnegative")
+        comptime element_bytes = size_of[Scalar[Self.dtype]]()
+        if size > Int.MAX // element_bytes:
+            raise Error("device buffer byte size exceeds Int")
         self.size = size
         self.device = device.copy()
         # Keep the stream and shared identity even when no bytes are needed.
@@ -88,7 +124,15 @@ struct _Buffer[dtype: DType](Copyable):
             allocation = ArcPointer(
                 device._ctx[].enqueue_create_buffer[Self.dtype](size)
             )
-        self._allocation = ArcPointer(_Allocation[Self.dtype]([], allocation^))
+        var bytes = size * element_bytes
+        ref stats = device._stats[]
+        stats.live_bytes += bytes
+        stats.peak_live_bytes = max(stats.peak_live_bytes, stats.live_bytes)
+        self._allocation = ArcPointer(
+            _Allocation[Self.dtype](
+                [], allocation^, device._stats.copy(), bytes
+            )
+        )
 
     def resident(self) raises -> ArcPointer[DeviceBuffer[Self.dtype]]:
         if case .Some(allocation) = self._allocation[].device:
@@ -104,6 +148,7 @@ struct _Buffer[dtype: DType](Copyable):
             for i in range(len(data)):
                 staging[i] = data[i]
             ctx.enqueue_copy(result.resident()[], staging)
+            device._stats[].host_to_device += 1
         return result^
 
     def from_host(self, var data: List[Scalar[Self.dtype]]) raises -> Self:
@@ -119,6 +164,7 @@ struct _Buffer[dtype: DType](Copyable):
             return
         if case .Some(device) = self.device:
             device._ctx[].enqueue_copy(self.resident()[], source.resident()[])
+            device._stats[].device_to_device += 1
         else:
             self._allocation[].host = source._allocation[].host.copy()
 
@@ -138,6 +184,7 @@ struct _Buffer[dtype: DType](Copyable):
             for i in range(self.size):
                 staging[i] = data[i]
             ctx.enqueue_copy(self.resident()[], staging)
+            device._stats[].host_to_device += 1
             return
         for i in range(len(positions)):
             if positions[i] >= 0:
@@ -150,6 +197,7 @@ struct _Buffer[dtype: DType](Copyable):
             ref ctx = device._ctx[]
             var staging = ctx.enqueue_create_host_buffer[Self.dtype](self.size)
             ctx.enqueue_copy(staging, self.resident()[])
+            device._stats[].device_to_host += 1
             ctx.synchronize()
             var data = List[Scalar[Self.dtype]](capacity=self.size)
             for i in range(self.size):
@@ -179,6 +227,7 @@ struct _Buffer[dtype: DType](Copyable):
                     grid_dim=ceildiv(count, _BLOCK),
                     block_dim=_BLOCK,
                 )
+                device._stats[].kernel_launches += 1
                 return result^
         ref source = self._allocation[].host
         var values = List[Scalar[Self.dtype]](capacity=count)
@@ -206,6 +255,7 @@ struct _Buffer[dtype: DType](Copyable):
                     device._ctx[].enqueue_copy(
                         result.resident()[], self.resident()[]
                     )
+                    device._stats[].device_to_device += 1
                 return result^
             return Self(self._allocation[].host.copy())
         if layout.size == 0 or self.size == 0:
@@ -221,6 +271,7 @@ struct _Buffer[dtype: DType](Copyable):
                 else:
                     var result = Self(device, layout.size)
                     result.resident()[].enqueue_fill(fill)
+                    device._stats[].fills += 1
                     return result^
             return Self(List[Scalar[Self.dtype]](length=layout.size, fill=fill))
 
@@ -244,6 +295,7 @@ struct _Buffer[dtype: DType](Copyable):
                     grid_dim=ceildiv(layout.size, _BLOCK),
                     block_dim=_BLOCK,
                 )
+                device._stats[].kernel_launches += 1
                 return result^
         ref data = self._allocation[].host
         var values = List[Scalar[Self.dtype]](capacity=layout.size)
@@ -275,6 +327,7 @@ struct _Buffer[dtype: DType](Copyable):
                     grid_dim=1,
                     block_dim=1,
                 )
+                device._stats[].kernel_launches += 1
                 return
         self._allocation[].host[index] = value
 
@@ -646,6 +699,7 @@ struct _Array(Copyable):
             var result = Self(device, size)
             if size > 0:
                 result.buffer.resident()[].enqueue_fill(value)
+                device._stats[].fills += 1
             return result^
         return Self(List[Float32](length=size, fill=value))
 
@@ -687,6 +741,7 @@ struct _Array(Copyable):
                     grid_dim=ceildiv(size, _BLOCK),
                     block_dim=_BLOCK,
                 )
+                device._stats[].kernel_launches += 1
                 return result^
         var update = List[Float32](length=size, fill=0)
         ref incoming = self.buffer._allocation[].host
@@ -717,6 +772,7 @@ struct _Array(Copyable):
                         grid_dim=ceildiv(count, _BLOCK),
                         block_dim=_BLOCK,
                     )
+                    device._stats[].kernel_launches += 1
                 return result^
         var geometry = List[Int64](capacity=len(positions))
         for position in positions:
@@ -771,6 +827,7 @@ struct _Array(Copyable):
                     grid_dim=ceildiv(size, _BLOCK),
                     block_dim=_BLOCK,
                 )
+                device._stats[].kernel_launches += 1
                 return result^
         var result = List[Float32](capacity=size)
         for i in range(size):
@@ -843,6 +900,7 @@ struct _Array(Copyable):
                     grid_dim=ceildiv(lines.count, _BLOCK),
                     block_dim=_BLOCK,
                 )
+                device._stats[].kernel_launches += 1
                 return result^
         var data = List[Float32](length=self.size(), fill=0)
         for line in range(lines.count):
@@ -887,6 +945,7 @@ struct _Array(Copyable):
                     grid_dim=ceildiv(size, _BLOCK),
                     block_dim=_BLOCK,
                 )
+                device._stats[].kernel_launches += 1
                 return result^
         var data = List[Float32](capacity=size)
         for i in range(size):
@@ -900,3 +959,104 @@ struct _Array(Copyable):
                 )
             )
         return Self(data^)
+
+
+# A program starts with operand 0 and applies up to three pointwise steps.
+# Each byte holds the eager opcode, RHS operand slot, and a swap bit.
+comptime _FUSION_STEPS = 3
+
+
+def _fused_pointwise(
+    index: Int,
+    a: ImmPointer[Float32, _],
+    b: ImmPointer[Float32, _],
+    c: ImmPointer[Float32, _],
+    d: ImmPointer[Float32, _],
+    program: UInt32,
+    scalars: UInt32,
+) -> Float32:
+    var value = a[unsafe_offset=0 if scalars & 1 else index]
+    comptime for step in range(_FUSION_STEPS):
+        var instruction = (program >> UInt32(8 * step)) & 255
+        var op = instruction & 15
+        if op == RELU:
+            value = value if value > 0 else 0
+        elif op == RECIPROCAL:
+            value = _float_unary[RECIPROCAL](value)
+        elif op != 0:
+            var slot = Int((instruction >> 4) & 3)
+            var i = 0 if scalars & (UInt32(1) << UInt32(slot)) else index
+            var rhs = b[unsafe_offset=i] if slot == 1 else (
+                c[unsafe_offset=i] if slot == 2 else d[unsafe_offset=i]
+            )
+            var left = rhs if instruction & 64 else value
+            var right = value if instruction & 64 else rhs
+            match op:
+                case == ADD:
+                    value = left + right
+                case == SUB:
+                    value = left - right
+                case == MUL:
+                    value = left * right
+                case == RELU_BACK:
+                    value = left if right > 0 else 0
+    return value
+
+
+def _fused_pointwise_kernel(
+    a: ImmPointer[Float32, ImmUntrackedOrigin],
+    b: ImmPointer[Float32, ImmUntrackedOrigin],
+    c: ImmPointer[Float32, ImmUntrackedOrigin],
+    d: ImmPointer[Float32, ImmUntrackedOrigin],
+    dst: MutPointer[Float32, MutUntrackedOrigin],
+    size: Int64,
+    program: UInt32,
+    scalars: UInt32,
+):
+    var i = global_idx.x
+    if i < Int(size):
+        dst[unsafe_offset=i] = _fused_pointwise(i, a, b, c, d, program, scalars)
+
+
+def _run_fused_pointwise(
+    operands: List[_Array], size: Int, program: UInt32
+) raises -> _Array:
+    var scalars: UInt32 = 0
+    for slot in range(len(operands)):
+        if operands[slot].size() == 1:
+            scalars |= UInt32(1) << UInt32(slot)
+    ref a = operands[0].buffer
+    ref b = operands[min(1, len(operands) - 1)].buffer
+    ref c = operands[min(2, len(operands) - 1)].buffer
+    ref d = operands[min(3, len(operands) - 1)].buffer
+    comptime if has_accelerator():
+        if case .Some(device) = a.device:
+            var result = _Array(device, size)
+            device._ctx[].enqueue_function[_fused_pointwise_kernel](
+                a.resident()[],
+                b.resident()[],
+                c.resident()[],
+                d.resident()[],
+                result.buffer.resident()[],
+                Int64(size),
+                program,
+                scalars,
+                grid_dim=ceildiv(size, _BLOCK),
+                block_dim=_BLOCK,
+            )
+            device._stats[].kernel_launches += 1
+            return result^
+    var data = List[Float32](capacity=size)
+    for i in range(size):
+        data.append(
+            _fused_pointwise(
+                i,
+                a._allocation[].host.unsafe_ptr(),
+                b._allocation[].host.unsafe_ptr(),
+                c._allocation[].host.unsafe_ptr(),
+                d._allocation[].host.unsafe_ptr(),
+                program,
+                scalars,
+            )
+        )
+    return _Array(data^)

@@ -1097,7 +1097,40 @@ def deferred_views(tensor):
                  empty=empty, scalar=empty.sum()).items()} | {"overlap": overlap}
 
 
+def deferred_fusion(tensor):
+    x, y = tensor("x"), tensor("y")
+    shared = x * y
+    return {name: tensor_result(value) for name, value in
+            dict(output=(y - shared).relu(), left=(x - shared).relu(), right=(shared - y).relu()).items()}
+
+
+def deferred_training(tensor):
+    x, w, b, target = (tensor(name).realize() for name in ("input", "weight", "bias", "target"))
+    optimizer = nn.optim.SGD([w, b], lr=0.0625)
+    logits = (x @ w + b).relu()
+    residual = logits - target
+    loss = (residual * residual).sum()
+    loss.backward()
+    results = {name: tensor_result(value) for name, value in
+               dict(logits=logits, loss=loss, dw=w.grad, db=b.grad).items()}
+    with Context(TRAINING=1):
+        optimizer.step()
+    return results | dict(weight=tensor_result(w), bias=tensor_result(b))
+
+
+def deferred_adjoint(tensor):
+    x, matrices, seed = (tensor(name) for name in ("vector", "matrices", "seed"))
+    unused = tensor("vector")
+    output = (x[::-1] @ matrices).reciprocal()
+    dx, dm, zero = output.gradient(x, matrices, unused, gradient=seed)
+    return {name: typed_tensor_result(value) for name, value in
+            dict(output=output, dx=dx, dm=dm, unused=zero).items()}
+
+
 REFERENCE_CASES = {
+    "deferred_fusion": deferred_fusion,
+    "deferred_training": deferred_training,
+    "deferred_adjoint": deferred_adjoint,
     "deferred_realization": deferred_realization,
     "deferred_assignment": deferred_assignment,
     "deferred_views": deferred_views,
@@ -1177,7 +1210,8 @@ SPATIAL_CASES = ("spatial_convolution", "spatial_transposed", "spatial_rank",
 NN_CASES = ("offline_classifier", "normalization_layers", "spatial_layers", "sequence_layers", "attention_layer",
             "categorical_losses", "offline_records")
 OPTIMIZER_CASES = ("optimizer_groups", "optimizer_muon", "optimizer_fused")
-DEFERRED_CASES = ("deferred_realization", "deferred_assignment", "deferred_views")
+DEFERRED_CASES = ("deferred_realization", "deferred_assignment", "deferred_views",
+                  "deferred_fusion", "deferred_training", "deferred_adjoint")
 OPEN_CASES = ()
 TENSOR_FIELDS = {"shape", "dtype", "device", "values"}
 
@@ -1440,6 +1474,9 @@ def run_mojo(backend, cases):
 def parse_mojo(output, cases):
     results = {case: {} for case in cases}
     for line in output.splitlines():
+        if line.startswith("# "):
+            print(line[2:], flush=True)
+            continue
         key, payload = line.split("\t", 1)
         case, field = key.split(".", 1)
         if case not in results or not field or field in results[case]:
@@ -1797,6 +1834,13 @@ def check_negative_controls(actual, expected, passed):
         require_rejection("deferred read version", "deferred_assignment.before.values[0]",
                           lambda: compare_case("deferred_assignment", wrong_version,
                                                expected["deferred_assignment"], "CPU"))
+
+    if "deferred_training" in passed:
+        stale_weight = deepcopy(actual["deferred_training"])
+        stale_weight["weight"]["values"][1] = 2.0
+        require_rejection("missing deferred SGD update", "deferred_training.weight.values[1]",
+                          lambda: compare_case("deferred_training", stale_weight,
+                                               expected["deferred_training"], "CPU"))
 
     layer_actual, layer_expected = actual["layer_relu_backward"], expected["layer_relu_backward"]
     wrong_dtype = deepcopy(layer_actual)

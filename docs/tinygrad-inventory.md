@@ -1,6 +1,6 @@
 # tinygrad 0.14.0 behavior inventory
 
-The [tracked report](tinygrad-inventory.tsv) has 498 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 77 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 82 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
+The [tracked report](tinygrad-inventory.tsv) has 501 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 77 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 85 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
 
 ## Reproduce
 
@@ -259,6 +259,23 @@ pixi run --locked mojo run -I . tests/run_fixtures.mojo tests/fixtures/tinygrad.
     deferred_realization deferred_assignment deferred_views
 ```
 
-`DeferredTensor` owns a versioned forward graph and dispatches each node through the existing CPU or MAX tensor path. Assignment preserves handle and view visibility by replacing the current version with a new allocation. Expressions that captured earlier versions keep them alive until their consumers have run. Strided GPU writes use the existing host staging path. Deferred typed operations, backward, optimizer scheduling, fusion, and in-place physical buffer reuse for deferred writes remain open.
+`DeferredTensor` owns a versioned graph. Assignment preserves handle and view visibility by replacing the current version. Expressions that captured earlier versions keep them alive until their consumers have run. Strided GPU writes use host staging.
 
 The named runner built for `sm_120`. NVML initialization returned code 9 before any GPU assertion. The v0.16 gate remains open pending RTX runtime verification.
+
+## Scheduled FP32 training and fusion
+
+| Fixture | CPU coverage against tinygrad 0.14.0 |
+| --- | --- |
+| `deferred_fusion` | Subtraction with the fused operand on the right, eager fallback, later realization of an inlined intermediate, and two outputs sharing a materialized producer. |
+| `deferred_training` | The logits, loss, parameter gradients and plain SGD updates of a matmul and ReLU layer with broadcast bias. Native assertions compare with eager Mojo and check old parameter reads, repeated realization and invalid gradient shapes. |
+| `deferred_adjoint` | Seeded adjoints for batched vector-matrix products through a reversed view and reciprocal. Native differentiation starts after forward realization and also covers a disconnected target. |
+
+The CPU chain materialized one expression with fusion enabled and three with fusion disabled. The training fixture materialized 18 expressions, including three fused regions containing seven operations. The 13 tensor observations matched the pinned CPU oracle exactly. The GPU runner checks one versus three pointwise kernel enqueues, transfer counts and peak live allocation bytes, and reports the corresponding counters for a full step.
+
+```sh
+pixi run --locked mojo build -I . --target-accelerator sm_120 tests/run_fixtures.mojo -o /tmp/mojograd-fixtures-gpu
+/tmp/mojograd-fixtures-gpu tests/fixtures/tinygrad.tsv gpu deferred_fusion deferred_training deferred_adjoint
+```
+
+GPU runtime evidence is pending because NVML initialization returned code 9. The v0.17 gate remains open. The scheduler handles linear regions of up to three pointwise operations, first-order FP32 differentiation and plain SGD. General fusion, stateful deferred optimizers, typed graphs and higher derivatives remain open.
