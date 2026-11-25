@@ -217,6 +217,22 @@ def _apply[
             comptime assert False, "unknown binary operation"
 
 
+def _bitcast_shape[
+    input_width: Int, output_width: Int
+](var shape: List[Int]) raises -> List[Int]:
+    comptime if input_width != output_width:
+        if not shape:
+            raise Error("scalar bitcast requires equal element sizes")
+        var axis = len(shape) - 1
+        if shape[axis] > Int.MAX // input_width:
+            raise Error("bitcast row size exceeds Int")
+        var row_bytes = shape[axis] * input_width
+        if row_bytes % output_width != 0:
+            raise Error("unsupported size in bitcast")
+        shape[axis] = row_bytes // output_width
+    return shape^
+
+
 struct TypedTensor[element: DType = DType.float32](Copyable):
     """A concrete-dtype tensor. Device operations stage through the host."""
 
@@ -681,17 +697,9 @@ struct TypedTensor[element: DType = DType.float32](Copyable):
         else:
             comptime input_width = _width[Self.element]()
             comptime output_width = _width[to]()
-            var shape = self.shape()
-            comptime if input_width != output_width:
-                if not shape:
-                    raise Error("scalar bitcast requires equal element sizes")
-                var last = len(shape) - 1
-                if shape[last] > Int.MAX // input_width:
-                    raise Error("bitcast row size exceeds Int")
-                var row_bytes = shape[last] * input_width
-                if row_bytes % output_width != 0:
-                    raise Error("unsupported size in bitcast")
-                shape[last] = row_bytes // output_width
+            var shape = _bitcast_shape[input_width, output_width](
+                self.shape()
+            )
             var size = _size(shape)
             var result = List[Scalar[to]](capacity=size)
             if size != 0:

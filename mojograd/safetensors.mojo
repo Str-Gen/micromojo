@@ -368,5 +368,5 @@ def _temporary_directory(path: String) raises -> String:
     template.append(0)
     var result = external_call["mkdtemp", UInt](template.unsafe_ptr())
     if result == 0:
-        raise Error(t"unable to create a temporary checkpoint alongside {path}")
+        raise Error(t"unable to create a temporary directory alongside {path}")
     return String(from_utf8=Span(template)[0 : len(template) - 1])

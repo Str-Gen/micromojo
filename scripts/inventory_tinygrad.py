@@ -176,6 +176,17 @@ RUNTIMES = {
     "TINYFS": ("Content-addressed tensor storage", "unit/test_tinyfs::TestTinyFS.test_roundtrip_uint8"),
     "WEBGPU": ("WGSL execution with queue synchronization", "web/test_webgpu.js"),
 }
+RUNTIME_ENTRY_POINTS = {
+    "AMD": ("GPU (MAX HIP)", "tests/compare_runtime.py"),
+    "CPU": ("Tensor + TypedTensor", "tests/compare_runtime.py"),
+    "CUDA": ("GPU + Tensor.on_gpu (MAX CUDA)", "tests/compare_runtime.py"),
+    "DISK": ("DiskTensor + FileTensor", "tests/compare_runtime.py"),
+    "HIP": ("GPU (MAX HIP)", "tests/compare_runtime.py"),
+    "METAL": ("GPU (Apple AIR build)", "tests/compare_runtime.py"),
+    "NULL": ("inspect_schedule (inspection)", "tests/compare_runtime.py"),
+    "NV": ("GPU + Tensor.on_gpu (MAX CUDA subset)", "tests/compare_runtime.py"),
+    "PYTHON": ("Tensor (host arithmetic reference)", "tests/compare_runtime.py"),
+}
 MODULES = {
     "nn": (13, None), "nn.datasets": (13, None), "nn.optim": (14, None), "nn.state": (15, None),
     "nn.onnx": (21, "OnnxRunner OnnxPBParser get_onnx_ops"),
@@ -673,12 +684,12 @@ def inventory(upstream):
         cap, test = RUNTIMES[name]
         device = next(node for node in ast.parse(path.read_text()).body
                       if isinstance(node, ast.ClassDef) and node.name.lower() == f"{name.lower()}device")
-        mojo = {"CPU": "Tensor", "NV": "GPU + Tensor.on_gpu", "CUDA": "GPU + Tensor.on_gpu"}.get(name, "-")
+        mojo, local = RUNTIME_ENTRY_POINTS.get(name, ("-", "-"))
         dtype = ("per renderer and architecture" if name not in {"DISK", "TINYFS", "NPY", "NULL", "RDMA"}
                  else "storage or transport format")
         default = "discovery candidate" if name in ALL_DEVICES else "explicit runtime"
         yield (f"runtime.{name}", "runtime", 22, source_location(path.relative_to(upstream), device.name, device),
-               test_ids(upstream, test) if test else "-", dtype, name, mojo, "-", "open", "open", f"{default}; {cap}")
+               test_ids(upstream, test) if test else "-", dtype, name, mojo, local, "open", "open", f"{default}; {cap}")
 
     casts = dtype_test_ids(upstream)
     path = Path("tinygrad/dtype.py")
@@ -703,6 +714,27 @@ def inventory(upstream):
         if case == "gguf_tokenizer_ascii":
             devices = "CPU (host tokenizer)"
         yield (case, "behavior", target, symbol, upstream_test, scope, devices, mojo, local, cpu, rtx, contract)
+
+    yield ("runtime_copy_execution", "behavior", 22, "runtime.CPU",
+           test_ids(upstream, "backend/test_jit::TestJit.test_simple_jit"),
+           "float32, int32, bool", "CPU, CUDA, HIP, Metal", "GPU + Tensor + TypedTensor",
+           "tests/compare_runtime.py:arithmetic", "oracle-pass", "blocked",
+           "allocation, independent copies, strided values, execution, GPU synchronization and stream counters; see per-runtime evidence")
+    yield ("disk_mapped_regions", "behavior", 22, "runtime.DISK",
+           test_ids(upstream, "unit/test_disk_tensor::TestDiskTensor.test_assign_to_bitcast_view"),
+           "uint8, int32, float16", "DISK, CPU, CUDA, HIP, Metal", "DiskTensor",
+           "tests/compare_runtime.py:disk_contract", "oracle-pass", "blocked",
+           "mapped allocation, byte ranges, view aliases, bitcast assignment, writeback and independent copies")
+    yield ("null_schedule_inspection", "behavior", 22, "runtime.NULL",
+           test_ids(upstream, "null/test_schedule::TestSimpleSchedule.test_reduce_doesnt_split"),
+           "float32", "NULL oracle, CPU graph inspection", "inspect_schedule",
+           "tests/compare_runtime.py:null_contract", "oracle-pass", "unrun",
+           "inspect a pointwise dispatch repeatedly without Mojo realization; tinygrad NULL rejects copyout")
+    yield ("python_reference_execution", "behavior", 22, "runtime.PYTHON",
+           test_ids(upstream, "backend/test_custom_kernel::TestCustomKernel.test_simple_reshape"),
+           "float32, int32, bool", "PYTHON oracle, CPU", "Tensor + TypedTensor",
+           "tests/compare_runtime.py:arithmetic", "oracle-pass", "unrun",
+           "numeric copy and execution compared with the interpreted upstream runtime")
 
     yield ("typed_movement", "behavior", 5, "Tensor.permute", test_ids(upstream, "backend/test_ops::TestOps.test_permute"),
            "int32, bool, float32 bridge", "CPU, RTX", "TypedTensor; Tensor.as_typed; Tensor.from_typed",

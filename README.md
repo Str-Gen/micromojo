@@ -158,10 +158,11 @@ Pass that scalar as an input to replay different values in one FP32 capture.
 ## Device placement and sharding
 
 `GPU(ordinal)` opens a stream on a process-visible GPU. Reuse the handle for
-operations on that stream. `Tensor.to` and `TypedTensor.to` take a GPU handle
-or `None` for CPU. A transfer materializes the logical view and keeps its
-dtype. Eager FP32 gradients travel back to the source stream. A transfer to
-the current stream returns the existing handle.
+operations on that stream. `gpu.api()` and `gpu.name()` report the MAX backend
+and device model. `Tensor.to` and `TypedTensor.to` take a GPU handle or `None`
+for CPU. A transfer materializes the logical view and keeps its dtype. Eager
+FP32 gradients travel back to the source stream. A transfer to the current
+stream returns the existing handle.
 
 ```mojo
 from mojograd import GPU, ShardedTensor, Tensor, all_reduce_sum
@@ -256,6 +257,25 @@ def main() raises:
 Save after a completed step and call `zero_grad()` before the next forward and backward. To resume into fresh objects, construct the same layers, optimizer algorithms and options, register them under the same names and in the same parameter order, and bind the RNG to the intended device. The checkpoint restores tensor buffers, learning rates, and CPU and GPU RNG stream positions. The caller supplies the architecture, static optimizer options, and data position.
 
 `SafeWriter.add(name, typed_tensor)` stores logical tensor values. `SafeWriter.save(path, metadata=...)` replaces the destination with a complete safetensors file. `SafeArchive(path)` reads only the header until `load[dtype](name, device=...)` materializes an entry. Both support the 13 concrete `TypedTensor` dtypes. `load_state_dict(model, archive)` loads model state from an archive, checks dtype and shape, and updates existing handles. Use `strict=False` for partial weights. `FileTensor[dtype](path, shape, offset=...)` opens a read-only little-endian byte region. Call `materialize()` to read it into a tensor on CPU or pass `device=gpu` for upload.
+
+Use `DiskTensor[dtype]` for shared mappings of raw files on Linux or macOS.
+`create(path, shape)` creates a zero-filled file at a new path. Open existing
+files with `DiskTensor[dtype](path, shape, offset=..., writable=True)` to enable
+writes. Reshape, contiguous shrink and bitcast views retain the mapping and
+share updates. `assign` copies from a same-shape typed tensor, `materialize`
+copies to independent CPU or GPU storage, and `synchronize` flushes writes.
+Keep the file size fixed while its mapping is live.
+
+```mojo
+from mojograd import DiskTensor, TypedTensor
+
+def main() raises:
+    var raw = DiskTensor[.uint8].create("values.bin", [16])
+    var region = raw.shrink([(4, 12)]).bitcast[.int32]()
+    region.assign(TypedTensor[.int32]([16777217, -3], [2]))
+    region.synchronize()
+    print(region.materialize().values())  # [16777217, -3]
+```
 
 ## ONNX inference
 

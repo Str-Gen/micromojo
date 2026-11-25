@@ -5,6 +5,7 @@ from max.gpu.host import DeviceBuffer, DeviceContext
 from std.math import ceildiv, sqrt
 from std.memory import ArcPointer
 from std.sys import has_accelerator, size_of
+from std.sys.info import CompilationTarget
 
 from .layout import _Layout, _layout_position
 from .pointwise import _float_unary, RECIPROCAL, LOG2, SIGMOID, TANH
@@ -74,6 +75,14 @@ struct GPU(Copyable):
     def ordinal(self) -> Int:
         return self._ordinal
 
+    def api(self) -> String:
+        """Return the backend API reported by MAX for this GPU context."""
+        return self._ctx[].api()
+
+    def name(self) -> String:
+        """Return the GPU model reported by the backend."""
+        return self._ctx[].name()
+
     def is_same_stream(self, other: Self) -> Bool:
         return Pointer(to=self._ctx[]) == Pointer(to=other._ctx[])
 
@@ -119,6 +128,13 @@ struct _Buffer[dtype: DType](Copyable):
     """Shared allocation of typed elements, with independent device placement.
     """
 
+    # Metal cannot lower an FP64 kernel argument. Keep these CPU paths
+    # available when the same binary also contains Metal kernels.
+    comptime _gpu_supported = (
+        Self.dtype != DType.float64
+        or not CompilationTarget.default_accelerator().is_apple_gpu()
+    )
+
     var size: Int
     var device: Optional[GPU]
     var _allocation: ArcPointer[_Allocation[Self.dtype]]
@@ -131,6 +147,8 @@ struct _Buffer[dtype: DType](Copyable):
         )
 
     def __init__(out self, device: GPU, size: Int) raises:
+        comptime if not Self._gpu_supported:
+            raise Error("Metal does not support float64 GPU tensors")
         if size < 0:
             raise Error("buffer size must be nonnegative")
         comptime element_bytes = size_of[Scalar[Self.dtype]]()
@@ -241,7 +259,7 @@ struct _Buffer[dtype: DType](Copyable):
             return self.from_host(
                 List[Scalar[Self.dtype]](length=count, fill=fill)
             )
-        comptime if has_accelerator():
+        comptime if has_accelerator() and Self._gpu_supported:
             if case .Some(device) = self.device:
                 var indices = _upload_positions(device, positions)
                 var result = Self(device, count)
@@ -304,7 +322,7 @@ struct _Buffer[dtype: DType](Copyable):
             return Self(List[Scalar[Self.dtype]](length=layout.size, fill=fill))
 
         var length = len(layout.maps)
-        comptime if has_accelerator():
+        comptime if has_accelerator() and Self._gpu_supported:
             if case .Some(device) = self.device:
                 var maps = layout.maps.copy()
                 if not maps:
@@ -345,7 +363,7 @@ struct _Buffer[dtype: DType](Copyable):
     def write_element(self, index: Int, value: Scalar[Self.dtype]) raises:
         if index < 0 or index >= self.size:
             raise Error("element index is outside storage")
-        comptime if has_accelerator():
+        comptime if has_accelerator() and Self._gpu_supported:
             if case .Some(device) = self.device:
                 comptime kernel = _write_element_kernel[Self.dtype]
                 device._ctx[].enqueue_function[kernel](

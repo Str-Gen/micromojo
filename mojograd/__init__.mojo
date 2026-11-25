@@ -47,6 +47,7 @@ from .losses import (
 )
 from .datasets import cifar, decode_cifar, decode_idx, mnist
 from .safetensors import FileTensor, SafeArchive, SafeWriter
+from .disk import DiskTensor
 from .state import (
     StateDict,
     Stateful,

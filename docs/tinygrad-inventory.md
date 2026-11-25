@@ -1,6 +1,6 @@
 # tinygrad 0.14.0 behavior inventory
 
-The [tracked report](tinygrad-inventory.tsv) has 520 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 81 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 100 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
+The [tracked report](tinygrad-inventory.tsv) has 524 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 81 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 104 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
 
 ## Reproduce
 
@@ -21,7 +21,7 @@ Use `--write` after editing the inventory rules. Omit both flags to emit TSV on 
 ## Read the report
 
 - `milestone` is the first release responsible for the surface or behavior. Each invariant with different dtype or device requirements should get its own behavior row as it is specified. The report already splits empty reshape from general reshape and axis sum from whole-tensor sum.
-- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 342 rows, including 335 with exact test IDs.
+- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 346 rows, including 339 with exact test IDs.
 - `dtype_scope` and `device_scope` describe scope at the granularity currently known. For runtime and Tensor surface rows, the per-renderer and per-operation entries need expansion. Upstream dynamically filters dtypes by renderer, architecture, and emulation flags. For example, WebGPU has a restricted WGSL dtype set, and the native NV runtime provides the HEVC execution path. CUDA and NV have separate upstream runtime rows even though they can target the same hardware. [Base renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/__init__.py#L82) · [WGSL renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/wgsl.py#L114) · [NV allocator](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/runtime/ops_nv.py#L349)
 - `mojo` records an existing entry point where one is known. `local_test` identifies native or oracle coverage. `open` means evidence or behavior is incomplete, `unrun` means there is no run for that backend, and `blocked` means GPU verification was attempted and stopped at device initialization. `native-pass` means the named Mojo assertion passed. `oracle-pass` means the differential comparison against the CPU oracle passed within its tolerances. `compile-pass` means the expected compiler outcome was observed without a runtime assertion. These statuses apply to the scoped local behavior only.
 
@@ -385,3 +385,77 @@ dtypes, IQ2_S, IQ3_S and IQ3_XXS, Unicode prompt tokenization, compressed
 weight execution, and packaged sampling, templates and serving still
 need coverage. The decoder caches one sequence and stages FP16 rounding
 through the host on the GPU path.
+
+## Session 22 runtime evidence
+
+The runtime probe compares 131 FP32 results, five INT32 values including two
+outside the exact FP32 range, two bool values and one dispatch count against
+tinygrad 0.14.0. The GPU path checks physical placement, backend identity,
+copy independence, host and device copy counters, launch counters, live
+bytes, and readback after synchronization. The DISK probe compares the
+complete bytes of four files, including a staged file-to-file copy and
+an FP16 update through a nested view beyond the first page. Native
+assertions cover empty regions, bounds, read-only access, noncontiguous
+shrink rejection and unchanged data after a failed creation.
+
+| Pinned runtime | Evidence in this checkout | Remaining runtime work |
+| --- | --- | --- |
+| CPU | Native execution and typed copies agree with the pinned CPU and PYTHON backends. The CPU FP64 probe keeps 16,777,217 exact through materialization and later base mutation. | Broader per-operation and renderer coverage. |
+| CUDA | The RTX 5090 is visible on PCI. The `sm_120` probe built and passed on CPU. MAX stopped at NVML code 9. Tinygrad CUDA stopped at CUDA error 100. | Run the probe and prerequisite suites on an RTX host with a working driver. |
+| NV | Tinygrad found no native NV interface. | Run HCQ queue, synchronization, device graph and HEVC cases on working NVIDIA hardware. MAX CUDA covers a subset of these contracts. |
+| HIP | The `gfx942` runtime probe and named runner built. MAX could not load `libamdhip64.so`, and tinygrad could not load HIP. | Run resident allocation, copies and launches on an MI300-class ROCm runner. |
+| AMD | Tinygrad found no usable AMD interface. The MAX path has the HIP build evidence above. | Run native AMD HCQ queue and synchronization cases on the AMD host. |
+| METAL | The runtime probe and all named fixtures emitted Apple M4 AIR on Linux. The full build initially failed on FP64 kernel arguments. Mojo now preserves CPU FP64 and rejects Metal FP64 placement, matching the pinned renderer exclusion. | Use Apple Silicon to link and run the binaries, verify FP64 rejection and cover command-buffer and shared-storage behavior. |
+| CL | Tinygrad initialization returned OpenCL error -1001. | Port OpenCL and exercise unaligned copies and queue completion on a host with a working ICD. |
+| QCOM | No physical verification here. | Port QCOM and run cache-flush and command-queue tests on an Adreno host. |
+| DSP | Tinygrad `MOCKDSP=1` matched the CPU copy and execution observations. | Port DSP and verify FastRPC and allocation on a Qualcomm runner. |
+| WEBGPU | Tinygrad could not load its WebGPU library. | Port WGSL execution and verify buffer dtype limits and queue completion on a WebGPU runner. |
+| DISK | Native mapped allocation, view aliases, bitcasts and writeback passed against the pinned oracle on Linux with UINT8, INT32 and FP16. | GPU transfer, macOS runtime, shared-memory paths, block devices and io_uring copyout. |
+| NPY | Tinygrad's NumPy export test passed. An explicit NPY-backed INT32 view saw a NumPy array mutation, and its CPU copy retained the original values. | Native NumPy borrowing and interoperability. |
+| NULL | Tinygrad scheduled one dispatch for add followed by ReLU and rejected copyout. Mojo twice inspected one pending fused group without running it. | No-op execution, compiler emulation and graph replay. |
+| PYTHON | The tinygrad interpreter produced the same FP32, INT32 and bool results as Mojo and tinygrad on CPU. | Native interpreted graph execution and renderer emulation. |
+| TINYFS | The pinned single-chunk and multichunk roundtrips passed against the upstream loopback server. | Native TINYFS transport and store/load. |
+| RDMA | Tinygrad found no usable RDMA interface. The pinned cross-peer test skipped because HCQ was unavailable. | Native peer transport and synchronization on matching GPUs and RDMA NICs. |
+
+The executable builds used Mojo 1.2.0 and MAX Core 26.7.0 from the
+Linux lockfile. Select the compiler target for the physical accelerator.
+Pass `--gpu-api` to require the named MAX API and prevent a CPU run from
+counting as GPU evidence. Select each applicable tinygrad backend with
+`--oracle-device`. Run the probe separately for backends that
+share a machine, such as CUDA and NV.
+
+```sh
+uv run --script tests/compare_runtime.py
+
+pixi run --locked mojo build -I . --target-accelerator sm_120 tests/test_runtime.mojo -o /tmp/runtime-cuda
+uv run --script tests/compare_runtime.py --runner /tmp/runtime-cuda --gpu-api cuda --oracle-device CUDA
+
+pixi run --locked mojo build -I . --target-accelerator gfx942 tests/test_runtime.mojo -o /tmp/runtime-hip
+uv run --script tests/compare_runtime.py --runner /tmp/runtime-hip --gpu-api hip --oracle-device HIP
+
+# Linux cross-build for Metal code generation
+pixi run --locked mojo build -I . --target-accelerator apple-m4 --emit air tests/run_fixtures.mojo -o /tmp/fixtures-metal.air
+
+# Apple Silicon with the matching Mojo and MAX toolchain
+mojo build -I . --target-accelerator apple-m4 tests/test_runtime.mojo -o /tmp/runtime-metal
+uv run --script tests/compare_runtime.py --runner /tmp/runtime-metal --gpu-api metal --oracle-device METAL
+```
+
+The pinned source tree and NumPy are needed for the upstream test modules
+below. The pinned RDMA test selects ordinal 7 on the default HCQ backend
+and requires it to be in a different peer group from ordinal 0. [Cross-peer RDMA test](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/test/device/test_hcq.py#L632)
+
+```sh
+PYTHONPATH="$source_dir/tinygrad-$pin" DEV=CPU python -m unittest -v \
+    test.unit.test_disk_tensor.TestDiskTensor.test_assign_with_bitcast \
+    test.unit.test_disk_tensor.TestDiskTensor.test_assign_to_bitcast_view \
+    test.unit.test_disk_tensor.TestDiskTensor.test_disk_to_disk_copy \
+    test.unit.test_disk_tensor.TestDiskTensor.test_copy_from_disk_offset \
+    test.unit.test_disk_tensor.TestPathTensor.test_path_tensor_empty_file \
+    test.backend.test_to_numpy.TestToNumpy.test_numpy_is_numpy \
+    test.unit.test_tinyfs.TestTinyFS.test_roundtrip_uint8 \
+    test.unit.test_tinyfs.TestTinyFS.test_roundtrip_multichunk_uint8
+PYTHONPATH="$source_dir/tinygrad-$pin" MOCKDSP=1 uv run --script tests/compare_runtime.py --oracle-device DSP
+```
+
+The v0.22 gate remains open. The package version stays at 0.1.0.
