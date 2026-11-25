@@ -1,0 +1,94 @@
+from std.testing import assert_almost_equal, assert_equal, assert_raises
+from mojograd import Tensor
+
+
+def neural_loss(x: Tensor, w: Tensor, b: Tensor) raises -> Tensor:
+    var y = (x @ w + b).relu()
+    return (y * y).mean()
+
+
+def test_layer() raises:
+    var x = Tensor([1, -2, 3, -2, 3, 1], [2, 3], requires_grad=True)
+    var w = Tensor([1, 2, -1, 3, 1, -1], [3, 2], requires_grad=True)
+    var b = Tensor([0.5, 0.25], [2], requires_grad=True)
+    var loss = neural_loss(x, w, b)
+    loss.backward()
+    # FP32 reference values from tinygrad 0.14.0 on CPU.
+    assert_equal(loss.item(), Float32(15.078125))
+    assert_equal(x.grad(), [3.25, -3.25, 3.25, 4.25, 6.375, -2.125])
+    assert_equal(w.grad(), [3.25, -4.25, -6.5, 6.375, 9.75, 2.125])
+    assert_equal(b.grad(), [3.25, 2.125])
+    var h: Float32 = 0.001
+    var analytic = w.grad()
+    for i in range(len(analytic)):
+        var plus = w.values()
+        var minus = w.values()
+        plus[i] += h
+        minus[i] -= h
+        var upper = neural_loss(x, Tensor(plus^, w.shape()), b).item()
+        var lower = neural_loss(x, Tensor(minus^, w.shape()), b).item()
+        assert_almost_equal(analytic[i], (upper - lower) / (2 * h), atol=0.002)
+
+
+def test_broadcast() raises:
+    var a = Tensor([1, 2], [2, 1, 1], requires_grad=True)
+    var b = Tensor([3, 4, 5], [3, 1], requires_grad=True)
+    var c = Tensor(2, requires_grad=True)
+    var y = (a * b - c).reshape([2, 3])
+    assert_equal(y.shape(), [2, 3])
+    assert_equal(y.values(), [1, 2, 3, 4, 6, 8])
+    y.sum().backward()
+    assert_equal(a.grad(), [12, 12])
+    assert_equal(b.grad(), [3, 3, 3])
+    assert_equal(c.grad(), [-6])
+
+
+def test_graph_lifetime() raises:
+    var x = Tensor(2, requires_grad=True)
+    var alias_x = x.copy()
+    var shared = x * alias_x
+    var loss = shared * shared + shared
+    loss.backward()
+    assert_equal(alias_x.grad()[0], Float32(36))
+    var updated = x.sgd(0.125)
+    assert_equal(updated.item(), Float32(-2.5))
+    loss.backward()
+    assert_equal(x.grad()[0], Float32(72))
+    alias_x.zero_grad()
+    with assert_raises(contains="gradient is unavailable"):
+        _ = x.grad()
+    loss.backward()
+    assert_equal(x.grad()[0], Float32(36))
+    updated.backward()
+    assert_equal(updated.grad()[0], Float32(1))
+    var zero = Tensor(0, requires_grad=True)
+    zero.relu().backward()
+    assert_equal(zero.grad()[0], Float32(0))
+
+
+def test_errors() raises:
+    with assert_raises(contains="data length"):
+        _ = Tensor([1, 2], [1])
+    with assert_raises(contains="positive dimensions"):
+        _ = Tensor([], [0])
+    var a = Tensor([1, 2], [2], requires_grad=True)
+    with assert_raises(contains="incompatible broadcast"):
+        _ = a + Tensor([1, 2, 3], [3])
+    with assert_raises(contains="matmul"):
+        _ = a @ a
+    with assert_raises(contains="tracked scalar"):
+        a.backward()
+    with assert_raises(contains="tracked scalar"):
+        Tensor(1).backward()
+    with assert_raises(contains="leaf with a gradient"):
+        _ = a.sgd(1)
+    with assert_raises(contains="data length"):
+        _ = a.reshape([3])
+
+
+def main() raises:
+    test_layer()
+    test_broadcast()
+    test_graph_lifetime()
+    test_errors()
+    print("All tensor tests passed.")

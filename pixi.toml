@@ -1,0 +1,18 @@
+[workspace]
+name = "mojograd"
+version = "0.1.0"
+channels = ["conda-forge", "https://conda.modular.com/max"]
+platforms = ["linux-64"]
+
+[dependencies]
+mojo = "==1.2.0"
+max-core = "==26.7.0"
+
+[tasks]
+test = { depends-on = ["test-tensor", "test-training"] }
+test-tensor = "mojo run -I . tests/test_tensor.mojo"
+test-training = "mojo run -I . tests/test_training.mojo"
+test-gpu = "mojo run -I . tests/test_training.mojo gpu"
+train = "mojo run -I . examples/train.mojo"
+train-gpu = "mojo run -I . examples/train.mojo gpu"
+train-sgd = "mojo run -I . examples/train_sgd.mojo"
