@@ -2,6 +2,8 @@
 
 The [tracked report](tinygrad-inventory.tsv) has 529 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 81 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 109 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
 
+The session entries below preserve the device evidence available when the inventory was generated. The [subsequent physical RTX replay](headless-gpu.md#single-device-replay) records the results obtained after restoring headless GPU access.
+
 ## Reproduce
 
 Use the v0.14.0 source archive for upstream test IDs and the installed tinygrad 0.14.0 wheel for introspection and oracle execution. The inventory checks the installed Python sources byte for byte against the supplied tree. It reads the test sources without importing their optional dependencies or initializing their devices.

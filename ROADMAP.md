@@ -55,3 +55,5 @@ Run `python3 scripts/roadmap_sessions.py` from a clean repository. Sessions 1 an
 The runner waits for Codex to exit successfully, then verifies the branch, clean working tree, new committed changes, and the final session trailer. Silence during a build or test keeps the current slot active. On a failed handoff it can resume the same Codex thread. Re-running the command continues from the saved slot. A finished batch stays finished.
 
 The Git directory's `roadmap-sessions/` folder holds `state.json` with accepted commit ranges and thread IDs, plus numbered event and error logs. Inspect `git log --format='%h %s %(trailers:key=Roadmap-Session,valueonly)'` for the committed handoffs.
+
+On Linux NVIDIA runners, sessions can use the GPU task tool for physical-device verification. [Headless GPU setup and replay results](docs/headless-gpu.md)

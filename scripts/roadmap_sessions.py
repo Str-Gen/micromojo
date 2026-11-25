@@ -87,6 +87,13 @@ def run(folder):
                  "base": git("rev-parse", "HEAD"), "completed": []}
         save(path, state)
     branch = state["branch"]
+    gpu_options = []
+    if len(state["completed"]) < TOTAL and Path("/dev/nvidiactl").is_char_device():
+        config = subprocess.check_output([
+            "uv", "run", "--python", "/usr/bin/python3", "--script", str(ROOT / "scripts/gpu_tasks.py"),
+            "config", str(ROOT), "test-gpu", "train-gpu", "replay-gpu-baseline",
+        ], text=True).strip()
+        gpu_options = ["-c", config]
     while len(state["completed"]) < TOTAL:
         slot = len(state["completed"]) + 1
         base = state["base"]
@@ -108,7 +115,7 @@ def run(folder):
                          'filesystem={":workspace_roots"={".git"="write"}},'
                          'network={enabled=true}}',
                    "-c", 'model_reasoning_effort="medium"', "-c", 'service_tier="priority"',
-                   "exec"]
+                   *gpu_options, "exec"]
             if thread:
                 cmd += ["resume"]
             cmd += ["--model", "gpt-6.2-sol", "--json"]
@@ -116,6 +123,10 @@ def run(folder):
                 cmd += [thread]
             cmd += ["-"]
             message = prompt(slot)
+            if gpu_options:
+                message += ("\nUse the mojods_gpu run_gpu_task tool for physical GPU verification. "
+                            "Its available Pixi tasks are test-gpu, train-gpu and replay-gpu-baseline. "
+                            "The normal shell uses the standard workspace sandbox.")
             if thread:
                 message += "\nContinue this same slot. Inspect your work and finish the commit handoff."
             print(f"Session {slot:02d}/25 {'resuming' if thread else 'starting'} from {base[:10]}", flush=True)

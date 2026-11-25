@@ -1,7 +1,9 @@
 # v0.25 parity gate replay
 
-The v0.25 gate remains open and the package stays at 0.1.0. The first open
-release gate is v0.2, which still needs the physical NVIDIA baseline. The
+The v0.25 gate remains open and the package stays at 0.1.0. At the end of
+session 25, the first pending verification was the physical NVIDIA baseline.
+A subsequent [headless RTX replay](../headless-gpu.md#single-device-replay)
+verified the baseline and checkpoint exchange and found one gradient mismatch. The
 [behavior inventory](../tinygrad-inventory.tsv) contains 529 rows. A Mojo entry
 point and local test are both present for 340 rows. Another 189 need a complete
 mapping, and existing scoped mappings still need per-dtype and per-device
