@@ -39,6 +39,8 @@ The pinned Python package exposes **251 public names on `Tensor`** using `dir(Te
 
 ## How to decide that parity is reached
 
+The [pinned behavior inventory](docs/tinygrad-inventory.md) documents how to regenerate the tracked report and records the first CPU and RTX evidence.
+
 At **0.2**, create one tracked row per upstream behavior with its source symbol or test ID, applicable dtypes and devices, Mojo entry point, fixture, status and target milestone. Start with the existing layer test, then add three cases that v0.1 cannot satisfy today: an axis reduction, an empty view and an optimizer update observed through a stored parameter. Port the test intent into Mojo and run the same inputs through the pinned Python package. Keep CPU and RTX results separate starting with the first report. [Backend cases](https://github.com/tinygrad/tinygrad/tree/v0.14.0/test/backend) · [Unit cases](https://github.com/tinygrad/tinygrad/tree/v0.14.0/test/unit)
 
 For each case, compare shape, dtype, placement, values, errors and side effects as applicable. Check gradients for differentiable inputs and state across multiple optimizer steps. Require exact results for discrete behavior. Record justified floating-point tolerances per dtype and operation before evaluating results. For numerically non-unique outputs, compare the defining invariant. Re-run affected rows when storage, autograd or scheduling changes.

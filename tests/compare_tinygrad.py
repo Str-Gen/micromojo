@@ -7,12 +7,78 @@ import argparse
 import json
 import math
 import subprocess
+from importlib.metadata import version
 from pathlib import Path
 
-from tinygrad import Tensor, nn
+from tinygrad import Tensor, dtypes, nn
 from tinygrad.helpers import Context
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def tensor_result(tensor):
+    return {
+        "shape": list(tensor.shape),
+        "dtype": "float32" if tensor.dtype == dtypes.float32 else tensor.dtype.name,
+        "device": tensor.device,
+        "values": tensor.flatten().tolist(),
+    }
+
+
+def expected_error(action, error_type):
+    try:
+        action()
+    except error_type as error:
+        return {"type": type(error).__name__, "message": str(error)}
+    raise AssertionError(f"expected {error_type.__name__}")
+
+
+def layer_relu_backward():
+    x = Tensor([[1., -2., 3.], [-2., 3., 1.]], device="CPU")
+    weight = Tensor([[1., 2.], [-1., 3.], [1., -1.]], device="CPU")
+    bias = Tensor([0.5, 0.25], device="CPU")
+    loss = (x @ weight + bias).relu().square().mean()
+    dx, dw, db = loss.gradient(x, weight, bias)
+    return {"loss": tensor_result(loss), "dx": tensor_result(dx),
+            "dw": tensor_result(dw), "db": tensor_result(db)}
+
+
+def axis_sum():
+    x = Tensor([[1., 2., 3.], [4., 5., 6.]], device="CPU")
+    y = x.sum(axis=-1, keepdim=True)
+    seed = Tensor([[2.], [-3.]], device="CPU")
+    dx, = y.gradient(x, gradient=seed)
+    return {"output": tensor_result(y), "dx": tensor_result(dx),
+            "invalid_axis": expected_error(lambda: x.sum(axis=2), IndexError)}
+
+
+def empty_view():
+    x = Tensor.empty(3, 2, 0, device="CPU", dtype=dtypes.float32)
+    y = x.reshape(7, 0)
+    return {"input": tensor_result(x), "output": tensor_result(y),
+            "invalid_reshape": expected_error(lambda: x.reshape(()), ValueError)}
+
+
+def stored_parameter():
+    weight = Tensor([0.5, -1.], device="CPU").realize()
+    layer = {"weight": weight}
+    optimizer = nn.optim.AdamW([weight], lr=0.02)
+    before = tensor_result(layer["weight"])
+    gradient = Tensor([1., -2.], device="CPU")
+    with Context(TRAINING=1):
+        (weight * gradient).sum().backward()
+        optimizer.step()
+    return {"before": before, "stored": tensor_result(layer["weight"]),
+            "registered": tensor_result(optimizer.params[0]),
+            "same_handle": layer["weight"] is optimizer.params[0]}
+
+
+REFERENCE_CASES = {
+    "layer_relu_backward": layer_relu_backward,
+    "axis_sum": axis_sum,
+    "empty_view": empty_view,
+    "stored_parameter": stored_parameter,
+}
 
 
 def reference():
@@ -89,10 +155,17 @@ def check_training(task, reference):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--gpu", action="store_true", help="also compare the Mojo GPU run")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--gpu", action="store_true", help="also compare the Mojo GPU run")
+    mode.add_argument("--reference-cases", action="store_true", help="emit the named CPU oracle results as JSON")
     args = parser.parse_args()
-    check_sgd()
-    reference = reference_training()
-    check_training("train", reference)
-    if args.gpu:
-        check_training("train-gpu", reference)
+    if version("tinygrad") != "0.14.0":
+        parser.exit(1, "the oracle requires tinygrad 0.14.0\n")
+    if args.reference_cases:
+        print(json.dumps({name: case() for name, case in REFERENCE_CASES.items()}, allow_nan=False, indent=2))
+    else:
+        check_sgd()
+        training = reference_training()
+        check_training("train", training)
+        if args.gpu:
+            check_training("train-gpu", training)

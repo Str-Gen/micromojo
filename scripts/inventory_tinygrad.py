@@ -1,0 +1,394 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["tinygrad==0.14.0"]
+# ///
+"""Generate the roadmap inventory from the release oracle and its pinned source tree."""
+
+import argparse
+import ast
+import csv
+import inspect
+import io
+import sys
+from collections import Counter
+from functools import cache
+from importlib.metadata import distribution
+from pathlib import Path
+
+from tinygrad import Tensor
+from tinygrad.device import ALL_DEVICES
+from tinygrad.dtype import dtypes
+
+ROOT = Path(__file__).resolve().parents[1]
+REPORT = ROOT / "docs" / "tinygrad-inventory.tsv"
+PIN = "6f87158d77f66a36d5f8bbe915170b24e2acabe8"
+FUNCTION = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+# Overrides for Tensor names whose implementation module doesn't convey their milestone.
+TENSOR_GROUPS = {
+    3: "__init__ __len__ shape ndim max_shape size numel max_numel item tolist data device nbytes from_blob",
+    4: "arange linspace eye const dtype element_size is_floating_point",
+    5: "contiguous contiguous_backward pad pad_to reshape tril triu",
+    6: "__eq__ allclose",
+    7: ("sum min mean argmax argmin argsort cummax cummin cumprod cumsum logcumsumexp "
+        "log_softmax logsumexp softmax softmin sort std std_mean topk var var_mean usum uprod"),
+    8: "__getitem__ __setitem__ __delitem__ cat chunk split stack gather scatter scatter_reduce nonzero masked_select",
+    9: "dot matmul __matmul__ __rmatmul__ einsum qr svd newton_schulz",
+    10: ("grad gradient backward assign replace detach clone is_param is_param_ __iadd__ __isub__ __imul__ __itruediv__ "
+         "__ifloordiv__ __ipow__ __iand__ __ior__ __ixor__ __ilshift__ __irshift__ __imatmul__"),
+    11: "manual_seed threefry dropout",
+    12: "avg_pool2d conv2d conv_transpose2d interpolate max_pool2d max_unpool2d",
+    13: ("batchnorm binary_crossentropy binary_crossentropy_logits cross_entropy layernorm linear nll_loss normalize "
+         "one_hot scaled_dot_product_attention sequential sparse_categorical_crossentropy"),
+    15: "from_url numpy",
+    16: "realize",
+    17: "schedule_linear",
+    18: "as_param call callify linear_with_vars",
+    19: "alu custom_kernel invalids uop",
+    20: "to to_ shard shard_ shard_like",
+    22: "decode_hevc_frame image_conv2d image_dot",
+    23: "__bool__ __del__ __hash__ __repr__ hash keccak ufix",
+}
+MIXIN_MILESTONES = {
+    "CreationMixin": 4, "DTypeMixin": 4, "ElementwiseMixin": 6,
+    "MovementMixin": 5, "RandMixin": 11, "ReduceMixin": 7,
+}
+SUITES = {
+    3: ("unit/test_tensor_data", "backend/test_tensor"),
+    4: ("backend/test_dtype", "unit/test_dtype_weak", "backend/test_arange"),
+    5: ("backend/test_ops", "unit/test_assign", "unit/test_rearrange_einops"),
+    6: ("backend/test_ops", "backend/test_transcendental", "backend/test_dtype_alu"),
+    7: ("backend/test_ops", "backend/test_edgecases"),
+    8: ("backend/test_ops", "backend/test_setitem", "unit/test_indexing", "unit/test_getitem_ops"),
+    9: ("backend/test_ops", "unit/test_linalg"),
+    10: ("unit/test_gradient", "unit/test_assign"),
+    11: ("backend/test_randomness", "unit/test_randomness", "backend/test_ops"),
+    12: ("backend/test_ops", "unit/test_conv"),
+    13: ("backend/test_nn", "backend/test_ops", "unit/test_attention", "external/external_test_datasets"),
+    14: ("backend/test_optim",),
+    15: ("unit/test_tensor_io", "unit/test_disk_tensor", "backend/test_to_numpy", "unit/test_tar", "unit/test_tinyfs"),
+    16: ("unit/test_realize_is_realize", "unit/test_assign"),
+    17: ("backend/test_schedule", "backend/test_softmax_fusion"),
+    18: ("unit/test_function", "backend/test_jit", "backend/test_symbolic_jit", "unit/test_call"),
+    19: ("backend/test_custom_kernel", "backend/test_uops", "backend/test_profiler", "backend/test_tensor_variable"),
+    20: ("backend/test_multitensor", "unit/test_multitensor", "unit/test_allreduce"),
+    21: ("unit/test_gguf", "external/external_test_onnx_runner", "unit/test_llm_server", "unit/test_llm_moe",
+         "unit/test_llm_mla"),
+    22: ("testextra/test_hevc", "backend/test_ops"),
+    23: ("backend/test_encodings", "backend/test_tensor"),
+}
+# The leading path is relative to test/. The names resolve to full suite IDs.
+DIRECT_TESTS = {
+    "Tensor.__add__": ("backend/test_ops", "TestOps.test_broadcasted_add"),
+    "Tensor.__sub__": ("backend/test_ops", "TestOps.test_sub"),
+    "Tensor.__mul__": ("backend/test_ops", "TestOps.test_mul"),
+    "Tensor.__matmul__": ("backend/test_ops", "TestOps.test_matmul"),
+    "Tensor.__getitem__": ("backend/test_ops", "TestOps.test_slice_zero_in_shape"),
+    "Tensor.backward": ("unit/test_gradient", "TestTensorGradient.test_multiple_backward"),
+    "Tensor.grad": ("unit/test_gradient", "TestTensorGradient.test_multiple_backward"),
+    "Tensor.decode_hevc_frame": ("testextra/test_hevc", "TestHevc.test_hevc_decode_compile"),
+    "Tensor.assign": ("unit/test_assign", "TestAssign.test_simple_assignment"),
+    "Tensor.custom_kernel": ("backend/test_custom_kernel", "TestCustomKernel.test_gemm_backward_custom"),
+    "Tensor.from_blob": ("backend/test_tensor", "TestTinygrad.test_tensor_from_blob"),
+    "Tensor.schedule_linear": ("backend/test_schedule", "TestFusionOp.test_contiguous_add"),
+    "Tensor.T": ("backend/test_ops", "TestOps.test_permute"),
+    "TinyJit": ("backend/test_jit", "TestJit.test_simple_jit"),
+    "Variable": ("backend/test_tensor_variable", "TestTensorVariable.test_variable_mul_tensor"),
+    "nn.state.safe_load": ("unit/test_disk_tensor", "TestSafetensors.test_real_safetensors"),
+    "nn.state.safe_save": ("unit/test_disk_tensor", "TestSafetensors.test_save_all_dtypes"),
+    "nn.state.load_state_dict": ("backend/test_nn", "TestNN.test_load_state_dict"),
+    "nn.optim.AdamW": ("backend/test_optim", "TestOptim.test_multistep_adamw"),
+    "nn.optim.Muon": ("backend/test_optim", "TestOptim.test_multistep_muon_momentum_wd"),
+    "nn.optim.SGD": ("backend/test_optim", "TestOptim.test_multistep_sgd"),
+    "nn.optim.Optimizer": ("backend/test_optim", "TestOptim.test_duped_weights"),
+    "llm.gguf.gguf_load": ("unit/test_gguf", "TestGGUF.test_multi_part_load"),
+    "llm.gguf.ggml_data_to_tensor": ("unit/test_gguf", "TestGGUF.test_dequantization_q8_0_hardcoded"),
+}
+# Evidence for a subset of each public entry point is recorded against the
+# behavior rows below. The symbols themselves stay open for full coverage.
+BASELINE_ENTRY_POINTS = {
+    "__init__": "Tensor; Tensor.on_gpu", "__add__": "Tensor.__add__", "__sub__": "Tensor.__sub__",
+    "__mul__": "Tensor.__mul__", "__matmul__": "Tensor.__matmul__", "add": "Tensor.__add__",
+    "sub": "Tensor.__sub__", "mul": "Tensor.__mul__", "dot": "Tensor.matmul", "matmul": "Tensor.matmul",
+    "shape": "Tensor.shape", "item": "Tensor.item", "tolist": "Tensor.values", "relu": "Tensor.relu",
+    "mean": "Tensor.mean", "sum": "Tensor.sum", "reshape": "Tensor.reshape", "backward": "Tensor.backward",
+    "gradient": "Tensor.backward + Tensor.grad", "grad": "Tensor.grad",
+}
+# Runtime capabilities are source classifications, independent of hardware access.
+RUNTIMES = {
+    "AMD": ("AMD GPUs via HCQ, device queues and transfers", "device/test_amd_llvm::TestAMDLLVM.test_compiler"),
+    "CL": ("OpenCL buffers, execution and completion", "device/test_ocl::TestCLError.test_unaligned_copy"),
+    "CPU": ("Native CPU code, host buffers and worker synchronization", "unit/test_cpu::TestCPU.test_arch_feats"),
+    "CUDA": ("CUDA driver API execution, copies and graphs", "backend/test_jit::TestJit.test_simple_jit"),
+    "DISK": ("mmap-backed storage and offset buffers", "unit/test_disk_tensor"),
+    "DSP": ("Qualcomm DSP RPC and mock execution", "backend/test_quantize_onnx::TestQuantizeOnnx.test_prequant_conv2d_1x1"),
+    "HIP": ("HIP runtime API execution and copies", "external/external_test_hip_compile"),
+    "METAL": ("Metal command buffers, shared storage and graph execution", "device/test_metal"),
+    "NPY": ("NumPy-backed allocation and copy storage", "backend/test_to_numpy"),
+    "NULL": ("No-op execution and graph inspection", "null/test_schedule"),
+    "NV": ("Native NVIDIA queues, copies, graph execution and HEVC on supported GPUs", "device/test_hcq::TestHCQ.test_exec_one_kernel"),
+    "PYTHON": ("Interpreted UOps and emulated renderer behavior", "backend/test_custom_kernel"),
+    "QCOM": ("Qualcomm GPU command queues and cache control", "device/test_qcom::TestQCOM.test_dcache_flush"),
+    "RDMA": ("Cross-peer transport", "device/test_hcq::TestHCQ.test_speed_cross_device_rdma_copy_bandwidth"),
+    "TINYFS": ("Content-addressed tensor storage", "unit/test_tinyfs::TestTinyFS.test_roundtrip_uint8"),
+    "WEBGPU": ("WGSL execution with queue synchronization", "web/test_webgpu.js"),
+}
+MODULES = {
+    "nn": (13, None), "nn.datasets": (13, None), "nn.optim": (14, None), "nn.state": (15, None),
+    "nn.onnx": (21, "OnnxRunner OnnxPBParser get_onnx_ops"),
+    "llm.gguf": (21, "gguf_load ggml_data_to_tensor"),
+    "llm.model": (21, "Transformer TransformerConfig Transformer.from_gguf Transformer.generate"),
+    "llm.serve": (21, "LLMServer"),
+    "engine.jit": (18, "TinyJit _TinyJit.reset"),
+    "function": (18, "function"),
+    "uop.ops": (19, "UOp UOp.variable UOp.bind UOp.custom_kernel"),
+    "device": (22, "Device Buffer Allocator Compiled canonicalize_device"),
+    "dtype": (4, "DType dtypes least_upper_dtype least_upper_float sum_acc_dtype can_lossless_cast"),
+    "helpers": (19, "GlobalCounters Context fetch getenv"),
+}
+
+# Scoped contracts where a partial implementation or a gap is already known.
+# Each ID can be replayed independently when the fixture protocol lands.
+BEHAVIORS = [
+    ("layer_relu_backward", 10, "Tensor.backward", "unit/test_gradient::TestTensorGradient.test_broadcast_gradient",
+     "Tensor.matmul + Tensor.__add__ + Tensor.relu + Tensor.mean + Tensor.backward",
+     "tests/test_tensor.mojo:test_layer; tests/test_training.mojo:test_matmul", "native-pass", "blocked",
+     "rectangular FP32 layer; scalar loss and all input/weight/bias gradients"),
+    ("axis_sum", 7, "Tensor.sum", "backend/test_ops::TestOps.test_sum",
+     "Tensor.sum (whole-tensor only)", "tests/compare_tinygrad.py:axis_sum", "open", "open", "negative axis, keepdim, seeded gradient and invalid axis"),
+    ("empty_view", 3, "Tensor.reshape", "backend/test_tensor::TestZeroShapeTensor.test_reshape",
+     "Tensor.reshape (positive dimensions only)", "tests/compare_tinygrad.py:empty_view", "open", "open", "reshape zero elements; invalid reshape to scalar"),
+    ("stored_parameter", 14, "nn.optim.AdamW", "backend/test_optim::TestOptim.test_duped_weights",
+     "AdamW.step + AdamW.parameter", "tests/compare_tinygrad.py:stored_parameter", "open", "open", "registered weight visible through a stored handle after step"),
+    ("train_sgd", 14, "nn.optim.SGD", "backend/test_optim::TestOptim.test_multistep_sgd",
+     "Tensor.sgd", "tests/compare_tinygrad.py:check_sgd", "oracle-pass", "unrun",
+     "five losses and two final scalar parameters; manual SGD update on each side"),
+    ("train_muon_adamw", 14, "nn.optim.Muon", "backend/test_optim::TestOptim.test_multistep_muon_momentum_wd",
+     "Muon.step + AdamW.step", "tests/compare_tinygrad.py:check_training", "oracle-pass", "blocked",
+     "six losses and six final parameter values; fetched parameter each step"),
+    ("optim_adamw_state", 14, "nn.optim.AdamW", "backend/test_optim::TestOptim.test_multistep_adamw",
+     "AdamW.step", "tests/test_training.mojo:check_optimizers", "native-pass", "blocked",
+     "three updates including zero gradient; final bias values indirectly check state"),
+    ("optim_muon_shapes", 14, "nn.optim.Muon", "backend/test_optim::TestOptim.test_muon",
+     "Muon.step", "tests/test_training.mojo:check_optimizers", "native-pass", "blocked",
+     "wide and tall matrices; three updates including zero gradient; final values"),
+    ("broadcast_backward", 6, "Tensor.__mul__", "unit/test_gradient::TestTensorGradient.test_implicit_broadcast_alu_gradient",
+     "Tensor.__mul__ + Tensor.reshape + Tensor.backward", "tests/test_training.mojo:test_broadcast",
+     "native-pass", "blocked", "broadcast and reduce gradients, including repeated backward"),
+]
+FIELDS = ("id", "kind", "milestone", "source", "upstream_test", "dtype_scope", "device_scope",
+          "mojo", "local_test", "cpu", "rtx", "contract")
+
+
+def definitions(body):
+    """Return class members and definitions with qualified names, without imports."""
+    for node in body:
+        if isinstance(node, ast.ClassDef):
+            yield node.name, node
+            for name, member in definitions(node.body):
+                yield f"{node.name}.{name}", member
+        elif isinstance(node, FUNCTION):
+            yield node.name, node
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            yield node.target.id, node
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    yield target.id, node
+
+
+def oracle_source(upstream):
+    """Verify that each installed Python source file comes from the supplied tree."""
+    oracle = distribution("tinygrad")
+    if oracle.version != "0.14.0":
+        raise ValueError(f"expected tinygrad 0.14.0, got {oracle.version}")
+    package = Path(oracle.locate_file("tinygrad"))
+    if Path(inspect.getfile(Tensor)).resolve() != (package / "tensor.py").resolve():
+        raise ValueError("the loaded Tensor does not come from the installed oracle")
+    for installed in sorted(package.rglob("*.py")):
+        path = Path("tinygrad", installed.relative_to(package))
+        if not (upstream / path).is_file() or (upstream / path).read_bytes() != installed.read_bytes():
+            raise ValueError(f"pinned source differs from installed oracle: {path}")
+    return package
+
+
+@cache
+def suite_tests(path):
+    return [name for name, node in definitions(ast.parse(path.read_text()).body)
+            if isinstance(node, FUNCTION) and name.split(".")[-1].startswith("test_")]
+
+
+def test_ids(upstream, spec):
+    suite, _, selected = spec.partition("::")
+    if suite.endswith(".js"):
+        path = Path("test", suite)
+        if selected or not (upstream / path).is_file():
+            raise ValueError(f"missing upstream suite {path}")
+        return str(path)
+    path = Path("test", f"{suite}.py")
+    tests = suite_tests(upstream / path)
+    if selected:
+        if selected not in tests:
+            raise ValueError(f"missing upstream test {path}::{selected}")
+        return f"{path}::{selected}"
+    return str(path)
+
+
+def find_test(upstream, identifier, milestone):
+    direct = DIRECT_TESTS.get(identifier)
+    if direct:
+        suite, case = direct
+        return test_ids(upstream, f"{suite}::{case}")
+    name = identifier.rsplit(".", 1)[-1].lower().strip("_")
+    for suite in SUITES[milestone]:
+        path = Path("test", f"{suite}.py")
+        matches = [qualified for qualified in suite_tests(upstream / path)
+                   if qualified.split(".")[-1] == f"test_{name}"]
+        if len(matches) == 1:
+            return f"{path}::{matches[0]}"
+    return "-"
+
+
+def dtype_test_ids(upstream):
+    suite = "backend/test_dtype"
+    path = Path("test", f"{suite}.py")
+    nodes = dict(definitions(ast.parse((upstream / path).read_text()).body))
+    test_ids(upstream, f"{suite}::TestDType.test_casts_to")
+    return {getattr(dtypes, node.value.attr): f"{path}::{name.split('.')[0]}.test_casts_to"
+            for name, node in nodes.items() if name.endswith(".DTYPE") and isinstance(node.value, ast.Attribute)}
+
+
+def source_location(path, name, node):
+    return f"{path}:{node.lineno}::{name}"
+
+
+def inventory(upstream):
+    package = oracle_source(upstream)
+    public = [name for name in dir(Tensor) if not name.startswith("_")]
+    overloads = {name for owner in Tensor.__mro__ if owner is not object for name, value in vars(owner).items()
+                 if name.startswith("__") and name.endswith("__") and callable(value)}
+    milestones = {name: milestone for milestone, names in TENSOR_GROUPS.items() for name in names.split()}
+    if len(milestones) != sum(len(names.split()) for names in TENSOR_GROUPS.values()):
+        raise ValueError("Tensor milestone overrides overlap")
+    if extras := milestones.keys() - (set(public) | overloads):
+        raise ValueError(f"unknown Tensor overrides: {sorted(extras)}")
+    class_defs = {}
+    for owner in Tensor.__mro__[:-1]:
+        path = Path("tinygrad", Path(inspect.getfile(owner)).relative_to(package))
+        nodes = dict(definitions(ast.parse((upstream / path).read_text()).body))
+        if slots := nodes.get(f"{owner.__name__}.__slots__"):
+            for slot in ast.literal_eval(slots.value):
+                nodes[f"{owner.__name__}.{slot}"] = slots
+        class_defs[owner] = path, nodes
+    for name in sorted(set(public) | overloads):
+        # TRACEMETA can install wrappers for inherited methods on Tensor.
+        owner = next((cls for cls, (_, nodes) in class_defs.items() if f"{cls.__name__}.{name}" in nodes), None)
+        if owner is None:
+            raise ValueError(f"no pinned source declaration for Tensor.{name}")
+        path, nodes = class_defs[owner]
+        symbol = f"{owner.__name__}.{name}"
+        identifier = f"Tensor.{name}"
+        target = milestones[name] if name in milestones else MIXIN_MILESTONES[owner.__name__]
+        devices = "per backend"
+        if name == "decode_hevc_frame":
+            devices = "NV with HEVC"
+        elif name in {"image_conv2d", "image_dot"}:
+            devices = "image-capable renderers"
+        elif target == 20:
+            devices = "transfers and sharding"
+        yield (identifier, "overload" if name in overloads else "tensor", target,
+               source_location(path, symbol, nodes[symbol]), find_test(upstream, identifier, target),
+               "per operation", devices, BASELINE_ENTRY_POINTS.get(name, "-"), "-", "open", "open", "-")
+
+    for identifier, (target, selected) in MODULES.items():
+        path = Path("tinygrad", *identifier.split(".")).with_suffix(".py")
+        if identifier == "nn":
+            path = Path("tinygrad/nn/__init__.py")
+        definitions_by_name = dict(definitions(ast.parse((upstream / path).read_text()).body))
+        names = selected.split() if selected else [
+            name for name in definitions_by_name if all(not part.startswith("_") for part in name.split("."))
+            and ("." not in name or identifier == "nn.optim")
+        ]
+        for name in names:
+            if identifier.startswith(("nn", "llm")):
+                api = f"{identifier}.{name}"
+            else:
+                api = name
+            if identifier == "engine.jit" and name == "_TinyJit.reset":
+                api = "TinyJit.reset"
+            if identifier == "uop.ops" and name == "UOp.variable":
+                api = "Variable"
+            mojo = {"nn.optim.SGD": "Tensor.sgd", "nn.optim.AdamW": "AdamW",
+                    "nn.optim.Muon": "Muon", "Buffer": "_Array"}.get(api, "-")
+            yield (api, "api", target, source_location(path, name, definitions_by_name[name]),
+                   find_test(upstream, api, target), "per operation", "per backend", mojo, "-", "open", "open", "-")
+
+    paths = sorted((upstream / "tinygrad/runtime").glob("ops_*.py"))
+    if {path.stem[4:].upper() for path in paths} != RUNTIMES.keys():
+        raise ValueError("runtime annotations differ from the pinned runtime modules")
+    for path in paths:
+        name = path.stem[4:].upper()
+        cap, test = RUNTIMES[name]
+        device = next(node for node in ast.parse(path.read_text()).body
+                      if isinstance(node, ast.ClassDef) and node.name.lower() == f"{name.lower()}device")
+        mojo = {"CPU": "Tensor", "NV": "GPU + Tensor.on_gpu", "CUDA": "GPU + Tensor.on_gpu"}.get(name, "-")
+        dtype = ("per renderer and architecture" if name not in {"DISK", "TINYFS", "NPY", "NULL", "RDMA"}
+                 else "storage or transport format")
+        default = "discovery candidate" if name in ALL_DEVICES else "explicit runtime"
+        yield (f"runtime.{name}", "runtime", 22, source_location(path.relative_to(upstream), device.name, device),
+               test_ids(upstream, test) if test else "-", dtype, name, mojo, "-", "open", "open", f"{default}; {cap}")
+
+    casts = dtype_test_ids(upstream)
+    path = Path("tinygrad/dtype.py")
+    nodes = dict(definitions(ast.parse((upstream / path).read_text()).body))
+    for symbol, node in nodes.items():
+        if not symbol.startswith("DTypes.") or not isinstance(node, ast.AnnAssign):
+            continue
+        name = symbol.split(".")[1]
+        dtype = getattr(dtypes, name)
+        if dtype not in dtypes.all:
+            continue
+        test = casts.get(dtype)
+        if test is None:
+            test = test_ids(upstream, f"backend/test_dtype::TestFp8sConversions.test_float_to_{name}")
+        yield (f"dtype.{name}", "dtype", 4, source_location(path, symbol, node), test, name, "per renderer and architecture",
+               "-", "-", "open", "open", f"{dtype.bitsize}-bit scalar")
+
+    for case, target, symbol, test, mojo, local, cpu, rtx, contract in BEHAVIORS:
+        yield (case, "behavior", target, symbol, test_ids(upstream, test), "float32", "CPU, RTX", mojo, local, cpu, rtx, contract)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("upstream", type=Path, help=f"source tree for tinygrad commit {PIN}")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--write", action="store_true", help="update the tracked report")
+    output.add_argument("--check", action="store_true", help="fail if the tracked report is stale")
+    args = parser.parse_args()
+    try:
+        rows = list(inventory(args.upstream))
+        ids = [row[0] for row in rows]
+        if len(ids) != len(set(ids)):
+            raise ValueError("duplicate inventory IDs")
+        if missing := {row[3] for row in rows if row[1] == "behavior"} - set(ids):
+            raise ValueError(f"behavior rows reference unknown symbols: {sorted(missing)}")
+    except (KeyError, OSError, ValueError) as error:
+        parser.exit(1, f"{error}\n")
+    report = io.StringIO()
+    writer = csv.writer(report, delimiter="\t", lineterminator="\n")
+    writer.writerow(FIELDS)
+    writer.writerows(rows)
+    generated = report.getvalue()
+    if args.check and REPORT.read_text() != generated:
+        parser.exit(1, f"{REPORT.relative_to(ROOT)} is stale; rerun with --write\n")
+    if not args.write and not args.check:
+        sys.stdout.write(generated)
+        return
+    if args.write:
+        REPORT.write_text(generated)
+    counts = ", ".join(f"{kind}={count}" for kind, count in sorted(Counter(row[1] for row in rows).items()))
+    print(f"tinygrad 0.14.0 ({PIN}): {counts}")
+
+
+if __name__ == "__main__":
+    main()
