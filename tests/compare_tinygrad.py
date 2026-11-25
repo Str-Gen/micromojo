@@ -1,12 +1,14 @@
 # /// script
 # dependencies = ["tinygrad==0.14.0"]
 # ///
-"""Compare the Mojo training example to the same training loop in tinygrad."""
+"""Compare named native Mojo fixtures against the pinned tinygrad CPU oracle."""
 
 import argparse
 import json
 import math
 import subprocess
+import sys
+from copy import deepcopy
 from importlib.metadata import version
 from pathlib import Path
 
@@ -14,6 +16,24 @@ from tinygrad import Tensor, dtypes, nn
 from tinygrad.helpers import Context
 
 ROOT = Path(__file__).resolve().parents[1]
+INPUTS = ROOT / "tests/fixtures/tinygrad.tsv"
+
+
+def read_inputs(path):
+    inputs = {}
+    for line in path.read_text().splitlines():
+        if not line:
+            continue
+        name, dims, data = line.split("\t")
+        if name in inputs:
+            raise ValueError(f"duplicate fixture input {name}")
+        shape = [] if dims == "-" else [int(dim) for dim in dims.split(",")]
+        values = [] if data == "-" else [float(value) for value in data.split(",")]
+        if (any(dim < 0 for dim in shape) or math.prod(shape) != len(values)
+                or not all(math.isfinite(value) for value in values)):
+            raise ValueError(f"invalid fixture tensor {name}")
+        inputs[name] = shape, values
+    return inputs
 
 
 def tensor_result(tensor):
@@ -33,44 +53,71 @@ def expected_error(action, error_type):
     raise AssertionError(f"expected {error_type.__name__}")
 
 
-def layer_relu_backward():
-    x = Tensor([[1., -2., 3.], [-2., 3., 1.]], device="CPU")
-    weight = Tensor([[1., 2.], [-1., 3.], [1., -1.]], device="CPU")
-    bias = Tensor([0.5, 0.25], device="CPU")
+def layer_relu_backward(tensor):
+    x, weight, bias = (tensor(name) for name in ("x", "weight", "bias"))
     loss = (x @ weight + bias).relu().square().mean()
     dx, dw, db = loss.gradient(x, weight, bias)
     return {"loss": tensor_result(loss), "dx": tensor_result(dx),
             "dw": tensor_result(dw), "db": tensor_result(db)}
 
 
-def axis_sum():
-    x = Tensor([[1., 2., 3.], [4., 5., 6.]], device="CPU")
+def axis_sum(tensor):
+    x = tensor("x")
     y = x.sum(axis=-1, keepdim=True)
-    seed = Tensor([[2.], [-3.]], device="CPU")
-    dx, = y.gradient(x, gradient=seed)
+    dx, = y.gradient(x, gradient=tensor("seed"))
     return {"output": tensor_result(y), "dx": tensor_result(dx),
             "invalid_axis": expected_error(lambda: x.sum(axis=2), IndexError)}
 
 
-def empty_view():
-    x = Tensor.empty(3, 2, 0, device="CPU", dtype=dtypes.float32)
+def empty_view(tensor):
+    x = tensor("x")
     y = x.reshape(7, 0)
     return {"input": tensor_result(x), "output": tensor_result(y),
             "invalid_reshape": expected_error(lambda: x.reshape(()), ValueError)}
 
 
-def stored_parameter():
-    weight = Tensor([0.5, -1.], device="CPU").realize()
+def stored_parameter(tensor):
+    weight = tensor("weight").realize()
     layer = {"weight": weight}
     optimizer = nn.optim.AdamW([weight], lr=0.02)
     before = tensor_result(layer["weight"])
-    gradient = Tensor([1., -2.], device="CPU")
     with Context(TRAINING=1):
-        (weight * gradient).sum().backward()
+        (weight * tensor("gradient")).sum().backward()
         optimizer.step()
     return {"before": before, "stored": tensor_result(layer["weight"]),
             "registered": tensor_result(optimizer.params[0]),
             "same_handle": layer["weight"] is optimizer.params[0]}
+
+
+def train_sgd(tensor):
+    x, target, weight, bias = (tensor(name) for name in ("x", "target", "weight", "bias"))
+    results = {}
+    for epoch in range(101):
+        loss = ((x @ weight + bias).relu() - target).square().mean()
+        if epoch % 25 == 0:
+            results[f"loss_{epoch}"] = tensor_result(loss)
+        dw, db = loss.gradient(weight, bias)
+        weight = (weight - 0.1 * dw).detach().realize()
+        bias = (bias - 0.1 * db).detach().realize()
+    return results | {"weight": tensor_result(weight), "bias": tensor_result(bias)}
+
+
+def train_muon_adamw(tensor):
+    x, target, weight, bias = (tensor(name) for name in ("x", "target", "weight", "bias"))
+    weights = nn.optim.Muon([weight], lr=0.04, weight_decay=0.01)
+    biases = nn.optim.AdamW([bias], lr=0.02)
+    results = {}
+    with Context(TRAINING=1):
+        for epoch in range(51):
+            loss = ((x @ weight + bias).relu() - target).square().mean()
+            if epoch % 10 == 0:
+                results[f"loss_{epoch}"] = tensor_result(loss)
+            weight.grad, bias.grad = loss.gradient(weight, bias)
+            # Both derivatives must refer to the same forward-pass weights.
+            Tensor.realize(weight.grad, bias.grad)
+            weights.step()
+            biases.step()
+    return results | {"weight": tensor_result(weight), "bias": tensor_result(bias)}
 
 
 REFERENCE_CASES = {
@@ -78,94 +125,189 @@ REFERENCE_CASES = {
     "axis_sum": axis_sum,
     "empty_view": empty_view,
     "stored_parameter": stored_parameter,
+    "train_sgd": train_sgd,
+    "train_muon_adamw": train_muon_adamw,
 }
+BASELINE = {
+    "cpu": ("layer_relu_backward", "train_sgd", "train_muon_adamw"),
+    "gpu": ("layer_relu_backward", "train_muon_adamw"),
+}
+OPEN_CASES = ("axis_sum", "empty_view", "stored_parameter")
+TENSOR_FIELDS = {"shape", "dtype", "device", "values"}
 
 
-def reference():
-    x = Tensor([[0.0], [1.0], [2.0], [3.0]], device="CPU")
-    target = Tensor([[0.0], [1.0], [3.0], [5.0]], device="CPU")
-    weight = Tensor([[0.5]], device="CPU")
-    bias = Tensor([0.25], device="CPU")
-    checkpoints = {}
-    for epoch in range(101):
-        error = (x @ weight + bias).relu() - target
-        loss = (error * error).mean()
-        if epoch % 25 == 0:
-            checkpoints[epoch] = loss.item()
-        dw, db = loss.gradient(weight, bias)
-        weight = (weight - 0.1 * dw).detach().realize()
-        bias = (bias - 0.1 * db).detach().realize()
-    return checkpoints, weight.item(), bias.item()
+def oracle_input(inputs, case, name):
+    shape, values = inputs[f"{case}.{name}"]
+    if not values:
+        return Tensor.empty(*shape, dtype=dtypes.float32, device="CPU")
+    return Tensor(values, dtype=dtypes.float32, device="CPU").reshape(tuple(shape))
 
 
-def check_sgd():
-    output = subprocess.check_output(["pixi", "run", "train-sgd"], cwd=ROOT, text=True)
-    losses, weight, bias = reference()
-    expected = [*losses.values(), weight, bias]
-    lines = output.strip().splitlines()
-    observed = []
-    for epoch, line in zip(losses, lines[:-1], strict=True):
-        prefix, step, label, loss = line.split()
-        assert (prefix, int(step), label) == ("epoch", epoch, "loss")
-        observed.append(float(loss))
-    w_label, w_value, b_label, b_value = lines[-1].split()
-    assert (w_label, b_label) == ("weight", "bias")
-    observed.extend([float(w_value), float(b_value)])
-    for actual, ref in zip(observed, expected, strict=True):
-        assert math.isclose(actual, ref, rel_tol=1e-5, abs_tol=1e-6), (actual, ref)
-    print("All five loss checkpoints and both final parameters match tinygrad.")
+def reference_case(inputs, name):
+    return REFERENCE_CASES[name](lambda field: oracle_input(inputs, name, field))
 
 
-def reference_training():
-    x = Tensor([[0., 0.], [0., 1.], [1., 0.], [1., 1.]], device="CPU")
-    target = Tensor([[0., 0.], [1., 2.], [2., 0.], [3., 1.]], device="CPU")
-    weight = Tensor([[0.5, -0.25], [0.5, 0.5]], device="CPU")
-    bias = Tensor([0.25, 0.125], device="CPU")
-    weights = nn.optim.Muon([weight], lr=0.04, weight_decay=0.01)
-    biases = nn.optim.AdamW([bias], lr=0.02)
-    losses = {}
-    with Context(TRAINING=1):
-        for epoch in range(51):
-            loss = ((x @ weight + bias).relu() - target).square().mean()
-            if epoch % 10 == 0:
-                losses[epoch] = loss.item()
-            weight.grad, bias.grad = loss.gradient(weight, bias)
-            # Both derivatives must refer to the same forward-pass weights.
-            Tensor.realize(weight.grad, bias.grad)
-            weights.step()
-            biases.step()
-    return losses, weight.flatten().tolist(), bias.tolist()
+def run_mojo(backend, cases):
+    output = subprocess.check_output(
+        ["pixi", "run", "--locked", "mojo", "run", "-I", ".", "tests/run_fixtures.mojo",
+         str(INPUTS), backend, *cases],
+        cwd=ROOT, text=True,
+    )
+    results = {case: {} for case in cases}
+    for line in output.splitlines():
+        key, payload = line.split("\t", 1)
+        case, field = key.split(".", 1)
+        if case not in results or not field or field in results[case]:
+            raise ValueError(f"unexpected or duplicate Mojo record {key}")
+        results[case][field] = json.loads(payload)
+    return results
 
 
-def check_training(task, reference):
-    losses, weight, bias = reference
-    output = subprocess.check_output(["pixi", "run", task], cwd=ROOT, text=True)
-    lines = output.strip().splitlines()
-    for (epoch, expected), line in zip(losses.items(), lines[:-2], strict=True):
-        prefix, step, label, value = line.split()
-        assert (prefix, int(step), label) == ("epoch", epoch, "loss")
-        assert math.isclose(float(value), expected, abs_tol=2e-6), (epoch, value, expected)
-    for label, line, values in zip(("weight", "bias"), lines[-2:], (weight, bias), strict=True):
-        name, array = line.split(" ", 1)
-        assert label == name
-        for actual, expected in zip(json.loads(array), values, strict=True):
-            assert math.isclose(actual, expected, abs_tol=1e-5), (label, actual, expected)
-    print(f"{task} matches tinygrad at six checkpoints and on all final parameters.")
+class Mismatch(AssertionError):
+    def __init__(self, path, detail):
+        self.path = path
+        super().__init__(f"{path}: {detail}")
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
+def compare_exact(actual, expected, path):
+    if type(actual) is not type(expected):
+        raise Mismatch(path, f"got {actual!r}, expected {expected!r}")
+    if isinstance(expected, dict):
+        compare_keys(actual, expected, path)
+        for key in expected:
+            compare_exact(actual[key], expected[key], f"{path}.{key}")
+    elif isinstance(expected, list):
+        if len(actual) != len(expected):
+            raise Mismatch(path, f"got {len(actual)} items, expected {len(expected)}")
+        for index, (value, reference) in enumerate(zip(actual, expected, strict=True)):
+            compare_exact(value, reference, f"{path}[{index}]")
+    elif actual != expected:
+        raise Mismatch(path, f"got {actual!r}, expected {expected!r}")
+
+
+def compare_keys(actual, expected, path):
+    if not isinstance(actual, dict):
+        raise Mismatch(path, f"expected an object, got {actual!r}")
+    if actual.keys() != expected.keys():
+        raise Mismatch(path, f"missing {sorted(expected.keys() - actual.keys())}, "
+                       f"unexpected {sorted(actual.keys() - expected.keys())}")
+
+
+def fp32_tolerance(case, field):
+    # Preserve the training example tolerances. The other fixtures use simple
+    # FP32 arithmetic and allow small differences in backend rounding.
+    if case == "train_sgd":
+        return 1e-5, 1e-6
+    if case == "train_muon_adamw":
+        return 0, 2e-6 if field.startswith("loss_") else 1e-5
+    return 0, 1e-6
+
+
+def compare_tensor(case, field, actual, expected, device):
+    path = f"{case}.{field}"
+    compare_keys(actual, expected, path)
+    for key in ("shape", "dtype"):
+        compare_exact(actual[key], expected[key], f"{path}.{key}")
+    compare_exact(expected["device"], "CPU", f"{path}.oracle_device")
+    compare_exact(actual["device"], device, f"{path}.device")
+    values, references = actual["values"], expected["values"]
+    if expected["dtype"] != "float32":
+        compare_exact(values, references, f"{path}.values")
+        return
+    count = math.prod(expected["shape"])
+    if not isinstance(values, list) or len(values) != count or len(references) != count:
+        raise Mismatch(f"{path}.values", f"expected {count} elements, got {values!r}")
+    rel_tol, abs_tol = fp32_tolerance(case, field)
+    for index, (value, reference) in enumerate(zip(values, references, strict=True)):
+        if (type(value) not in (int, float) or not math.isfinite(value)
+                or not math.isfinite(reference)
+                or not math.isclose(value, reference, rel_tol=rel_tol, abs_tol=abs_tol)):
+            raise Mismatch(f"{path}.values[{index}]", f"got {value!r}, expected {reference!r}")
+
+
+def compare_case(name, actual, expected, device):
+    compare_keys(actual, expected, name)
+    for field, reference in expected.items():
+        if isinstance(reference, dict) and reference.keys() == TENSOR_FIELDS:
+            compare_tensor(name, field, actual[field], reference, device)
+        else:
+            compare_exact(actual[field], reference, f"{name}.{field}")
+
+
+def require_rejection(control, expected_path, action):
+    try:
+        action()
+    except Mismatch as error:
+        if error.path != expected_path:
+            raise AssertionError(f"{control} failed at the wrong field: {error}") from error
+        print(f"Rejected wrong {control}: {error}", flush=True)
+        return
+    raise AssertionError(f"wrong {control} passed comparison")
+
+
+def check_negative_controls(inputs, layer_actual, layer_expected):
+    # Run a different axis on the same asymmetric input. Axis reduction remains
+    # an open Mojo fixture, so use the pinned oracle to produce the wrong result.
+    axis_expected = reference_case(inputs, "axis_sum")
+    wrong_axis = axis_expected | {
+        "output": tensor_result(oracle_input(inputs, "axis_sum", "x").sum(axis=0, keepdim=True)),
+    }
+    compare_case("axis_sum", axis_expected, axis_expected, "CPU")
+    require_rejection("axis", "axis_sum.output.shape[0]",
+                      lambda: compare_case("axis_sum", wrong_axis, axis_expected, "CPU"))
+
+    wrong_dtype = deepcopy(layer_actual)
+    wrong_dtype["loss"]["dtype"] = "float64"
+    require_rejection("dtype", "layer_relu_backward.loss.dtype", lambda: compare_case(
+        "layer_relu_backward", wrong_dtype, layer_expected, "CPU"))
+
+    wrong_gradient = deepcopy(layer_actual)
+    wrong_gradient["dx"]["values"][0] *= -1
+    require_rejection("gradient", "layer_relu_backward.dx.values[0]", lambda: compare_case(
+        "layer_relu_backward", wrong_gradient, layer_expected, "CPU"))
+
+
+def check_backend(inputs, backend, *, include_open):
+    cases = BASELINE[backend] + (OPEN_CASES if include_open else ())
+    actual = run_mojo(backend, cases)
+    expected = {name: reference_case(inputs, name) for name in cases}
+    failed = False
+    for name in cases:
+        try:
+            compare_case(name, actual[name], expected[name], backend.upper())
+        except Mismatch as error:
+            print(f"{backend.upper()} FAIL {error}", file=sys.stderr)
+            failed = True
+        else:
+            print(f"{backend.upper()} PASS {name}", flush=True)
+            if backend == "cpu" and name == "layer_relu_backward":
+                check_negative_controls(inputs, actual[name], expected[name])
+    return failed
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--gpu", action="store_true", help="also compare the Mojo GPU run")
-    mode.add_argument("--reference-cases", action="store_true", help="emit the named CPU oracle results as JSON")
+    mode.add_argument("--gpu", action="store_true", help="also replay the Mojo GPU baseline")
+    mode.add_argument("--reference-cases", action="store_true", help="emit named CPU oracle results as JSON")
+    parser.add_argument("--include-open", action="store_true", help="also compare the open behavior cases")
     args = parser.parse_args()
     if version("tinygrad") != "0.14.0":
         parser.exit(1, "the oracle requires tinygrad 0.14.0\n")
-    if args.reference_cases:
-        print(json.dumps({name: case() for name, case in REFERENCE_CASES.items()}, allow_nan=False, indent=2))
-    else:
-        check_sgd()
-        training = reference_training()
-        check_training("train", training)
-        if args.gpu:
-            check_training("train-gpu", training)
+    try:
+        inputs = read_inputs(INPUTS)
+        with Context(DEV="CPU"):
+            if args.reference_cases:
+                results = {name: reference_case(inputs, name) for name in REFERENCE_CASES}
+                print(json.dumps(results, allow_nan=False, indent=2))
+                return 0
+            failed = check_backend(inputs, "cpu", include_open=args.include_open)
+            if args.gpu:
+                failed |= check_backend(inputs, "gpu", include_open=args.include_open)
+    except (subprocess.CalledProcessError, Mismatch, ValueError) as error:
+        parser.exit(1, f"{error}\n")
+    return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

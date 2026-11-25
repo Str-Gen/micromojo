@@ -23,18 +23,33 @@ Use `--write` after editing the inventory rules. Omit both flags to emit TSV on 
 - `milestone` is the first release responsible for the surface or behavior. Each invariant with different dtype or device requirements should get its own behavior row as it is specified. The report already splits empty reshape from general reshape and axis sum from whole-tensor sum.
 - `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. This first pass links 248 rows, including 241 with exact test IDs.
 - `dtype_scope` and `device_scope` describe scope at the granularity currently known. For runtime and Tensor surface rows, the per-renderer and per-operation entries need expansion. Upstream dynamically filters dtypes by renderer, architecture, and emulation flags. For example, WebGPU has a restricted WGSL dtype set, and the native NV runtime provides the HEVC execution path. CUDA and NV have separate upstream runtime rows even though they can target the same hardware. [Base renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/__init__.py#L82) · [WGSL renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/wgsl.py#L114) · [NV allocator](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/runtime/ops_nv.py#L349)
-- `mojo` records an existing entry point where one is known. `local_test` identifies native or oracle coverage. `open` means evidence or behavior is incomplete, `unrun` means there is no run for that backend, and `blocked` means GPU verification was attempted and stopped at device initialization. `native-pass` means the named Mojo assertion passed. `oracle-pass` means the existing training comparison against the CPU oracle passed within its tolerances. These statuses apply to the scoped local behavior only.
+- `mojo` records an existing entry point where one is known. `local_test` identifies native or oracle coverage. `open` means evidence or behavior is incomplete, `unrun` means there is no run for that backend, and `blocked` means GPU verification was attempted and stopped at device initialization. `native-pass` means the named Mojo assertion passed. `oracle-pass` means the differential comparison against the CPU oracle passed within its tolerances. These statuses apply to the scoped local behavior only.
 
-## Session 01 evidence
+## Named differential fixtures
+
+Both runners load the same tensor inputs. Each row has a `case.input` name, a comma-separated shape, and flattened FP32 values. A dash denotes an empty list. The native runner emits a tab-separated `case.result` name and JSON payload for each observation. The Python comparator checks record names, shapes, dtypes, and placement exactly, then checks values. The GPU replay compares values with the CPU oracle and independently checks that the Mojo data and gradient buffers are GPU-resident. [Shared fixture inputs](../tests/fixtures/tinygrad.tsv)
+
+```sh
+uv run --script tests/compare_tinygrad.py
+uv run --script tests/compare_tinygrad.py --gpu
+uv run --script tests/compare_tinygrad.py --include-open
+pixi run --locked mojo run -I . tests/run_fixtures.mojo tests/fixtures/tinygrad.tsv cpu stored_parameter
+```
+
+The layer and open-case FP32 values allow an absolute tolerance of `1e-6` for backend rounding. SGD retains the original relative tolerance of `1e-5` and absolute tolerance of `1e-6`. Muon and AdamW retain absolute tolerances of `2e-6` for losses and `1e-5` for parameters. Discrete fields use exact comparison.
+
+The CPU baseline also requires three negative controls to fail at specific fields. For the axis control, tinygrad reduces the same rectangular input on axis 0 instead of -1, changing the output shape. The other two controls change the dtype label and flip one gradient sign in independent copies of the successful Mojo layer result.
+
+## Session 02 evidence
 
 | Case | CPU evidence | RTX evidence |
 | --- | --- | --- |
-| `layer_relu_backward` | Native assertions and the oracle independently produced loss 15.078125 and identical input, weight and bias gradients. | GPU initialization blocked. |
-| `axis_sum` | Oracle produced shape `[2, 1]`, values `[6, 15]`, seeded gradients, and an out-of-bounds axis error. Mojo supports whole-tensor sum. | Open |
-| `empty_view` | Oracle reshaped `[3, 2, 0]` to `[7, 0]` and rejected a scalar reshape. The native test confirms Mojo currently rejects an empty dimension. | Open |
-| `stored_parameter` | Oracle showed AdamW updating the tensor behind the stored handle. Mojo installs a fresh leaf after a step. | Open |
-| `train_sgd` | Five loss checkpoints and both final parameters matched. | CPU-only example |
-| `train_muon_adamw` | Six loss checkpoints and all six final parameter values matched. | GPU initialization blocked. |
-| `optim_adamw_state`, `optim_muon_shapes`, `broadcast_backward` | Existing Mojo assertions passed. | GPU initialization blocked. |
+| `layer_relu_backward` | The named loss and all 14 gradient values matched, including shape, dtype, and placement. | Mojo GPU detection blocked the replay. |
+| `train_sgd` | Five named loss checkpoints and both final parameter values matched with metadata. | CPU-only baseline |
+| `train_muon_adamw` | Six named loss checkpoints and all six final parameter values matched with metadata. | Mojo GPU detection blocked the replay. |
+| `axis_sum` | The oracle supplies the kept-dimension sum, seeded gradient, and invalid-axis error. The Mojo runner reports the case as unsupported. | Open |
+| `empty_view` | The oracle reshapes the zero-element tensor and rejects a scalar reshape. Mojo rejects the zero dimension during construction. | Open |
+| `stored_parameter` | Mojo updates the registered parameter and leaves the stored handle at its original value. Tinygrad updates the stored handle in place. | Open |
+| `optim_adamw_state`, `optim_muon_shapes`, `broadcast_backward` | Existing Mojo assertions passed. | Mojo GPU detection blocked the native suite. |
 
-The v0.2 gate still needs named fixture exchange with a Mojo runner, comparison failures for intentionally incorrect axis, dtype and gradient results, and a completed RTX replay. The three known gaps have CPU oracle observations ready for that runner. The report also needs further behavior and fixture rows for individual overload variants, the dtype-by-operation/device matrix, and remaining upstream tests and runtime contracts.
+The baseline and negative controls passed on CPU. `--include-open` exited nonzero on the three known behavior gaps. The v0.2 gate is open pending the RTX replay. The inventory still needs individual overload variants, finer dtype and device scopes, and further upstream test and runtime mapping.

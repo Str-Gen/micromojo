@@ -56,7 +56,7 @@ pixi run test-gpu
 uv run --script tests/compare_tinygrad.py --gpu
 ```
 
-The comparison runs tinygrad 0.14.0 on CPU and checks six training losses and all final Muon and AdamW parameters against each Mojo backend. Omit `--gpu` for a CPU-only comparison. Native tests also cover non-square matrix gradients, multi-block reductions, shared operands, zero gradients, and optimizer state across steps.
+The differential runner compares shared fixtures against tinygrad 0.14.0 on CPU. It checks the layer loss and gradients and the Muon and AdamW training checkpoints and final parameters on each requested Mojo backend. The CPU replay also covers SGD and runs negative controls for axis, dtype, and gradients. Omit `--gpu` for a CPU-only comparison. The inventory documents fixture inputs, tolerances, and open cases. [Behavior inventory](docs/tinygrad-inventory.md)
 
 ## Roadmap
 

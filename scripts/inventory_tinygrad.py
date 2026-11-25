@@ -148,23 +148,23 @@ MODULES = {
 }
 
 # Scoped contracts where a partial implementation or a gap is already known.
-# Each ID can be replayed independently when the fixture protocol lands.
+# Named differential fixtures and native assertion-only coverage are identified below.
 BEHAVIORS = [
     ("layer_relu_backward", 10, "Tensor.backward", "unit/test_gradient::TestTensorGradient.test_broadcast_gradient",
      "Tensor.matmul + Tensor.__add__ + Tensor.relu + Tensor.mean + Tensor.backward",
-     "tests/test_tensor.mojo:test_layer; tests/test_training.mojo:test_matmul", "native-pass", "blocked",
+     "tests/run_fixtures.mojo:layer_relu_backward", "oracle-pass", "blocked",
      "rectangular FP32 layer; scalar loss and all input/weight/bias gradients"),
     ("axis_sum", 7, "Tensor.sum", "backend/test_ops::TestOps.test_sum",
-     "Tensor.sum (whole-tensor only)", "tests/compare_tinygrad.py:axis_sum", "open", "open", "negative axis, keepdim, seeded gradient and invalid axis"),
+     "Tensor.sum (whole-tensor only)", "tests/run_fixtures.mojo:axis_sum (unsupported)", "open", "open", "negative axis, keepdim, seeded gradient and invalid axis"),
     ("empty_view", 3, "Tensor.reshape", "backend/test_tensor::TestZeroShapeTensor.test_reshape",
-     "Tensor.reshape (positive dimensions only)", "tests/compare_tinygrad.py:empty_view", "open", "open", "reshape zero elements; invalid reshape to scalar"),
+     "Tensor.reshape (positive dimensions only)", "tests/run_fixtures.mojo:empty_view", "open", "open", "reshape zero elements; invalid reshape to scalar"),
     ("stored_parameter", 14, "nn.optim.AdamW", "backend/test_optim::TestOptim.test_duped_weights",
-     "AdamW.step + AdamW.parameter", "tests/compare_tinygrad.py:stored_parameter", "open", "open", "registered weight visible through a stored handle after step"),
+     "AdamW.step + AdamW.parameter", "tests/run_fixtures.mojo:stored_parameter", "open", "open", "registered weight visible through a stored handle after step"),
     ("train_sgd", 14, "nn.optim.SGD", "backend/test_optim::TestOptim.test_multistep_sgd",
-     "Tensor.sgd", "tests/compare_tinygrad.py:check_sgd", "oracle-pass", "unrun",
+     "Tensor.sgd", "tests/run_fixtures.mojo:train_sgd", "oracle-pass", "unrun",
      "five losses and two final scalar parameters; manual SGD update on each side"),
     ("train_muon_adamw", 14, "nn.optim.Muon", "backend/test_optim::TestOptim.test_multistep_muon_momentum_wd",
-     "Muon.step + AdamW.step", "tests/compare_tinygrad.py:check_training", "oracle-pass", "blocked",
+     "Muon.step + AdamW.step", "tests/run_fixtures.mojo:train_muon_adamw", "oracle-pass", "blocked",
      "six losses and six final parameter values; fetched parameter each step"),
     ("optim_adamw_state", 14, "nn.optim.AdamW", "backend/test_optim::TestOptim.test_multistep_adamw",
      "AdamW.step", "tests/test_training.mojo:check_optimizers", "native-pass", "blocked",
