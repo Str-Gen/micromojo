@@ -2799,6 +2799,10 @@ def main() raises:
             peer = second^
         case _:
             raise Error("backend must be cpu, gpu or multi-gpu")
+    if case .Some(gpu) = device:
+        print(t"# MAX {gpu.api()} device {gpu.ordinal()}: {gpu.name()}")
+    if case .Some(gpu) = peer:
+        print(t"# MAX {gpu.api()} device {gpu.ordinal()}: {gpu.name()}")
     var fixture = Fixture("", read_inputs(String(args[1])), device^, peer^)
     for index in range(3, len(args)):
         fixture.name = String(args[index])

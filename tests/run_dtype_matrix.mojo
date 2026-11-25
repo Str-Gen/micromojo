@@ -402,6 +402,8 @@ def main() raises:
             device = GPU()
         case _:
             raise Error("backend must be cpu or gpu")
+    if case .Some(gpu) = device:
+        print(t"# MAX {gpu.api()} device {gpu.ordinal()}: {gpu.name()}")
     comptime for index in range(len(_DTYPES)):
         comptime dtype = _DTYPES[index]
         check_dtype[dtype](device)

@@ -4,6 +4,7 @@
 """Compare named native Mojo fixtures against the pinned tinygrad CPU oracle."""
 
 import argparse
+import csv
 import hashlib
 import json
 import math
@@ -1520,10 +1521,7 @@ REFERENCE_CASES = {
     "train_sgd": train_sgd,
     "train_muon_adamw": train_muon_adamw,
 }
-BASELINE = {
-    "cpu": ("layer_relu_backward", "train_sgd", "train_muon_adamw"),
-    "gpu": ("layer_relu_backward", "train_muon_adamw"),
-}
+BASELINE_CASES = ("layer_relu_backward", "train_sgd", "train_muon_adamw")
 STORAGE_CASES = ("scalar_roundtrip", "empty_view", "transposed_offset_view", "tensor_metadata", "tensor_creation",
                  "tensor_hashing")
 MOVEMENT_CASES = ("movement_chain", "movement_padding")
@@ -1779,29 +1777,31 @@ def check_elementwise_controls(actual, expected):
                           lambda: compare_case("elementwise", changed, expected, "CPU"))
 
 
-def check_dtype_matrix(backend):
+def mojo_command(source, accelerator, runner):
+    if runner:
+        return [str(runner.resolve())]
+    target = ["--target-accelerator", accelerator] if accelerator else []
+    return ["pixi", "run", "--locked", "mojo", "run", "-I", ".", *target, source]
+
+
+def record_evidence(rows, backend, case, expected, status, detail="-"):
+    counts = Counter(value["dtype"] if isinstance(value, dict) and "dtype" in value else "metadata"
+                     for value in expected.values())
+    for dtype, count in sorted(counts.items()):
+        rows.append((backend, case, dtype, count, status, detail))
+
+
+def check_dtype_matrix(backend, accelerator, runner, evidence):
     name = "dtype_matrix"
-    output = subprocess.check_output(
-        ["pixi", "run", "--locked", "mojo", "run", "-I", ".", "tests/run_dtype_matrix.mojo", backend],
-        cwd=ROOT, text=True,
+    expected = {name: dtype_matrix(), "elementwise": elementwise()}
+    failed, actual = check_cases(
+        [*mojo_command("tests/run_dtype_matrix.mojo", accelerator, runner), backend],
+        backend, expected, evidence,
     )
-    actual = parse_mojo(output, (name, "elementwise"))
-    expected_elementwise = elementwise()
-    for case, expected in ((name, dtype_matrix()), ("elementwise", expected_elementwise)):
-        compare_case(case, actual[case], expected, backend.upper())
-        print(f"{backend.upper()} PASS {case} ({len(expected)} observations)", flush=True)
-    if backend == "cpu":
-        check_elementwise_controls(actual["elementwise"], expected_elementwise)
+    if backend == "cpu" and not failed:
+        check_elementwise_controls(actual["elementwise"], expected["elementwise"])
         check_unsupported_dtypes()
-
-
-def run_mojo(backend, cases):
-    output = subprocess.check_output(
-        ["pixi", "run", "--locked", "mojo", "run", "-I", ".", "tests/run_fixtures.mojo",
-         str(INPUTS), backend, *cases],
-        cwd=ROOT, text=True,
-    )
-    return parse_mojo(output, cases)
+    return failed
 
 
 def parse_mojo(output, cases):
@@ -2215,31 +2215,56 @@ def check_negative_controls(actual, expected, passed):
         "layer_relu_backward", wrong_gradient, layer_expected, "CPU"))
 
 
-def check_backend(inputs, backend, *, include_open):
+def check_cases(command, backend, expected, evidence):
+    device = "CPU" if backend == "cpu" else "GPU"
+    try:
+        result = subprocess.run(command, cwd=ROOT, text=True, capture_output=True, check=True)
+        if result.stderr:
+            print(result.stderr, end="", file=sys.stderr, flush=True)
+        actual = parse_mojo(result.stdout, expected)
+    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        detail = str(error)
+        if isinstance(error, subprocess.CalledProcessError):
+            for line in error.output.splitlines():
+                if line.startswith("# "):
+                    print(line[2:], flush=True)
+            print(error.stderr, end="", file=sys.stderr, flush=True)
+            lines = error.stderr.strip().splitlines()
+            if lines:
+                detail = next((line for line in lines if "exception caught" in line.lower()), lines[0])
+        print(f"{backend.upper()} RUNNER ERROR {detail}", file=sys.stderr, flush=True)
+        for name, reference in expected.items():
+            record_evidence(evidence, backend, name, reference, "runner-error", detail)
+        return True, {}
+    failed = False
+    for name, reference in expected.items():
+        try:
+            compare_case(name, actual[name], reference, device)
+        except (Mismatch, ValueError) as error:
+            print(f"{backend.upper()} FAIL {error}", file=sys.stderr, flush=True)
+            record_evidence(evidence, backend, name, reference, "fail", str(error))
+            failed = True
+        else:
+            print(f"{backend.upper()} PASS {name} ({len(reference)} observations)", flush=True)
+            record_evidence(evidence, backend, name, reference, "pass")
+    return failed, actual
+
+
+def check_backend(inputs, backend, *, include_open, accelerator, runner, evidence):
     if backend == "multi-gpu":
         cases = MULTI_CASES
     else:
-        cases = (BASELINE[backend] + STORAGE_CASES + MOVEMENT_CASES + ("elementwise_backward",)
+        cases = (BASELINE_CASES + STORAGE_CASES + MOVEMENT_CASES + ("elementwise_backward",)
                  + REDUCTION_CASES + INDEX_CASES + LINALG_CASES + AUTOGRAD_CASES + RANDOM_CASES + SPATIAL_CASES
                  + NN_CASES + OPTIMIZER_CASES + DEFERRED_CASES + JIT_CASES + CUSTOM_CASES + MULTI_CASES
                  + (OPEN_CASES if include_open else ()))
-    actual = run_mojo(backend, cases)
     expected = {name: reference_case(inputs, name) for name in cases}
-    device = "CPU" if backend == "cpu" else "GPU"
-    failed = False
-    passed = set()
-    for name in cases:
-        try:
-            compare_case(name, actual[name], expected[name], device)
-        except Mismatch as error:
-            print(f"{backend.upper()} FAIL {error}", file=sys.stderr)
-            failed = True
-        else:
-            print(f"{backend.upper()} PASS {name}", flush=True)
-            passed.add(name)
-    if backend == "cpu" and ({"layer_relu_backward", "axis_sum", "scans_ordering", "stable_normalization", "gather_mask"}
-                             <= passed):
-        check_negative_controls(actual, expected, passed)
+    failed, actual = check_cases(
+        [*mojo_command("tests/run_fixtures.mojo", accelerator, runner), str(INPUTS), backend, *cases],
+        backend, expected, evidence,
+    )
+    if backend == "cpu" and not failed:
+        check_negative_controls(actual, expected, set(cases))
     return failed
 
 
@@ -2248,11 +2273,19 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--gpu", action="store_true", help="also replay the Mojo GPU baseline")
     mode.add_argument("--multi-gpu", action="store_true", help="replay the two-physical-GPU cases only")
+    mode.add_argument("--gpu-only", action="store_true", help="replay single-GPU cases without repeating CPU")
     mode.add_argument("--reference-cases", action="store_true", help="emit named CPU oracle results as JSON")
     parser.add_argument("--include-open", action="store_true", help="also compare the open behavior cases")
+    parser.add_argument("--target-accelerator", help="compile the GPU replay for this Mojo target")
+    parser.add_argument("--fixture-runner", type=Path, help="use a prebuilt tests/run_fixtures.mojo executable")
+    parser.add_argument("--dtype-runner", type=Path, help="use a prebuilt tests/run_dtype_matrix.mojo executable")
+    parser.add_argument("--evidence", type=Path, help="write case and observed dtype results as TSV")
     args = parser.parse_args()
+    if args.target_accelerator and not (args.gpu or args.gpu_only or args.multi_gpu):
+        parser.error("--target-accelerator requires a GPU replay")
     if version("tinygrad") != "0.14.0":
         parser.exit(1, "the oracle requires tinygrad 0.14.0\n")
+    evidence = []
     try:
         inputs = read_inputs(INPUTS)
         with Context(DEV="CPU"):
@@ -2263,14 +2296,27 @@ def main():
                 print(json.dumps(results, allow_nan=False, indent=2))
                 return 0
             if args.multi_gpu:
-                return int(check_backend(inputs, "multi-gpu", include_open=False))
-            failed = check_backend(inputs, "cpu", include_open=args.include_open)
-            check_dtype_matrix("cpu")
-            if args.gpu:
-                failed |= check_backend(inputs, "gpu", include_open=args.include_open)
-                check_dtype_matrix("gpu")
+                return int(check_backend(inputs, "multi-gpu", include_open=False,
+                                         accelerator=args.target_accelerator, runner=args.fixture_runner,
+                                         evidence=evidence))
+            failed = False
+            if not args.gpu_only:
+                failed = check_backend(inputs, "cpu", include_open=args.include_open,
+                                       accelerator=None, runner=args.fixture_runner, evidence=evidence)
+                failed |= check_dtype_matrix("cpu", None, args.dtype_runner, evidence)
+            if args.gpu or args.gpu_only:
+                failed |= check_backend(inputs, "gpu", include_open=args.include_open,
+                                        accelerator=args.target_accelerator, runner=args.fixture_runner,
+                                        evidence=evidence)
+                failed |= check_dtype_matrix("gpu", args.target_accelerator, args.dtype_runner, evidence)
     except (subprocess.CalledProcessError, Mismatch, ValueError) as error:
         parser.exit(1, f"{error}\n")
+    finally:
+        if args.evidence:
+            with args.evidence.open("w", newline="") as file:
+                writer = csv.writer(file, delimiter="\t", lineterminator="\n")
+                writer.writerow(("backend", "case", "result_dtype", "observations", "case_status", "detail"))
+                writer.writerows(evidence)
     return int(failed)
 
 

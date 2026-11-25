@@ -223,16 +223,22 @@ def check_result(path, expected):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpu", action="store_true")
+    parser.add_argument("--target-accelerator", help="Mojo target for GPU replay (default sm_120)")
+    parser.add_argument("--runner", type=Path, help="use a compiled tests/test_checkpoint.mojo executable")
     args = parser.parse_args()
+    if args.target_accelerator and (not args.gpu or args.runner):
+        parser.error("--target-accelerator requires --gpu and is incompatible with --runner")
     assert version("tinygrad") == "0.14.0", "requires the tinygrad 0.14.0 oracle"
     backend = "gpu" if args.gpu else "cpu"
     with TemporaryDirectory(prefix="mojograd-checkpoint-") as temporary, Context(DEV="CPU"):
         directory = Path(temporary)
         write_fixtures(directory)
         expected = save_reference_checkpoint(directory)
-        subprocess.run(["pixi", "run", "--locked", "mojo", "run", "-I", ".",
-                        *(["--target-accelerator", "sm_120"] if args.gpu else []),
-                        "tests/test_checkpoint.mojo", temporary, backend], cwd=ROOT, check=True)
+        target = ["--target-accelerator", args.target_accelerator or "sm_120"] if args.gpu else []
+        command = [str(args.runner.resolve())] if args.runner else [
+            "pixi", "run", "--locked", "mojo", "run", "-I", ".", *target, "tests/test_checkpoint.mojo"
+        ]
+        subprocess.run([*command, temporary, backend], cwd=ROOT, check=True)
         check_exchange(directory)
         raw = archive_bytes(directory / "uninterrupted.safetensors")
         assert raw == archive_bytes(directory / "resumed.safetensors")
