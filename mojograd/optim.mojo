@@ -49,8 +49,8 @@ struct AdamW:
                 "AdamW requires betas in [0, 1) and finite positive epsilon"
             )
         self._p = p.copy()
-        ref data = p._node[].data
-        self._m = data.filled(data.size(), 0)
+        ref node = p._node[]
+        self._m = node.data.filled(node.layout.size, 0)
         self._v = self._m.copy()
         self._lr = lr
         self._wd = weight_decay
@@ -73,7 +73,7 @@ struct AdamW:
         var direction = m.scale(1 / (1 - bp1)).binary[DIV_SQRT](
             v.scale(1 / (1 - bp2)), self._eps
         )
-        var next = p.data.binary[AXPBY](
+        var next = p.dense().binary[AXPBY](
             direction, 1 - self._lr * self._wd, -self._lr
         )
         self._p = Tensor(next^, self._p.shape(), True)
@@ -132,8 +132,8 @@ struct Muon:
                 "Muon requires nonnegative steps and momentum in [0, 1)"
             )
         self._p = p.copy()
-        ref data = p._node[].data
-        self._velocity = data.filled(data.size(), 0)
+        ref node = p._node[]
+        self._velocity = node.data.filled(node.layout.size, 0)
         self._lr = lr
         self._wd = weight_decay
         self._momentum = momentum
@@ -153,7 +153,7 @@ struct Muon:
         update = _orthogonalize(
             update^, p.layout.shape[0], p.layout.shape[1], self._steps
         )
-        var next = p.data.binary[AXPBY](
+        var next = p.dense().binary[AXPBY](
             update, 1 - self._lr * self._wd, -self._lr
         )
         self._p = Tensor(next^, self._p.shape(), True)

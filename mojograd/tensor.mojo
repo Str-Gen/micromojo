@@ -5,8 +5,6 @@ from std.memory import ArcPointer
 from .storage import (
     GPU,
     _Array,
-    _Layout,
-    _size,
     _broadcast_shape,
     ADD,
     SUB,
@@ -17,6 +15,19 @@ from .storage import (
     RELU,
     RELU_BACK,
 )
+from .layout import (
+    Slice,
+    _Layout,
+    _Movement,
+    _size,
+    _slice,
+    _select,
+    _unsqueeze,
+    _shrink,
+    _permute,
+    _expand,
+    _pad,
+)
 from .typed_tensor import TypedTensor
 
 
@@ -24,6 +35,8 @@ comptime _LEAF = 0
 comptime _SUM = 6
 comptime _MEAN = 7
 comptime _RESHAPE = 8
+comptime _MOVE = 9
+comptime _EXPAND = 10
 
 
 struct _Node:
@@ -33,6 +46,8 @@ struct _Node:
     var tracked: Bool
     var op: Int
     var parents: List[ArcPointer[Self]]
+    var inverse: Optional[_Layout]
+    var saved: List[_Array]
 
     def __init__(
         out self, var data: _Array, var layout: _Layout, tracked: Bool
@@ -43,6 +58,8 @@ struct _Node:
         self.tracked = tracked
         self.op = _LEAF
         self.parents = []
+        self.inverse = None
+        self.saved = []
 
     def accumulate(mut self, update: _Array) raises:
         self.grad = self.gradient().binary[ADD](update)
@@ -107,7 +124,7 @@ struct Tensor(Copyable):
         if node.tracked:
             raise Error("as_typed requires an untracked tensor")
         return TypedTensor[.float32](
-            node.dense().buffer.copy(), _Layout(self.shape(), node.layout.size)
+            node.data.buffer.copy(), node.layout.copy()
         )
 
     @staticmethod
@@ -116,7 +133,13 @@ struct Tensor(Copyable):
     ) -> Self:
         """Create an FP32 graph leaf sharing the typed tensor's allocation."""
         return Self(
-            _Array(source._buffer.copy()), source.shape(), requires_grad
+            ArcPointer(
+                _Node(
+                    _Array(source._buffer.copy()),
+                    source._layout.copy(),
+                    requires_grad,
+                )
+            )
         )
 
     def values(self) raises -> List[Float32]:
@@ -147,11 +170,12 @@ struct Tensor(Copyable):
         if node.tracked:
             raise Error("as_strided requires an untracked tensor")
         var capacity = node.data.size()
-        if offset < 0 or offset > capacity - node.layout.offset:
+        var origin = node.layout.offset
+        if node.layout.size > 0:
+            origin = node.layout.position(0)
+        if origin < 0 or offset < 0 or offset > capacity - origin:
             raise Error("view offset is outside storage")
-        var layout = _Layout(
-            shape^, strides^, node.layout.offset + offset, capacity
-        )
+        var layout = _Layout.strided(shape^, strides, origin + offset, capacity)
         return Self(ArcPointer(_Node(node.data.copy(), layout^, False)))
 
     def grad(self) raises -> List[Float32]:
@@ -187,12 +211,19 @@ struct Tensor(Copyable):
         var left = a.dense().remap[False](a.layout.shape, shape, size)
         var right = b.dense().remap[False](b.layout.shape, shape, size)
         var data = left.binary[op](right)
-        return self._result(
+        var result = self._result(
             data^,
             _Layout(shape^, size),
             op,
             [self._node.copy(), other._node.copy()],
         )
+        comptime if op == MUL:
+            if result._node[].tracked:
+                result._node[].saved = [
+                    left.saved_from(a.data),
+                    right.saved_from(b.data),
+                ]
+        return result^
 
     def __add__(self, other: Self) raises -> Self:
         return self._binary[ADD](other)
@@ -216,36 +247,112 @@ struct Tensor(Copyable):
         var k = a.layout.shape[1]
         var n = b.layout.shape[1]
         var shape: List[Int] = [m, n]
-        var data = a.dense().matmul[MAT](b.dense(), m, k, n)
+        var left = a.dense()
+        var right = b.dense()
+        var data = left.matmul[MAT](right, m, k, n)
         var layout = _Layout(shape^, data.size())
-        return self._result(
+        var result = self._result(
             data^, layout^, MAT, [self._node.copy(), other._node.copy()]
         )
+        if result._node[].tracked:
+            result._node[].saved = [
+                left.saved_from(a.data),
+                right.saved_from(b.data),
+            ]
+        return result^
 
     def __matmul__(self, other: Self) raises -> Self:
         return self.matmul(other)
 
     def reshape(self, var shape: List[Int]) raises -> Self:
         ref node = self._node[]
-        var size = _size(shape)
-        if size != node.layout.size:
-            raise Error("data length does not match shape")
-        var data: _Array
-        var offset = 0
-        if node.layout.contiguous:
-            data = node.data.copy()
-            offset = node.layout.offset
-        else:
-            data = node.dense()
+        return self._view(node.layout.reshaped(shape^))
+
+    def _view(self, var layout: _Layout, op: Int = _RESHAPE) raises -> Self:
         return self._result(
-            data^, _Layout(shape^, size, offset), _RESHAPE, [self._node.copy()]
+            self._node[].data.copy(), layout^, op, [self._node.copy()]
         )
+
+    def _move(self, movement: _Movement) raises -> Self:
+        var result = self._view(movement.forward.copy(), _MOVE)
+        if result._node[].tracked:
+            result._node[].inverse = movement.backward.copy()
+        return result^
+
+    def slice(self, slices: List[Slice]) raises -> Self:
+        """Slice leading axes, keeping unspecified trailing axes."""
+        return self._move(_slice(self._node[].layout, slices))
+
+    def shrink(self, bounds: List[Tuple[Int, Int]]) raises -> Self:
+        return self._move(_shrink(self._node[].layout, bounds))
+
+    def select(self, axis: Int, index: Int) raises -> Self:
+        """Select an integer coordinate and remove the selected axis."""
+        return self._move(_select(self._node[].layout, axis, index))
+
+    def unsqueeze(self, axis: Int) raises -> Self:
+        return self._view(_unsqueeze(self._node[].layout, axis))
+
+    def permute(self, order: List[Int]) raises -> Self:
+        return self._move(_permute(self._node[].layout, order))
+
+    def expand(self, var shape: List[Int]) raises -> Self:
+        return self._view(_expand(self._node[].layout, shape^), _EXPAND)
+
+    def pad(
+        self, pads: List[Tuple[Int, Int]], value: Float32 = 0
+    ) raises -> Self:
+        """Apply constant padding. Negative pairs crop before padding."""
+        var movements = _pad(self._node[].layout, pads, value != 0)
+        var source = self._move(movements[0])
+        ref pad = movements[1]
+        if source._node[].layout.shape == pad.forward.shape:
+            return source^
+        if value == 0:
+            return source._move(pad)
+        var data = source._node[].dense().dense(pad.forward, value)
+        var result = self._result(
+            data^,
+            _Layout(pad.forward.shape.copy(), pad.forward.size),
+            _MOVE,
+            [source._node.copy()],
+        )
+        if result._node[].tracked:
+            result._node[].inverse = pad.backward.copy()
+        return result^
+
+    def realize(self) -> Self:
+        """Keep the realized backing storage and the logical view."""
+        return self.copy()
+
+    def contiguous(self) raises -> Self:
+        """Materialize noncontiguous values in logical row-major order."""
+        ref node = self._node[]
+        if node.layout.contiguous():
+            return self.copy()
+        return self._result(
+            node.dense(),
+            _Layout(self.shape(), node.layout.size),
+            _RESHAPE,
+            [self._node.copy()],
+        )
+
+    def set_element(self, index: Int, value: Float32) raises:
+        """Write one flat logical index through an untracked view."""
+        ref node = self._node[]
+        if node.tracked:
+            raise Error("set_element requires an untracked tensor")
+        node.data.write_element(node.layout, index, value)
 
     def relu(self) raises -> Self:
         var x = self._node[].dense()
         var data = x.binary[RELU](x)
         var layout = _Layout(self.shape(), x.size())
-        return self._result(data^, layout^, RELU, [self._node.copy()])
+        var result = self._result(data^, layout^, RELU, [self._node.copy()])
+        if result._node[].tracked:
+            # Positive outputs identify the same ReLU mask as positive inputs.
+            result._node[].saved = [result._node[].data.copy()]
+        return result^
 
     def _reduce[op: Int](self) raises -> Self:
         ref node = self._node[]
@@ -302,7 +409,7 @@ struct Tensor(Copyable):
         if node.op != _LEAF or not node.grad:
             raise Error("sgd requires a leaf with a gradient")
         return Self(
-            node.data.binary[SUB](node.gradient().scale(learning_rate)),
+            node.dense().binary[SUB](node.gradient().scale(learning_rate)),
             self.shape(),
             True,
         )
@@ -319,9 +426,9 @@ def _propagate(node: _Node) raises:
         var k = a.layout.shape[1]
         var n = b.layout.shape[1]
         if a.tracked:
-            a.accumulate(grad.matmul[MAT_BT](b.dense(), m, n, k))
+            a.accumulate(grad.matmul[MAT_BT](node.saved[1], m, n, k))
         if b.tracked:
-            b.accumulate(a.dense().matmul[MAT_AT](grad, k, m, n))
+            b.accumulate(node.saved[0].matmul[MAT_AT](grad, k, m, n))
     elif len(node.parents) == 2:
         for side in range(2):
             ref parent = node.parents[side][]
@@ -329,11 +436,7 @@ def _propagate(node: _Node) raises:
                 continue
             var update = grad.copy()
             if node.op == MUL:
-                ref other = node.parents[1 - side][]
-                var factor = other.dense().remap[False](
-                    other.layout.shape, node.layout.shape, node.layout.size
-                )
-                update = update.binary[MUL](factor)
+                update = update.binary[MUL](node.saved[1 - side])
             elif side == 1 and node.op == SUB:
                 update = update.scale(-1)
             parent.accumulate(
@@ -349,6 +452,15 @@ def _propagate(node: _Node) raises:
             seed.remap[False](node.layout.shape, a.layout.shape, a.layout.size)
         )
     elif node.op == RELU:
-        a.accumulate(grad.binary[RELU_BACK](a.dense()))
+        a.accumulate(grad.binary[RELU_BACK](node.saved[0]))
+    elif node.op == _MOVE:
+        if case .Some(inverse) = node.inverse:
+            a.accumulate(grad.dense(inverse))
+        else:
+            raise Error("movement gradient requires an inverse layout")
+    elif node.op == _EXPAND:
+        a.accumulate(
+            grad.remap[True](a.layout.shape, node.layout.shape, a.layout.size)
+        )
     else:
         a.accumulate(grad)

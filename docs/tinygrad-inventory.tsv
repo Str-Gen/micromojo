@@ -8,7 +8,7 @@ Tensor.__delitem__	overload	8	tinygrad/tensor.py:714::Tensor.__delitem__	-	per o
 Tensor.__eq__	overload	6	tinygrad/tensor.py:733::Tensor.__eq__	-	per operation	per backend	-	-	open	open	-
 Tensor.__floordiv__	overload	6	tinygrad/mixin/elementwise.py:275::ElementwiseMixin.__floordiv__	-	per operation	per backend	-	-	open	open	-
 Tensor.__ge__	overload	6	tinygrad/mixin/elementwise.py:323::ElementwiseMixin.__ge__	-	per operation	per backend	-	-	open	open	-
-Tensor.__getitem__	overload	8	tinygrad/mixin/op.py:34::OpMixin.__getitem__	test/backend/test_ops.py::TestOps.test_slice_zero_in_shape	per operation	per backend	-	-	open	open	-
+Tensor.__getitem__	overload	8	tinygrad/mixin/op.py:34::OpMixin.__getitem__	test/backend/test_ops.py::TestOps.test_slice_zero_in_shape	per operation	per backend	Tensor.slice + Tensor.select + Tensor.unsqueeze (basic indexing)	-	open	open	-
 Tensor.__gt__	overload	6	tinygrad/mixin/elementwise.py:320::ElementwiseMixin.__gt__	-	per operation	per backend	-	-	open	open	-
 Tensor.__hash__	overload	23	tinygrad/tensor.py:364::Tensor.__hash__	-	per operation	per backend	-	-	open	open	-
 Tensor.__iadd__	overload	10	tinygrad/tensor.py:720::Tensor.__iadd__	-	per operation	per backend	-	-	open	open	-
@@ -97,7 +97,7 @@ Tensor.clip	tensor	6	tinygrad/mixin/elementwise.py:596::ElementwiseMixin.clip	te
 Tensor.clone	tensor	10	tinygrad/tensor.py:534::Tensor.clone	-	per operation	per backend	-	-	open	open	-
 Tensor.const	tensor	4	tinygrad/tensor.py:352::Tensor.const	-	per operation	per backend	-	-	open	open	-
 Tensor.const_like	tensor	4	tinygrad/mixin/creation.py:14::CreationMixin.const_like	-	per operation	per backend	-	-	open	open	-
-Tensor.contiguous	tensor	5	tinygrad/mixin/elementwise.py:55::ElementwiseMixin.contiguous	test/unit/test_assign.py::TestAssignToUnrealizedView.test_contiguous	per operation	per backend	-	-	open	open	-
+Tensor.contiguous	tensor	5	tinygrad/mixin/elementwise.py:55::ElementwiseMixin.contiguous	test/unit/test_assign.py::TestAssignToUnrealizedView.test_contiguous	per operation	per backend	Tensor.contiguous; TypedTensor.contiguous	-	open	open	-
 Tensor.contiguous_backward	tensor	5	tinygrad/mixin/elementwise.py:64::ElementwiseMixin.contiguous_backward	test/unit/test_assign.py::TestAssignToUnrealizedView.test_contiguous_backward	per operation	per backend	-	-	open	open	-
 Tensor.conv2d	tensor	12	tinygrad/mixin/op.py:1566::OpMixin.conv2d	test/backend/test_ops.py::TestOps.test_conv2d	per operation	per backend	-	-	open	open	-
 Tensor.conv_transpose2d	tensor	12	tinygrad/mixin/op.py:1609::OpMixin.conv_transpose2d	-	per operation	per backend	-	-	open	open	-
@@ -130,7 +130,7 @@ Tensor.eq	tensor	6	tinygrad/mixin/elementwise.py:332::ElementwiseMixin.eq	-	per 
 Tensor.erf	tensor	6	tinygrad/mixin/elementwise.py:1054::ElementwiseMixin.erf	test/backend/test_ops.py::TestOps.test_erf	per operation	per backend	-	-	open	open	-
 Tensor.exp	tensor	6	tinygrad/mixin/elementwise.py:508::ElementwiseMixin.exp	test/backend/test_ops.py::TestOps.test_exp	per operation	per backend	-	-	open	open	-
 Tensor.exp2	tensor	6	tinygrad/mixin/elementwise.py:533::ElementwiseMixin.exp2	test/backend/test_ops.py::TestOps.test_exp2	per operation	per backend	-	-	open	open	-
-Tensor.expand	tensor	5	tinygrad/mixin/movement.py:150::MovementMixin.expand	test/backend/test_ops.py::TestOps.test_expand	per operation	per backend	-	-	open	open	-
+Tensor.expand	tensor	5	tinygrad/mixin/movement.py:150::MovementMixin.expand	test/backend/test_ops.py::TestOps.test_expand	per operation	per backend	Tensor.expand; TypedTensor.expand	-	open	open	-
 Tensor.eye	tensor	4	tinygrad/mixin/op.py:215::OpMixin.eye	-	per operation	per backend	-	-	open	open	-
 Tensor.flatten	tensor	5	tinygrad/mixin/movement.py:346::MovementMixin.flatten	test/backend/test_ops.py::TestOps.test_flatten	per operation	per backend	-	-	open	open	-
 Tensor.flip	tensor	5	tinygrad/mixin/movement.py:234::MovementMixin.flip	test/backend/test_ops.py::TestOps.test_flip	per operation	per backend	-	-	open	open	-
@@ -216,9 +216,9 @@ Tensor.numpy	tensor	15	tinygrad/tensor.py:518::Tensor.numpy	-	per operation	per 
 Tensor.one_hot	tensor	13	tinygrad/mixin/op.py:1013::OpMixin.one_hot	test/backend/test_ops.py::TestOps.test_one_hot	per operation	per backend	-	-	open	open	-
 Tensor.ones	tensor	4	tinygrad/mixin/creation.py:136::CreationMixin.ones	-	per operation	per backend	TypedTensor.ones	-	open	open	-
 Tensor.ones_like	tensor	4	tinygrad/mixin/creation.py:152::CreationMixin.ones_like	-	per operation	per backend	-	-	open	open	-
-Tensor.pad	tensor	5	tinygrad/mixin/op.py:321::OpMixin.pad	test/backend/test_ops.py::TestOps.test_pad	per operation	per backend	-	-	open	open	-
+Tensor.pad	tensor	5	tinygrad/mixin/op.py:321::OpMixin.pad	test/backend/test_ops.py::TestOps.test_pad	per operation	per backend	Tensor.pad; TypedTensor.pad (constant)	-	open	open	-
 Tensor.pad_to	tensor	5	tinygrad/mixin/op.py:292::OpMixin.pad_to	-	per operation	per backend	-	-	open	open	-
-Tensor.permute	tensor	5	tinygrad/mixin/movement.py:215::MovementMixin.permute	test/backend/test_ops.py::TestOps.test_permute	per operation	per backend	-	-	open	open	-
+Tensor.permute	tensor	5	tinygrad/mixin/movement.py:215::MovementMixin.permute	test/backend/test_ops.py::TestOps.test_permute	per operation	per backend	Tensor.permute; TypedTensor.permute	-	open	open	-
 Tensor.pow	tensor	6	tinygrad/mixin/elementwise.py:545::ElementwiseMixin.pow	test/backend/test_ops.py::TestOps.test_pow	per operation	per backend	-	-	open	open	-
 Tensor.prod	tensor	7	tinygrad/mixin/reduce.py:47::ReduceMixin.prod	test/backend/test_ops.py::TestOps.test_prod	per operation	per backend	-	-	open	open	-
 Tensor.qr	tensor	9	tinygrad/mixin/op.py:1803::OpMixin.qr	-	per operation	per backend	-	-	open	open	-
@@ -230,7 +230,7 @@ Tensor.randn	tensor	11	tinygrad/mixin/rand.py:106::RandMixin.randn	test/unit/tes
 Tensor.randn_like	tensor	11	tinygrad/mixin/rand.py:88::RandMixin.randn_like	test/backend/test_randomness.py::TestRandomness.test_randn_like	per operation	per backend	-	-	open	open	-
 Tensor.random_bits	tensor	11	tinygrad/mixin/rand.py:18::RandMixin.random_bits	-	per operation	per backend	-	-	open	open	-
 Tensor.randperm	tensor	11	tinygrad/mixin/rand.py:240::RandMixin.randperm	-	per operation	per backend	-	-	open	open	-
-Tensor.realize	tensor	16	tinygrad/tensor.py:420::Tensor.realize	-	per operation	per backend	-	-	open	open	-
+Tensor.realize	tensor	16	tinygrad/tensor.py:420::Tensor.realize	-	per operation	per backend	Tensor.realize (eager views)	-	open	open	-
 Tensor.rearrange	tensor	5	tinygrad/mixin/movement.py:379::MovementMixin.rearrange	-	per operation	per backend	-	-	open	open	-
 Tensor.reciprocal	tensor	6	tinygrad/mixin/elementwise.py:457::ElementwiseMixin.reciprocal	-	per operation	per backend	-	-	open	open	-
 Tensor.relu	tensor	6	tinygrad/mixin/elementwise.py:671::ElementwiseMixin.relu	test/backend/test_ops.py::TestOps.test_relu	per operation	per backend	Tensor.relu	-	open	open	-
@@ -255,7 +255,7 @@ Tensor.shard	tensor	20	tinygrad/tensor.py:561::Tensor.shard	test/backend/test_mu
 Tensor.shard_	tensor	20	tinygrad/tensor.py:577::Tensor.shard_	test/backend/test_multitensor.py::TestMultiTensor.test_shard	per operation	transfers and sharding	-	-	open	open	-
 Tensor.shard_like	tensor	20	tinygrad/tensor.py:583::Tensor.shard_like	test/unit/test_multitensor.py::TestMultiTensor.test_shard_like	per operation	transfers and sharding	-	-	open	open	-
 Tensor.short	tensor	4	tinygrad/mixin/dtype.py:139::DTypeMixin.short	-	per operation	per backend	-	-	open	open	-
-Tensor.shrink	tensor	5	tinygrad/mixin/movement.py:193::MovementMixin.shrink	-	per operation	per backend	-	-	open	open	-
+Tensor.shrink	tensor	5	tinygrad/mixin/movement.py:193::MovementMixin.shrink	-	per operation	per backend	Tensor.shrink; TypedTensor.shrink	-	open	open	-
 Tensor.shrink_to	tensor	5	tinygrad/mixin/movement.py:277::MovementMixin.shrink_to	-	per operation	per backend	-	-	open	open	-
 Tensor.sigmoid	tensor	6	tinygrad/mixin/elementwise.py:682::ElementwiseMixin.sigmoid	test/backend/test_ops.py::TestOps.test_sigmoid	per operation	per backend	-	-	open	open	-
 Tensor.sign	tensor	6	tinygrad/mixin/elementwise.py:897::ElementwiseMixin.sign	test/backend/test_ops.py::TestOps.test_sign	per operation	per backend	-	-	open	open	-
@@ -295,7 +295,7 @@ Tensor.ufix	tensor	23	tinygrad/mixin/elementwise.py:18::ElementwiseMixin.ufix	-	
 Tensor.unflatten	tensor	5	tinygrad/mixin/movement.py:362::MovementMixin.unflatten	test/backend/test_ops.py::TestOps.test_unflatten	per operation	per backend	-	-	open	open	-
 Tensor.unfold	tensor	5	tinygrad/mixin/movement.py:618::MovementMixin.unfold	test/backend/test_ops.py::TestOps.test_unfold	per operation	per backend	-	-	open	open	-
 Tensor.uniform	tensor	11	tinygrad/mixin/rand.py:158::RandMixin.uniform	test/unit/test_randomness.py::TestRandomness.test_uniform	per operation	per backend	-	-	open	open	-
-Tensor.unsqueeze	tensor	5	tinygrad/mixin/movement.py:309::MovementMixin.unsqueeze	test/backend/test_ops.py::TestOps.test_unsqueeze	per operation	per backend	-	-	open	open	-
+Tensor.unsqueeze	tensor	5	tinygrad/mixin/movement.py:309::MovementMixin.unsqueeze	test/backend/test_ops.py::TestOps.test_unsqueeze	per operation	per backend	Tensor.unsqueeze; TypedTensor.unsqueeze	-	open	open	-
 Tensor.uop	tensor	19	tinygrad/tensor.py:285::Tensor.uop	-	per operation	per backend	-	-	open	open	-
 Tensor.uprod	tensor	7	tinygrad/mixin/elementwise.py:37::ElementwiseMixin.uprod	-	per operation	per backend	-	-	open	open	-
 Tensor.usum	tensor	7	tinygrad/mixin/elementwise.py:36::ElementwiseMixin.usum	-	per operation	per backend	-	-	open	open	-
@@ -420,12 +420,15 @@ axis_sum	behavior	7	Tensor.sum	test/backend/test_ops.py::TestOps.test_sum	float3
 empty_view	behavior	3	Tensor.reshape	test/backend/test_tensor.py::TestZeroShapeTensor.test_reshape	float32	CPU, RTX	Tensor.reshape	tests/run_fixtures.mojo:empty_view	oracle-pass	blocked	round-trip zero elements; reject reshape to scalar
 scalar_roundtrip	behavior	3	Tensor.reshape	test/backend/test_ops.py::TestOps.test_reshape	float32	CPU, RTX	Tensor.reshape + Tensor.shares_storage	tests/run_fixtures.mojo:scalar_roundtrip	oracle-pass	blocked	round-trip rank zero through singleton axes on shared storage
 transposed_offset_view	behavior	3	Tensor.permute	test/unit/test_assign.py::TestAssign.test_permuted_assignment	float32	CPU, RTX	Tensor.as_strided + Tensor.shares_storage	tests/run_fixtures.mojo:transposed_offset_view	oracle-pass	blocked	read transposed offset view; observe storage writes through both handles
+movement_chain	behavior	5	Tensor.reshape	test/unit/test_assign.py::TestAssign.test_chained_assign_slice_then_read	float32	CPU, RTX	Tensor.slice + Tensor.permute + Tensor.expand + Tensor.reshape + Tensor.contiguous	tests/run_fixtures.mojo:movement_chain	oracle-pass	blocked	slice, permute, expand and reshape; weighted gradient and writes through view, base and contiguous copy
+movement_padding	behavior	5	Tensor.pad	test/backend/test_ops.py::TestOps.test_pad_reshape	float32	CPU, RTX	Tensor.slice + Tensor.pad + Tensor.contiguous	tests/run_fixtures.mojo:movement_padding	oracle-pass	blocked	reverse stride, crop and constant padding; gradient and write visibility
 stored_parameter	behavior	14	nn.optim.AdamW	test/backend/test_optim.py::TestOptim.test_duped_weights	float32	CPU, RTX	AdamW.step + AdamW.parameter	tests/run_fixtures.mojo:stored_parameter	open	open	registered weight visible through a stored handle after step
 train_sgd	behavior	14	nn.optim.SGD	test/backend/test_optim.py::TestOptim.test_multistep_sgd	float32	CPU, RTX	Tensor.sgd	tests/run_fixtures.mojo:train_sgd	oracle-pass	unrun	five losses and two final scalar parameters; manual SGD update on each side
 train_muon_adamw	behavior	14	nn.optim.Muon	test/backend/test_optim.py::TestOptim.test_multistep_muon_momentum_wd	float32	CPU, RTX	Muon.step + AdamW.step	tests/run_fixtures.mojo:train_muon_adamw	oracle-pass	blocked	six losses and six final parameter values; fetched parameter each step
 optim_adamw_state	behavior	14	nn.optim.AdamW	test/backend/test_optim.py::TestOptim.test_multistep_adamw	float32	CPU, RTX	AdamW.step	tests/test_training.mojo:check_optimizers	native-pass	blocked	three updates including zero gradient; final bias values indirectly check state
 optim_muon_shapes	behavior	14	nn.optim.Muon	test/backend/test_optim.py::TestOptim.test_muon	float32	CPU, RTX	Muon.step	tests/test_training.mojo:check_optimizers	native-pass	blocked	wide and tall matrices; three updates including zero gradient; final values
 broadcast_backward	behavior	6	Tensor.__mul__	test/unit/test_gradient.py::TestTensorGradient.test_implicit_broadcast_alu_gradient	float32	CPU, RTX	Tensor.__mul__ + Tensor.reshape + Tensor.backward	tests/test_training.mojo:test_broadcast	native-pass	blocked	broadcast and reduce gradients, including repeated backward
+typed_movement	behavior	5	Tensor.permute	test/backend/test_ops.py::TestOps.test_permute	int32, bool, float32 bridge	CPU, RTX	TypedTensor; Tensor.as_typed; Tensor.from_typed	tests/test_training.mojo:test_movement_edges	native-pass	blocked	logical values, integer precision, writes through aliases, and saved forward values across the FP32 bridge
 dtype_creation	behavior	4	Tensor.full	test/backend/test_ops.py::TestOps.test_full	13 bool, integer and floating types	CPU, RTX	TypedTensor; TypedTensor.full; TypedTensor.zeros; TypedTensor.ones	tests/run_dtype_matrix.mojo	oracle-pass	blocked	construction and filled, scalar and empty tensors
 dtype_casts	behavior	4	Tensor.cast	test/backend/test_dtype.py::TestDType.test_casts_to	13 x 13 concrete pairs	CPU, RTX	TypedTensor.cast	tests/run_dtype_matrix.mojo	oracle-pass	blocked	small values across all pairs, plus selected narrowing, truncation and floating rounding boundaries
 dtype_bitcasts	behavior	4	Tensor.bitcast	test/backend/test_dtype.py::TestBitCast.test_shape_change_bitcast	13 concrete dtypes	CPU, RTX	TypedTensor.bitcast	tests/run_dtype_matrix.mojo	oracle-pass	blocked	equal-width bit patterns, signed zero, width-changing rows, scalar and empty shapes, invalid resize

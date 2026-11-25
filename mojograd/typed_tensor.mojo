@@ -7,20 +7,33 @@ from .storage import (
     SUB,
     GPU,
     _Buffer,
-    _Layout,
     _broadcast_shape,
     _position,
+)
+
+from .layout import (
+    Slice,
+    _Layout,
     _size,
+    _dense_strides,
+    _slice,
+    _select,
+    _unsqueeze,
+    _shrink,
+    _permute,
+    _expand,
+    _pad,
 )
 
 
 def _broadcast_layout(layout: _Layout, shape: List[Int]) -> List[Int64]:
     var dims = List[Int64](length=2 * len(shape), fill=0)
     var shift = len(shape) - len(layout.shape)
+    var strides = _dense_strides(layout.shape, layout.size)
     for axis in range(len(shape)):
         dims[2 * axis] = Int64(shape[axis])
         if axis >= shift and layout.shape[axis - shift] != 1:
-            dims[2 * axis + 1] = Int64(layout.strides[axis - shift])
+            dims[2 * axis + 1] = Int64(strides[axis - shift])
     return dims^
 
 
@@ -163,7 +176,7 @@ struct TypedTensor[element: DType = DType.float32](Copyable):
         return Bool(self._buffer.device)
 
     def values(self) raises -> List[Scalar[Self.element]]:
-        return self._buffer.read()
+        return self._buffer.dense(self._layout).read()
 
     def item(self) raises -> Scalar[Self.element]:
         if self._layout.size != 1:
@@ -173,11 +186,58 @@ struct TypedTensor[element: DType = DType.float32](Copyable):
     def shares_storage(self, other: Self) -> Bool:
         return self._buffer.shares_storage(other._buffer)
 
+    def _view(self, var layout: _Layout) -> Self:
+        return Self(self._buffer.copy(), layout^)
+
     def reshape(self, var shape: List[Int]) raises -> Self:
-        var size = _size(shape)
-        if size != self._layout.size:
-            raise Error("data length does not match shape")
-        return Self(self._buffer.copy(), _Layout(shape^, size))
+        return self._view(self._layout.reshaped(shape^))
+
+    def slice(self, slices: List[Slice]) raises -> Self:
+        return self._view(_slice(self._layout, slices).forward.copy())
+
+    def shrink(self, bounds: List[Tuple[Int, Int]]) raises -> Self:
+        return self._view(_shrink(self._layout, bounds).forward.copy())
+
+    def select(self, axis: Int, index: Int) raises -> Self:
+        return self._view(_select(self._layout, axis, index).forward.copy())
+
+    def unsqueeze(self, axis: Int) raises -> Self:
+        return self._view(_unsqueeze(self._layout, axis))
+
+    def permute(self, order: List[Int]) raises -> Self:
+        return self._view(_permute(self._layout, order).forward.copy())
+
+    def expand(self, var shape: List[Int]) raises -> Self:
+        return self._view(_expand(self._layout, shape^))
+
+    def pad(
+        self, pads: List[Tuple[Int, Int]], value: Scalar[Self.element] = 0
+    ) raises -> Self:
+        var movements = _pad(self._layout, pads, value != 0)
+        ref crop = movements[0]
+        ref pad = movements[1]
+        if value == 0:
+            return self._view(pad.forward.copy())
+        if crop.forward.shape == pad.forward.shape:
+            return self._view(crop.forward.copy())
+        var buffer = self._buffer.dense(crop.forward).dense(pad.forward, value)
+        return Self(
+            buffer^, _Layout(pad.forward.shape.copy(), pad.forward.size)
+        )
+
+    def realize(self) -> Self:
+        return self.copy()
+
+    def contiguous(self) raises -> Self:
+        if self._layout.contiguous():
+            return self.copy()
+        return Self(
+            self._buffer.dense(self._layout),
+            _Layout(self.shape(), self._layout.size),
+        )
+
+    def set_element(self, index: Int, value: Scalar[Self.element]) raises:
+        self._buffer.write_view_element(self._layout, index, value)
 
     def cast[to: DType](self) raises -> TypedTensor[to]:
         comptime assert _supported(to), "unsupported tensor dtype"

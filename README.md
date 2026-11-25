@@ -42,9 +42,28 @@ Each optimizer owns one parameter. Call `parameter()` in each forward pass to ge
 
 Construct CPU tensors with `Tensor(value)` or `Tensor(flat_values, shape)`. Construct GPU tensors with `Tensor.on_gpu(gpu, flat_values, shape)`. The scalar shape is `[]`. A zero dimension gives an empty tensor.
 
-Both backends support broadcasting for `+`, `-`, and `*`, rank-two matrix multiplication with `@` or `matmul()`, `relu()`, `reshape(shape)`, and whole-tensor `sum()` and `mean()`. Mark leaves with `requires_grad=True` and call `backward()` on a scalar loss.
+Both backends support broadcasting for `+`, `-`, and `*`, rank-two matrix multiplication with `@` or `matmul()`, `relu()`, and whole-tensor `sum()` and `mean()`. Mark leaves with `requires_grad=True` and call `backward()` on a scalar loss.
 
 Tensor copies share their graph node. The accessors `shape()`, `values()`, and `grad()` return independent lists. On GPU, `values()`, `grad()`, and `item()` synchronize and copy results to the host.
+
+## Movement and views
+
+`Tensor` and `TypedTensor` support basic slicing, integer selection, axis insertion, permutation, expansion, reshape, and constant padding. Use `Slice(start, stop, step)` with optional endpoints and signed steps. An omitted trailing slice keeps that axis. `expand` accepts `-1` to keep an axis, and `reshape` accepts one inferred dimension.
+
+```mojo
+from mojograd import Slice, Tensor
+
+def main() raises:
+    var x = Tensor([1, 2, 3, 4, 5, 6], [2, 3])
+    var view = x.slice([Slice(), Slice(1)]).permute([1, 0])
+    var expanded = view.expand([2, -1, -1]).reshape([4, 2]).realize()
+    var dense = expanded.contiguous()
+    expanded.set_element(0, 9)
+    print(x.values())      # [1, 9, 3, 4, 5, 6]
+    print(dense.values())  # [2, 5, 3, 6, 2, 5, 3, 6]
+```
+
+Movement views retain their allocation through `realize()`. `contiguous()` gathers mapped layouts into row-major storage and can share storage for an existing contiguous range. Zero padding is a masked view. A nonzero fill materializes the padded result. `set_element()` writes one flat logical index through an untracked view and rejects writes to virtual padding. FP32 movement participates in scalar backward, including summing the gradient contributions of repeated elements.
 
 ## Concrete dtypes
 
@@ -62,7 +81,7 @@ def main() raises:
     print(sum.bitcast[.uint8]().shape())  # [4]
 ```
 
-Use `add_scalar`, `sub_scalar`, and `mul_scalar` for weak scalar promotion. Results use concrete dtypes at each operation. `Tensor.as_typed()` exposes an untracked FP32 tensor and materializes strided layouts. `Tensor.from_typed()` shares an FP32 allocation with a new graph leaf. Typed operations on GPU storage stage through the host. See the inventory for verified coverage and open dtype behavior. [Behavior inventory](docs/tinygrad-inventory.md)
+Use `add_scalar`, `sub_scalar`, and `mul_scalar` for weak scalar promotion. Results use concrete dtypes at each operation. `Tensor.as_typed()` exposes an untracked FP32 tensor with its layout. `Tensor.from_typed()` shares the allocation and layout with a new graph leaf. Typed arithmetic and casts on GPU storage stage through the host. See the inventory for verified coverage and open dtype behavior. [Behavior inventory](docs/tinygrad-inventory.md)
 
 ## Verification
 
@@ -74,7 +93,7 @@ pixi run test-gpu
 uv run --script tests/compare_tinygrad.py --gpu
 ```
 
-The differential runner compares shared fixtures against tinygrad 0.14.0 on CPU. It checks the layer loss and gradients and the Muon and AdamW training checkpoints and final parameters on each requested Mojo backend. The CPU replay also covers SGD, storage views, and the concrete dtype matrix. It runs negative controls for axis, dtype, and gradients. Omit `--gpu` for a CPU-only comparison. The inventory documents fixture inputs, tolerances, and open cases. [Behavior inventory](docs/tinygrad-inventory.md)
+The differential runner compares shared fixtures against tinygrad 0.14.0 on CPU. It checks the layer loss and gradients and the Muon and AdamW training checkpoints and final parameters on each requested Mojo backend. The CPU replay also covers SGD, storage views, movement and aliasing, and the concrete dtype matrix. It runs negative controls for axis, dtype, and gradients. Omit `--gpu` for a CPU-only comparison. The inventory documents fixture inputs, tolerances, and open cases. [Behavior inventory](docs/tinygrad-inventory.md)
 
 ## Roadmap
 

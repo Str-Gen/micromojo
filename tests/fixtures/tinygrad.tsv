@@ -16,3 +16,7 @@ train_muon_adamw.x	4,2	0,0,0,1,1,0,1,1
 train_muon_adamw.target	4,2	0,0,1,2,2,0,3,1
 train_muon_adamw.weight	2,2	0.5,-0.25,0.5,0.5
 train_muon_adamw.bias	2	0.25,0.125
+movement_chain.x	3,4	1,2,3,4,5,6,7,8,9,10,11,12
+movement_chain.weights	4,3	1,-2,3,4,5,-6,7,8,9,10,-11,12
+movement_padding.x	2,4	1,2,3,4,5,6,7,8
+movement_padding.weights	3,4	1,-2,3,4,5,-6,7,8,9,10,-11,12

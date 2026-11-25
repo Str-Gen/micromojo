@@ -112,6 +112,11 @@ BASELINE_ENTRY_POINTS = {
     "sub": "Tensor.__sub__", "mul": "Tensor.__mul__", "dot": "Tensor.matmul", "matmul": "Tensor.matmul",
     "shape": "Tensor.shape", "item": "Tensor.item", "tolist": "Tensor.values", "relu": "Tensor.relu",
     "mean": "Tensor.mean", "sum": "Tensor.sum", "reshape": "Tensor.reshape", "backward": "Tensor.backward",
+    "__getitem__": "Tensor.slice + Tensor.select + Tensor.unsqueeze (basic indexing)",
+    "permute": "Tensor.permute; TypedTensor.permute", "shrink": "Tensor.shrink; TypedTensor.shrink",
+    "expand": "Tensor.expand; TypedTensor.expand", "pad": "Tensor.pad; TypedTensor.pad (constant)",
+    "contiguous": "Tensor.contiguous; TypedTensor.contiguous",
+    "unsqueeze": "Tensor.unsqueeze; TypedTensor.unsqueeze", "realize": "Tensor.realize (eager views)",
     "gradient": "Tensor.backward + Tensor.grad", "grad": "Tensor.grad",
     "full": "TypedTensor.full", "zeros": "TypedTensor.zeros", "ones": "TypedTensor.ones",
     "cast": "TypedTensor.cast", "bitcast": "TypedTensor.bitcast", "dtype": "TypedTensor.dtype",
@@ -168,6 +173,13 @@ BEHAVIORS = [
     ("transposed_offset_view", 3, "Tensor.permute", "unit/test_assign::TestAssign.test_permuted_assignment",
      "Tensor.as_strided + Tensor.shares_storage", "tests/run_fixtures.mojo:transposed_offset_view", "oracle-pass", "blocked",
      "read transposed offset view; observe storage writes through both handles"),
+    ("movement_chain", 5, "Tensor.reshape", "unit/test_assign::TestAssign.test_chained_assign_slice_then_read",
+     "Tensor.slice + Tensor.permute + Tensor.expand + Tensor.reshape + Tensor.contiguous",
+     "tests/run_fixtures.mojo:movement_chain", "oracle-pass", "blocked",
+     "slice, permute, expand and reshape; weighted gradient and writes through view, base and contiguous copy"),
+    ("movement_padding", 5, "Tensor.pad", "backend/test_ops::TestOps.test_pad_reshape",
+     "Tensor.slice + Tensor.pad + Tensor.contiguous", "tests/run_fixtures.mojo:movement_padding",
+     "oracle-pass", "blocked", "reverse stride, crop and constant padding; gradient and write visibility"),
     ("stored_parameter", 14, "nn.optim.AdamW", "backend/test_optim::TestOptim.test_duped_weights",
      "AdamW.step + AdamW.parameter", "tests/run_fixtures.mojo:stored_parameter", "open", "open", "registered weight visible through a stored handle after step"),
     ("train_sgd", 14, "nn.optim.SGD", "backend/test_optim::TestOptim.test_multistep_sgd",
@@ -383,6 +395,11 @@ def inventory(upstream):
 
     for case, target, symbol, test, mojo, local, cpu, rtx, contract in BEHAVIORS:
         yield (case, "behavior", target, symbol, test_ids(upstream, test), "float32", "CPU, RTX", mojo, local, cpu, rtx, contract)
+
+    yield ("typed_movement", "behavior", 5, "Tensor.permute", test_ids(upstream, "backend/test_ops::TestOps.test_permute"),
+           "int32, bool, float32 bridge", "CPU, RTX", "TypedTensor; Tensor.as_typed; Tensor.from_typed",
+           "tests/test_training.mojo:test_movement_edges", "native-pass", "blocked",
+           "logical values, integer precision, writes through aliases, and saved forward values across the FP32 bridge")
 
     for case, symbol, test, scope, mojo, contract in DTYPE_BEHAVIORS:
         yield (case, "behavior", 4, symbol, test_ids(upstream, test), scope, "CPU, RTX", mojo,

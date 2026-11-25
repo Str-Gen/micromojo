@@ -103,6 +103,66 @@ def transposed_offset_view(tensor):
     return results
 
 
+def chain_views(x):
+    cut = x[:, 1:3]
+    permuted = cut.permute(-1, -2)
+    expanded = permuted.expand(2, -1, -1)
+    return cut, permuted, expanded, expanded.reshape(4, -1)
+
+
+def movement_chain(tensor):
+    x = tensor("x").realize()
+    cut, permuted, expanded, shaped = chain_views(x)
+    shaped.realize()
+    dense = shaped.contiguous().realize()
+    reordered = x.permute(1, 0).permute(1, 0).contiguous().realize()
+    results = {name: tensor_result(view) for name, view in (
+        ("slice", cut), ("permuted", permuted), ("expanded", expanded),
+        ("reshaped", shaped), ("contiguous", dense),
+    )}
+    # Tinygrad realization can replace a differentiable expression's UOp
+    # with storage. Differentiate a fresh expression before that rewrite.
+    tracked = tensor("x").realize()
+    output = chain_views(tracked)[-1].contiguous()
+    results["gradient"] = tensor_result((output * tensor("weights")).sum().gradient(tracked)[0])
+
+    shaped[2, 1].assign(19.).realize()
+    results["base_after_view_write"] = tensor_result(x)
+    results["view_after_view_write"] = tensor_result(shaped)
+    results["dense_after_view_write"] = tensor_result(dense)
+    x[2, 2].assign(-5.).realize()
+    results["view_after_base_write"] = tensor_result(shaped)
+    results["reordered_after_base_write"] = tensor_result(reordered)
+    dense[0, 0].assign(23.).realize()
+    results["base_after_dense_write"] = tensor_result(x)
+    results["view_after_dense_write"] = tensor_result(shaped)
+    results["dense_after_dense_write"] = tensor_result(dense)
+    return results
+
+
+def padding_views(x):
+    reversed_step = x[:, ::-2]
+    padded = reversed_step.pad(((1, 0), (2, 0)))
+    shifted = reversed_step.pad(((-1, 2), (1, 1)), value=-3.)
+    return reversed_step, padded, shifted
+
+
+def movement_padding(tensor):
+    x = tensor("x").realize()
+    reversed_step, padded, shifted = padding_views(x)
+    padded.realize()
+    shifted.realize()
+    tracked = tensor("x").realize()
+    _, zero, constant = padding_views(tracked)
+    loss = ((zero.contiguous() + constant) * tensor("weights")).sum()
+    results = {"stepped": tensor_result(reversed_step), "zero": tensor_result(padded),
+               "constant": tensor_result(shifted), "gradient": tensor_result(loss.gradient(tracked)[0])}
+    x[1, 3].assign(21.).realize()
+    results["zero_after_base_write"] = tensor_result(padded)
+    results["constant_after_base_write"] = tensor_result(shifted)
+    return results
+
+
 def stored_parameter(tensor):
     weight = tensor("weight").realize()
     layer = {"weight": weight}
@@ -153,6 +213,8 @@ REFERENCE_CASES = {
     "empty_view": empty_view,
     "scalar_roundtrip": scalar_roundtrip,
     "transposed_offset_view": transposed_offset_view,
+    "movement_chain": movement_chain,
+    "movement_padding": movement_padding,
     "stored_parameter": stored_parameter,
     "train_sgd": train_sgd,
     "train_muon_adamw": train_muon_adamw,
@@ -162,6 +224,7 @@ BASELINE = {
     "gpu": ("layer_relu_backward", "train_muon_adamw"),
 }
 STORAGE_CASES = ("scalar_roundtrip", "empty_view", "transposed_offset_view")
+MOVEMENT_CASES = ("movement_chain", "movement_padding")
 OPEN_CASES = ("axis_sum", "stored_parameter")
 TENSOR_FIELDS = {"shape", "dtype", "device", "values"}
 
@@ -360,7 +423,7 @@ def compare_keys(actual, expected, path):
 def fp32_tolerance(case, field):
     # Preserve the training example tolerances. The other fixtures use simple
     # FP32 arithmetic and allow small differences in backend rounding.
-    if case in STORAGE_CASES or case == "dtype_matrix":
+    if case in STORAGE_CASES + MOVEMENT_CASES or case == "dtype_matrix":
         return 0, 0
     if case == "train_sgd":
         return 1e-5, 1e-6
@@ -434,7 +497,7 @@ def check_negative_controls(inputs, layer_actual, layer_expected):
 
 
 def check_backend(inputs, backend, *, include_open):
-    cases = BASELINE[backend] + STORAGE_CASES + (OPEN_CASES if include_open else ())
+    cases = BASELINE[backend] + STORAGE_CASES + MOVEMENT_CASES + (OPEN_CASES if include_open else ())
     actual = run_mojo(backend, cases)
     expected = {name: reference_case(inputs, name) for name in cases}
     failed = False

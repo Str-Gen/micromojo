@@ -1,7 +1,7 @@
 from std.math import isnan
 from std.sys import argv
 from std.testing import assert_almost_equal, assert_equal, assert_raises
-from mojograd import AdamW, GPU, Muon, Tensor
+from mojograd import AdamW, GPU, Muon, Slice, Tensor, TypedTensor
 from mojograd.storage import _Buffer
 
 
@@ -119,7 +119,9 @@ def test_storage_views(factory: Factory) raises:
     assert_equal(flat.values(), [5, 6])
     assert_equal(flat.as_strided([], [], offset=1).item(), Float32(6))
 
-    var dense = view.reshape([4])
+    var flat_view = view.reshape([4])
+    assert_equal(flat_view.shares_storage(x), True)
+    var dense = flat_view.contiguous()
     assert_equal(dense.shares_storage(x), False)
     assert_equal(dense.values(), [2, 5, 3, 6])
     assert_equal(x.as_strided([0], [1], offset=6).values(), [])
@@ -163,6 +165,85 @@ def test_empty_tensors(factory: Factory) raises:
     assert_equal(b.grad(), [])
 
 
+def test_movement_edges(factory: Factory) raises:
+    var x = factory.tensor([1, 2, 3, 4, 5, 6], [2, 3], tracked=True)
+    var row = x.select(-2, -1).unsqueeze(-1)
+    assert_equal(row.shape(), [3, 1])
+    assert_equal(row.values(), [4, 5, 6])
+    row.sum().backward()
+    assert_equal(x.grad(), [0, 0, 0, 1, 1, 1])
+    x.zero_grad()
+    var empty = x.slice([Slice(1, 0)]).pad([(2, 1), (0, 0)])
+    assert_equal(empty.shape(), [3, 3])
+    assert_equal(empty.values(), [0, 0, 0, 0, 0, 0, 0, 0, 0])
+    empty.sum().backward()
+    assert_equal(x.grad(), [0, 0, 0, 0, 0, 0])
+    var cropped = x.pad([(-1, 0), (0, 0)], -7)
+    assert_equal(cropped.values(), [4, 5, 6])
+    assert_equal(cropped.shares_storage(x), True)
+    cropped.sum().backward()
+    assert_equal(x.grad(), [0, 0, 0, 1, 1, 1])
+    assert_equal(x.slice([Slice(step=Int.MIN)]).values(), [4, 5, 6])
+    assert_equal(x.reshape([-1, 2]).shape(), [3, 2])
+    var undone = x.permute([1, 0]).permute([1, 0]).contiguous()
+    assert_equal(undone.shares_storage(x), True)
+    assert_equal(undone.values(), x.values())
+    assert_equal(x.slice([Slice(1)]).contiguous().shares_storage(x), True)
+    with assert_raises(contains="slice step"):
+        _ = x.slice([Slice(step=0)])
+    with assert_raises(contains="too many slices"):
+        _ = x.slice([Slice(), Slice(), Slice()])
+    with assert_raises(contains="outside tensor shape"):
+        _ = x.select(1, -4)
+    with assert_raises(contains="repeats an axis"):
+        _ = x.permute([0, 0])
+    with assert_raises(contains="incompatible expand"):
+        _ = x.expand([3])
+    with assert_raises(contains="only one reshape"):
+        _ = x.reshape([-1, -1])
+    with assert_raises(contains="data length"):
+        _ = empty.reshape([0, -1])
+    with assert_raises(contains="shrink bounds"):
+        _ = x.pad([(-3, 0), (0, 0)])
+
+    var typed = TypedTensor[.int32](
+        [1, 16777217, -9, 4], [2, 2], device=factory.device.copy()
+    )
+    var typed_view = (
+        typed.permute([1, 0]).reshape([4]).slice([Slice(1, None, 2)])
+    )
+    assert_equal(typed_view.values(), [-9, 4])
+    assert_equal(typed_view.pad([(1, 1)], -7).values(), [-7, -9, 4, -7])
+    assert_equal((typed_view + typed_view).values(), [-18, 8])
+    typed_view.set_element(1, 16777219)
+    assert_equal(typed.values(), [1, 16777217, -9, 16777219])
+    var padded = typed_view.pad([(1, 0)])
+    assert_equal(padded.shares_storage(typed), True)
+    with assert_raises(contains="cannot write to padding"):
+        padded.set_element(0, 5)
+    padded.set_element(1, 7)
+    assert_equal(typed.values(), [1, 16777217, 7, 16777219])
+    var bool_view = TypedTensor[.bool](
+        [True, False], [2], device=factory.device.copy()
+    )
+    assert_equal(bool_view.slice([Slice(step=-1)]).values(), [False, True])
+    assert_equal(bool_view.pad([(1, 0)]).values(), [False, True, False])
+    var empty_bool = TypedTensor[.bool]([], [0], device=factory.device.copy())
+    assert_equal(empty_bool.pad([(1, 1)], True).values(), [True, True])
+
+    var untracked = factory.tensor([2, 3, 4], [3])
+    var strided = untracked.slice([Slice(step=-1)])
+    var bridged = strided.as_typed()
+    var leaf = Tensor.from_typed(bridged, requires_grad=True)
+    assert_equal(leaf.shares_storage(untracked), True)
+    var loss = (leaf * leaf).sum()
+    bridged.set_element(0, 10)
+    assert_equal(leaf.values(), [10, 3, 2])
+    loss.backward()
+    assert_equal(leaf.grad(), [8, 6, 4])
+    assert_equal(leaf.sgd(1).values(), [2, -3, -2])
+
+
 def main() raises:
     var factory = Factory(None)
     if len(argv()) > 1 and argv()[1] == "gpu":
@@ -175,6 +256,7 @@ def main() raises:
     test_typed_buffer(factory)
     test_storage_views(factory)
     test_empty_tensors(factory)
+    test_movement_edges(factory)
     test_matmul(factory)
     test_broadcast(factory)
     check_optimizers(

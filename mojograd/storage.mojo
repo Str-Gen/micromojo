@@ -6,6 +6,8 @@ from std.math import ceildiv, sqrt
 from std.memory import ArcPointer
 from std.sys import has_accelerator
 
+from .layout import _Layout, _layout_position
+
 comptime ADD = 1
 comptime SUB = 2
 comptime MUL = 3
@@ -96,6 +98,82 @@ struct _Buffer[dtype: DType](Copyable):
             return data^
         return self._allocation[].host.copy()
 
+    def dense(
+        self,
+        layout: _Layout,
+        fill: Scalar[Self.dtype] = UInt8(0).cast[Self.dtype](),
+        *,
+        copy: Bool = False,
+    ) raises -> Self:
+        if (
+            layout.contiguous()
+            and layout.offset == 0
+            and layout.size == self.size
+        ):
+            if not copy:
+                return self.copy()
+            if case .Some(device) = self.device:
+                var result = Self(device, self.size)
+                if self.size > 0:
+                    device._ctx[].enqueue_copy(
+                        result.resident()[], self.resident()[]
+                    )
+                return result^
+            return Self(self._allocation[].host.copy())
+        if layout.size == 0 or self.size == 0:
+            if case .Some(device) = self.device:
+                if layout.size == 0:
+                    return Self(device, 0)
+                comptime if Self.dtype == DType.bool:
+                    # The generic DeviceBuffer fill does not lower for bool.
+                    return Self.upload(
+                        device,
+                        List[Scalar[Self.dtype]](length=layout.size, fill=fill),
+                    )
+                else:
+                    var result = Self(device, layout.size)
+                    result.resident()[].enqueue_fill(fill)
+                    return result^
+            return Self(List[Scalar[Self.dtype]](length=layout.size, fill=fill))
+
+        var length = len(layout.maps)
+        comptime if has_accelerator():
+            if case .Some(device) = self.device:
+                var maps = layout.maps.copy()
+                if not maps:
+                    maps.append(0)
+                var metadata = _Buffer[.int64].upload(device, maps)
+                var result = Self(device, layout.size)
+                comptime kernel = _gather_kernel[Self.dtype]
+                device._ctx[].enqueue_function[kernel](
+                    self.resident()[],
+                    metadata.resident()[],
+                    result.resident()[],
+                    Int64(layout.size),
+                    Int64(length),
+                    Int64(layout.offset),
+                    fill,
+                    grid_dim=ceildiv(layout.size, _BLOCK),
+                    block_dim=_BLOCK,
+                )
+                return result^
+        ref data = self._allocation[].host
+        var values = List[Scalar[Self.dtype]](capacity=layout.size)
+        for i in range(layout.size):
+            var position = layout.position(i)
+            values.append(fill if position < 0 else data[position])
+        return Self(values^)
+
+    def write_view_element(
+        self, layout: _Layout, index: Int, value: Scalar[Self.dtype]
+    ) raises:
+        if index < 0 or index >= layout.size:
+            raise Error("element index is outside view")
+        var position = layout.position(index)
+        if position < 0:
+            raise Error("cannot write to padding")
+        self.write_element(position, value)
+
     def write_element(self, index: Int, value: Scalar[Self.dtype]) raises:
         if index < 0 or index >= self.size:
             raise Error("element index is outside storage")
@@ -140,83 +218,6 @@ def _broadcast_shape(a: List[Int], b: List[Int]) raises -> List[Int]:
     return shape^
 
 
-def _size(shape: List[Int]) raises -> Int:
-    var empty = False
-    for dim in shape:
-        if dim < 0:
-            raise Error("shape dimensions must be nonnegative")
-        empty = empty or dim == 0
-    if empty:
-        return 0
-    var size = 1
-    for dim in shape:
-        if size > Int.MAX // dim:
-            raise Error("shape size exceeds Int")
-        size *= dim
-    return size
-
-
-struct _Layout(Copyable):
-    var shape: List[Int]
-    var strides: List[Int]
-    var offset: Int
-    var size: Int
-    var contiguous: Bool
-
-    def __init__(out self, var shape: List[Int], size: Int, offset: Int = 0):
-        var strides = List[Int](length=len(shape), fill=0)
-        if size > 0:
-            var stride = 1
-            for axis in reversed(range(len(shape))):
-                strides[axis] = stride
-                stride *= shape[axis]
-        self.shape = shape^
-        self.strides = strides^
-        self.offset = offset
-        self.size = size
-        self.contiguous = True
-
-    def __init__(
-        out self,
-        var shape: List[Int],
-        var strides: List[Int],
-        offset: Int,
-        capacity: Int,
-    ) raises:
-        if len(shape) != len(strides):
-            raise Error("view requires one stride per axis")
-        var size = _size(shape)
-        if offset < 0 or offset > capacity or (size > 0 and offset == capacity):
-            raise Error("view offset is outside storage")
-        var available = capacity - offset - 1
-        var contiguous = True
-        var expected = 1
-        for axis in reversed(range(len(shape))):
-            var stride = strides[axis]
-            if stride < 0:
-                raise Error("view strides must be nonnegative")
-            if size > 0:
-                var extent = shape[axis] - 1
-                if extent > 0:
-                    if stride > available // extent:
-                        raise Error("view exceeds storage")
-                    available -= extent * stride
-                    contiguous = contiguous and stride == expected
-                expected *= shape[axis]
-        self.shape = shape^
-        self.strides = strides^
-        self.offset = offset
-        self.size = size
-        self.contiguous = contiguous
-
-    def metadata(self) -> List[Int64]:
-        var pairs = List[Int64](capacity=2 * len(self.shape))
-        for axis in range(len(self.shape)):
-            pairs.append(Int64(self.shape[axis]))
-            pairs.append(Int64(self.strides[axis]))
-        return pairs^
-
-
 def _position(
     i: Int, dims: ImmPointer[Int64, _], rank: Int, offset: Int
 ) -> Int:
@@ -229,19 +230,23 @@ def _position(
     return position
 
 
-def _gather_kernel(
-    src: ImmPointer[Float32, ImmUntrackedOrigin],
-    dims: ImmPointer[Int64, ImmUntrackedOrigin],
-    dst: MutPointer[Float32, MutUntrackedOrigin],
+def _gather_kernel[
+    dtype: DType
+](
+    src: ImmPointer[Scalar[dtype], ImmUntrackedOrigin],
+    maps: ImmPointer[Int64, ImmUntrackedOrigin],
+    dst: MutPointer[Scalar[dtype], MutUntrackedOrigin],
     size: Int64,
-    rank: Int64,
+    length: Int64,
     offset: Int64,
+    fill: Scalar[dtype],
 ):
     var i = global_idx.x
     if i < Int(size):
-        dst[unsafe_offset=i] = src[
-            unsafe_offset=_position(i, dims, Int(rank), Int(offset))
-        ]
+        var position = _layout_position(i, maps, Int(length), Int(offset))
+        dst[unsafe_offset=i] = (
+            fill if position < 0 else src[unsafe_offset=position]
+        )
 
 
 def _write_element_kernel[
@@ -400,55 +405,19 @@ struct _Array(Copyable):
     def read(self) raises -> List[Float32]:
         return self.buffer.read()
 
-    def dense(self, layout: _Layout) raises -> Self:
-        if (
-            layout.contiguous
-            and layout.offset == 0
-            and layout.size == self.size()
-        ):
-            return self.copy()
-        if layout.size == 0:
-            return self.filled(0, 0)
+    def dense(self, layout: _Layout, fill: Float32 = 0) raises -> Self:
+        return Self(self.buffer.dense(layout, fill))
 
-        var dims = layout.metadata()
-        var rank = len(layout.shape)
-        comptime if has_accelerator():
-            if case .Some(device) = self.buffer.device:
-                ref ctx = device._ctx[]
-                # Supply a valid metadata pointer for rank-zero offset views.
-                if not dims:
-                    dims.append(0)
-                var metadata = _Buffer[.int64].upload(device, dims)
-                var result = Self(device, layout.size)
-                ctx.enqueue_function[_gather_kernel](
-                    self.buffer.resident()[],
-                    metadata.resident()[],
-                    result.buffer.resident()[],
-                    Int64(layout.size),
-                    Int64(rank),
-                    Int64(layout.offset),
-                    grid_dim=ceildiv(layout.size, _BLOCK),
-                    block_dim=_BLOCK,
-                )
-                return result^
-        ref data = self.buffer._allocation[].host
-        var values = List[Float32](capacity=layout.size)
-        for i in range(layout.size):
-            values.append(
-                data[_position(i, dims.unsafe_ptr(), rank, layout.offset)]
-            )
-        return Self(values^)
+    def saved_from(self, source: Self) raises -> Self:
+        # Gather and broadcast already allocate independent buffers.
+        if not self.buffer.shares_storage(source.buffer):
+            return self.copy()
+        return Self(
+            self.buffer.dense(_Layout([self.size()], self.size()), copy=True)
+        )
 
     def write_element(self, layout: _Layout, index: Int, value: Float32) raises:
-        if index < 0 or index >= layout.size:
-            raise Error("element index is outside view")
-        var dims = layout.metadata()
-        self.buffer.write_element(
-            _position(
-                index, dims.unsafe_ptr(), len(layout.shape), layout.offset
-            ),
-            value,
-        )
+        self.buffer.write_view_element(layout, index, value)
 
     def check_device(self, other: Self) raises:
         self.buffer.check_device(other.buffer)

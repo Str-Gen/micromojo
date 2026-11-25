@@ -2,7 +2,7 @@
 
 from std.sys import argv
 
-from mojograd import AdamW, GPU, Muon, Tensor
+from mojograd import AdamW, GPU, Muon, Slice, Tensor
 
 
 @fieldwise_init
@@ -176,12 +176,74 @@ def transposed_offset_view(fixture: Fixture) raises:
     fixture.emit("view", view)
     fixture.emit_bool("shared_storage", x.shares_storage(view))
 
-    ref view_node = view._node[]
-    view_node.data.write_element(view_node.layout, 2, 13)
+    view.set_element(2, 13)
     fixture.emit("base_after_view_write", x)
-    ref base_node = x._node[]
-    base_node.data.write_element(base_node.layout, 4, -7)
+    x.set_element(4, -7)
     fixture.emit("view_after_base_write", view)
+
+
+def chain(x: Tensor) raises -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    var cut = x.slice([Slice(), Slice(1, 3)])
+    var permuted = cut.permute([-1, -2])
+    var expanded = permuted.expand([2, -1, -1])
+    var shaped = expanded.reshape([4, -1]).realize()
+    return (cut^, permuted^, expanded^, shaped^)
+
+
+def movement_chain(fixture: Fixture) raises:
+    var x = fixture.tensor("x").realize()
+    var views = chain(x)
+    ref shaped = views[3]
+    var reordered = x.permute([1, 0]).permute([1, 0]).contiguous().realize()
+    var dense = shaped.contiguous().realize()
+    fixture.emit("slice", views[0])
+    fixture.emit("permuted", views[1])
+    fixture.emit("expanded", views[2])
+    fixture.emit("reshaped", shaped)
+    fixture.emit("contiguous", dense)
+
+    var tracked = fixture.tensor("x", tracked=True)
+    var tracked_views = chain(tracked)
+    (tracked_views[3].contiguous() * fixture.tensor("weights")).sum().backward()
+    fixture.emit_gradient("gradient", tracked)
+
+    shaped.set_element(7, 19)
+    fixture.emit("base_after_view_write", x)
+    fixture.emit("view_after_view_write", shaped)
+    fixture.emit("dense_after_view_write", dense)
+    x.set_element(10, -5)
+    fixture.emit("view_after_base_write", shaped)
+    fixture.emit("reordered_after_base_write", reordered)
+    dense.set_element(0, 23)
+    fixture.emit("base_after_dense_write", x)
+    fixture.emit("view_after_dense_write", shaped)
+    fixture.emit("dense_after_dense_write", dense)
+
+
+def padding(x: Tensor) raises -> Tuple[Tensor, Tensor, Tensor]:
+    var stepped = x.slice([Slice(), Slice(step=-2)])
+    var padded = stepped.pad([(1, 0), (2, 0)]).realize()
+    var shifted = stepped.pad([(-1, 2), (1, 1)], -3).realize()
+    return (stepped^, padded^, shifted^)
+
+
+def movement_padding(fixture: Fixture) raises:
+    var x = fixture.tensor("x").realize()
+    var views = padding(x)
+    fixture.emit("stepped", views[0])
+    fixture.emit("zero", views[1])
+    fixture.emit("constant", views[2])
+
+    var tracked = fixture.tensor("x", tracked=True)
+    var tracked_views = padding(tracked)
+    (
+        (tracked_views[1].contiguous() + tracked_views[2])
+        * fixture.tensor("weights")
+    ).sum().backward()
+    fixture.emit_gradient("gradient", tracked)
+    x.set_element(7, 21)
+    fixture.emit("zero_after_base_write", views[1])
+    fixture.emit("constant_after_base_write", views[2])
 
 
 def stored_parameter(fixture: Fixture) raises:
@@ -231,6 +293,10 @@ def main() raises:
                 scalar_roundtrip(fixture)
             case "transposed_offset_view":
                 transposed_offset_view(fixture)
+            case "movement_chain":
+                movement_chain(fixture)
+            case "movement_padding":
+                movement_padding(fixture)
             case "stored_parameter":
                 stored_parameter(fixture)
             case _:
