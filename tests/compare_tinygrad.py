@@ -436,7 +436,89 @@ def concat_split(tensor):
                      "cat_source_after": typed_tensor_result(alias)}
 
 
+def matmul_vectors(tensor):
+    a, b = tensor("a"), tensor("b")
+    dot = a.dot(b)
+    da, db = dot.gradient(a, b)
+    matrix, vector = tensor("batch"), tensor("b")
+    rows = matrix @ vector
+    drows_matrix, drows_vector = rows.gradient(matrix, vector, gradient=tensor("seed"))
+    matrix, vector = tensor("batch"), tensor("a")
+    columns = vector @ matrix
+    dcolumns_matrix, dcolumns_vector = columns.gradient(matrix, vector, gradient=tensor("seed"))
+    expected_error(lambda: dot @ a, RuntimeError)
+    return {key: tensor_result(value) for key, value in {
+        "dot": dot, "da": da, "db": db, "rows": rows, "drows_matrix": drows_matrix,
+        "drows_vector": drows_vector, "columns": columns, "dcolumns_matrix": dcolumns_matrix,
+        "dcolumns_vector": dcolumns_vector,
+    }.items()} | {"scalar_error": "invalid_rank"}
+
+
+def matmul_broadcast(tensor):
+    a, b = tensor("a"), tensor("b")
+    left = a[:, :, ::-1].permute(0, 1, 3, 2)
+    output = left @ b
+    da, db = output.gradient(a, b, gradient=tensor("seed"))
+    expected_error(lambda: left @ b.reshape(3, 1, 5, 3), IndexError)
+    expected_error(lambda: b @ b, RuntimeError)
+    return {"output": tensor_result(output), "da": tensor_result(da), "db": tensor_result(db),
+            "batch_error": "incompatible_batch", "inner_error": "incompatible_inner"}
+
+
+def matmul_empty(tensor):
+    a, b = tensor("a"), tensor("b")
+    zero_inner = a @ b
+    da, db = zero_inner.sum().gradient(a, b)
+    empty, singleton = tensor("no_batches"), tensor("singleton")
+    empty_batches = empty @ singleton
+    dempty, dsingleton = empty_batches.sum().gradient(empty, singleton)
+    matrix = tensor("matrix")
+    empty_columns = matrix @ tensor("zero_cols")
+    dmatrix, = empty_columns.sum().gradient(matrix)
+    return {key: tensor_result(value) for key, value in {
+        "zero_inner": zero_inner, "da": da, "db": db, "empty_batches": empty_batches,
+        "dempty": dempty, "dsingleton": dsingleton, "empty_columns": empty_columns, "dmatrix": dmatrix,
+    }.items()}
+
+
+def einsum(tensor):
+    a, b = tensor("a"), tensor("b")
+    output = Tensor.einsum("...ik,kj,...lj->...il", a, b, a)
+    da, db = output.gradient(a, b, gradient=tensor("seed"))
+    square, scale = tensor("square"), tensor("scale")
+    trace = Tensor.einsum(" ...ii , -> ", square, scale)
+    dsquare, dscale = trace.gradient(square, scale)
+    expected_error(lambda: Tensor.einsum("...ij,ij", a, b), RuntimeError)
+    return {key: tensor_result(value) for key, value in {
+        "output": output, "da": da, "db": db, "trace": trace, "dsquare": dsquare,
+        "dscale": dscale, "implicit": Tensor.einsum("...ji", square),
+        "diagonal": Tensor.einsum("...ii->i...", square),
+    }.items()} | {"label_error": "incompatible_label"}
+
+
+def qr(tensor):
+    a = tensor("a")[:, ::-1]
+    q, r = a.qr()
+    return {"input": tensor_result(a), "q": tensor_result(q), "r": tensor_result(r)}
+
+
+def svd(tensor):
+    a = tensor("a").permute(0, 2, 1)
+    output = {"input": tensor_result(a)}
+    for prefix, full in (("", True), ("thin_", False)):
+        for name, factor in zip(("u", "s", "vt"), a.svd(full_matrices=full), strict=True):
+            output[prefix + name] = tensor_result(factor)
+    return output
+
+
 REFERENCE_CASES = {
+    "matmul_vectors": matmul_vectors,
+    "matmul_broadcast": matmul_broadcast,
+    "matmul_empty": matmul_empty,
+    "einsum": einsum,
+    "qr": qr,
+    "svd": svd,
+
     "indexed_reads": indexed_reads,
     "gather_mask": gather_mask,
     "indexed_writes": indexed_writes,
@@ -469,6 +551,7 @@ MOVEMENT_CASES = ("movement_chain", "movement_padding")
 REDUCTION_CASES = ("axis_sum", "axis_reductions", "reduction_backward", "stable_normalization",
                    "typed_reductions", "scans_ordering")
 INDEX_CASES = ("indexed_reads", "gather_mask", "indexed_writes", "scatter_updates", "concat_split")
+LINALG_CASES = ("matmul_vectors", "matmul_broadcast", "matmul_empty", "einsum", "qr", "svd")
 OPEN_CASES = ("stored_parameter",)
 TENSOR_FIELDS = {"shape", "dtype", "device", "values"}
 
@@ -799,6 +882,10 @@ def fp32_tolerance(case, field):
         return 2e-6, 2e-7
     if case in REDUCTION_CASES:
         return 0, 0
+    if case in ("matmul_vectors", "matmul_broadcast", "matmul_empty", "einsum"):
+        return 0, 0  # Small binary fractions and integers throughout.
+    if case == "svd":
+        return 2e-5, 2e-6
     if case == "train_sgd":
         return 1e-5, 1e-6
     if case == "train_muon_adamw":
@@ -806,7 +893,7 @@ def fp32_tolerance(case, field):
     return 0, 1e-6
 
 
-def compare_tensor(case, field, actual, expected, device):
+def compare_tensor(case, field, actual, expected, device, *, factor=False):
     path = f"{case}.{field}"
     compare_keys(actual, expected, path)
     for key in ("shape", "dtype"):
@@ -823,6 +910,10 @@ def compare_tensor(case, field, actual, expected, device):
     rel_tol, abs_tol = fp32_tolerance(case, field)
     for index, (value, reference) in enumerate(zip(values, references, strict=True)):
         path_at_index = f"{path}.values[{index}]"
+        if factor:
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise Mismatch(path_at_index, f"expected a finite factor value, got {value!r}")
+            continue
         if case == "elementwise" or case in REDUCTION_CASES:
             if isinstance(reference, str):
                 compare_exact(value, reference, path_at_index)
@@ -836,13 +927,83 @@ def compare_tensor(case, field, actual, expected, device):
             raise Mismatch(f"{path}.values[{index}]", f"got {value!r}, expected {reference!r}")
 
 
+def matrix_batch(record):
+    rows, cols = record["shape"][-2:]
+    values = record["values"]
+    for batch in range(math.prod(record["shape"][:-2])):
+        offset = batch * rows * cols
+        yield [values[offset + row * cols:offset + (row + 1) * cols] for row in range(rows)]
+
+
+def matrix_transpose(matrix):
+    return list(zip(*matrix, strict=True))
+
+
+def matrix_product(left, right):
+    columns = matrix_transpose(right)
+    return [[math.fsum(a * b for a, b in zip(row, col, strict=True)) for col in columns]
+            for row in left]
+
+
+def check_matrix(path, actual, expected, abs_tol=2e-6, rel_tol=2e-6):
+    for i, (row, target) in enumerate(zip(actual, expected, strict=True)):
+        for j, (value, reference) in enumerate(zip(row, target, strict=True)):
+            if not math.isclose(value, reference, abs_tol=abs_tol, rel_tol=rel_tol):
+                raise Mismatch(f"{path}[{i}][{j}]", f"got {value!r}, expected {reference!r}")
+
+
+def check_orthogonal(path, columns):
+    width = len(columns[0])
+    identity = [[float(i == j) for j in range(width)] for i in range(width)]
+    check_matrix(path, matrix_product(matrix_transpose(columns), columns), identity)
+
+
+def check_decomposition(case, factors):
+    source = factors["input"]
+    m, n = source["shape"][-2:]
+    if case == "qr":
+        for batch, (a, q, r) in enumerate(zip(
+            matrix_batch(source), matrix_batch(factors["q"]), matrix_batch(factors["r"]), strict=True
+        )):
+            path = f"qr.batch[{batch}]"
+            check_orthogonal(path + ".orthogonality", q)
+            check_matrix(path + ".reconstruction", matrix_product(q, r), a)
+            for i in range(m):
+                for j in range(min(i, n)):
+                    if abs(r[i][j]) > 2e-6:
+                        raise Mismatch(path + ".upper_triangle", f"nonzero R[{i}][{j}] = {r[i][j]}")
+        return
+
+    k = min(m, n)
+    for prefix in ("", "thin_"):
+        singulars = factors[prefix + "s"]["values"]
+        for batch, (a, u, vt) in enumerate(zip(
+            matrix_batch(source), matrix_batch(factors[prefix + "u"]),
+            matrix_batch(factors[prefix + "vt"]), strict=True
+        )):
+            path = f"svd.{prefix}batch[{batch}]"
+            singular = singulars[batch*k:(batch+1)*k]
+            if any(value < 0 for value in singular) or singular != sorted(singular, reverse=True):
+                raise Mismatch(path + ".singular_values", f"expected descending nonnegative values, got {singular}")
+            scaled_u = [[value * singular[i] for i, value in enumerate(row[:k])] for row in u]
+            check_orthogonal(path + ".u_orthogonality", u)
+            check_orthogonal(path + ".v_orthogonality", matrix_transpose(vt))
+            check_matrix(path + ".reconstruction", matrix_product(scaled_u, vt[:k]), a)
+
+
 def compare_case(name, actual, expected, device):
     compare_keys(actual, expected, name)
     for field, reference in expected.items():
         if isinstance(reference, dict) and reference.keys() == TENSOR_FIELDS:
-            compare_tensor(name, field, actual[field], reference, device)
+            # Signs and bases can vary. Check metadata here and verify the
+            # defining invariants after reading all factors.
+            factor = name in ("qr", "svd") and field in ("q", "r", "u", "vt", "thin_u", "thin_vt")
+            compare_tensor(name, field, actual[field], reference, device, factor=factor)
         else:
             compare_exact(actual[field], reference, f"{name}.{field}")
+    if name in ("qr", "svd"):
+        check_decomposition(name, expected)
+        check_decomposition(name, actual)
 
 
 def require_rejection(control, expected_path, action):
@@ -856,7 +1017,7 @@ def require_rejection(control, expected_path, action):
     raise AssertionError(f"wrong {control} passed comparison")
 
 
-def check_negative_controls(actual, expected):
+def check_negative_controls(actual, expected, passed):
     axis_expected = expected["axis_sum"]
     axis_actual = actual["axis_sum"]
     wrong_axis = axis_actual | {"output": axis_actual["other_axis"]}
@@ -882,6 +1043,12 @@ def check_negative_controls(actual, expected):
                       lambda: compare_case("gather_mask", wrong_repeat,
                                            expected["gather_mask"], "CPU"))
 
+    if "qr" in passed:
+        wrong_q = deepcopy(actual["qr"])
+        wrong_q["q"]["values"] = [value * 2 for value in wrong_q["q"]["values"]]
+        require_rejection("QR factor norm", "qr.batch[0].orthogonality[0][0]",
+                          lambda: compare_case("qr", wrong_q, expected["qr"], "CPU"))
+
     layer_actual, layer_expected = actual["layer_relu_backward"], expected["layer_relu_backward"]
     wrong_dtype = deepcopy(layer_actual)
     wrong_dtype["loss"]["dtype"] = "float64"
@@ -896,7 +1063,7 @@ def check_negative_controls(actual, expected):
 
 def check_backend(inputs, backend, *, include_open):
     cases = (BASELINE[backend] + STORAGE_CASES + MOVEMENT_CASES + ("elementwise_backward",)
-             + REDUCTION_CASES + INDEX_CASES + (OPEN_CASES if include_open else ()))
+             + REDUCTION_CASES + INDEX_CASES + LINALG_CASES + (OPEN_CASES if include_open else ()))
     actual = run_mojo(backend, cases)
     expected = {name: reference_case(inputs, name) for name in cases}
     failed = False
@@ -912,7 +1079,7 @@ def check_backend(inputs, backend, *, include_open):
             passed.add(name)
     if backend == "cpu" and ({"layer_relu_backward", "axis_sum", "scans_ordering", "stable_normalization", "gather_mask"}
                              <= passed):
-        check_negative_controls(actual, expected)
+        check_negative_controls(actual, expected, passed)
     return failed
 
 

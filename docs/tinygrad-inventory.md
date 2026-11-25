@@ -1,6 +1,6 @@
 # tinygrad 0.14.0 behavior inventory
 
-The [tracked report](tinygrad-inventory.tsv) has 449 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 77 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 33 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
+The [tracked report](tinygrad-inventory.tsv) has 463 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 77 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 47 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
 
 ## Reproduce
 
@@ -21,7 +21,7 @@ Use `--write` after editing the inventory rules. Omit both flags to emit TSV on 
 ## Read the report
 
 - `milestone` is the first release responsible for the surface or behavior. Each invariant with different dtype or device requirements should get its own behavior row as it is specified. The report already splits empty reshape from general reshape and axis sum from whole-tensor sum.
-- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 271 rows, including 264 with exact test IDs.
+- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 285 rows, including 278 with exact test IDs.
 - `dtype_scope` and `device_scope` describe scope at the granularity currently known. For runtime and Tensor surface rows, the per-renderer and per-operation entries need expansion. Upstream dynamically filters dtypes by renderer, architecture, and emulation flags. For example, WebGPU has a restricted WGSL dtype set, and the native NV runtime provides the HEVC execution path. CUDA and NV have separate upstream runtime rows even though they can target the same hardware. [Base renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/__init__.py#L82) · [WGSL renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/wgsl.py#L114) · [NV allocator](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/runtime/ops_nv.py#L349)
 - `mojo` records an existing entry point where one is known. `local_test` identifies native or oracle coverage. `open` means evidence or behavior is incomplete, `unrun` means there is no run for that backend, and `blocked` means GPU verification was attempted and stopped at device initialization. `native-pass` means the named Mojo assertion passed. `oracle-pass` means the differential comparison against the CPU oracle passed within its tolerances. `compile-pass` means the expected compiler outcome was observed without a runtime assertion. These statuses apply to the scoped local behavior only.
 
@@ -38,7 +38,7 @@ pixi run --locked mojo run -I . tests/run_fixtures.mojo tests/fixtures/tinygrad.
 
 Storage fixture values compare exactly. The layer and open-case FP32 values allow an absolute tolerance of `1e-6` for backend rounding. SGD retains the original relative tolerance of `1e-5` and absolute tolerance of `1e-6`. Muon and AdamW retain absolute tolerances of `2e-6` for losses and `1e-5` for parameters. Discrete fields use exact comparison.
 
-The named CPU replay requires five negative controls to fail at specific fields. The native runner reduces the axis fixture on both axes so the comparator can reject the alternate output shape. The other controls swap tied top-k indices, replace a softmax NaN with zero, change a dtype label, and flip a gradient sign.
+The named CPU replay rejects seven negative controls at specific fields. The native runner reduces the axis fixture on both axes so the comparator can reject the alternate output shape. The other controls swap tied top-k indices, replace a softmax NaN with zero, undercount a repeated gather gradient, scale a QR factor, change a dtype label, and flip a gradient sign. Four pointwise controls exercise signs and nonfinite values.
 
 ## Session 02 evidence
 
@@ -134,3 +134,21 @@ Five named fixtures compare 39 observations with the pinned CPU oracle. The valu
 Native assertions check that backward uses the original gather indices after mutation, even with an expanded input, and that invalid writes to virtual padding preserve the backing values. The comparator rejects an intentionally undercounted gradient at a repeated gather index.
 
 The new indexed operations stage work through the host on GPU storage. The named runner builds for `sm_120`. NVML initialization fails with code 9 before the GPU assertions run. Broader indexing syntax, heterogeneous index tensors in one advanced read, tracked indexed assignment, additional scatter reductions, variadic concatenation, and a wider dtype and numeric-edge matrix remain open. The package version stays at 0.1.0.
+
+
+## Session 09 linear algebra evidence
+
+| Fixture | CPU coverage against tinygrad 0.14.0 |
+| --- | --- |
+| `matmul_vectors` | Dot product to scalar, a vector on either side of a batched matrix, gradients for both inputs, and scalar rejection. |
+| `matmul_broadcast` | Odd-sized products with different batch ranks and singleton batch axes. The left operand is reversed and permuted. A nonuniform seed checks both gradients. Invalid batch and contraction sizes are rejected. |
+| `matmul_empty` | Zero contraction, empty batch and zero output columns. Both empty gradients and zero gradients for nonempty inputs are checked. |
+| `einsum` | Three operands, right-aligned ellipses, a shared operand, a scalar operand, batched diagonals and trace, implicit and explicit output order, seeded gradients and incompatible label sizes. |
+| `qr` | Batched full QR through a reversed view, including a zero column. Checks Q orthogonality, R triangularity and reconstruction. |
+| `svd` | Batched full and reduced SVD on an odd, wide, permuted view. Checks the descending nonnegative spectrum, orthogonality of U columns and Vt rows, and reconstruction. |
+
+The product and einsum fixtures compare exactly because their intermediates fit in FP32. The factorization comparator checks metadata and computes reconstruction and orthogonality independently from the returned factors using Python FP64 accumulation. Those invariants allow absolute and relative tolerances of `2e-6` for FP32 factor rounding. Singular values allow `2e-5` relative and `2e-6` absolute tolerance for rounding across the two Jacobi implementations. A negative control doubles Q and fails at the first orthogonality entry. Native tests also check saved operands across an alias write, empty outputs with a large batch axis, a rank-one tall SVD, exact empty factors, and rejection of nonfinite or tracked decomposition input.
+
+The FP32 matrix kernel runs on the selected device. Broadcast inputs are materialized for nonempty products. Einsum multiplies aligned operands before reducing and uses host staging for diagonals on GPU storage. QR and SVD compute on the host with FP64 intermediates and return FP32 factors to the original device. SVD treats singular values at or below `1e-15` times the input Frobenius norm as numerically zero. Typed products, explicit accumulation dtypes, decomposition gradients, and broader ill-conditioned and nonfinite behavior remain open. See the [matmul benchmark](../benchmarks/README.md) for timing, memory and GPU replay commands.
+
+The named GPU runner and the MAX comparison benchmark compile for `sm_120`. NVML initialization fails with code 9 before any GPU assertions or timing. The v0.2 through v0.9 gates remain open and the package version stays at 0.1.0.

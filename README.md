@@ -42,9 +42,11 @@ Each optimizer owns one parameter. Call `parameter()` in each forward pass to ge
 
 Construct CPU tensors with `Tensor(value)` or `Tensor(flat_values, shape)`. Construct GPU tensors with `Tensor.on_gpu(gpu, flat_values, shape)`. The scalar shape is `[]`. A zero dimension gives an empty tensor.
 
-Both backends support broadcasting for `+`, `-`, `*`, and `/`, rank-two matrix multiplication with `@` or `matmul()`, `relu()`, and axis reductions. FP32 expressions can use `reciprocal()`, `sqrt()`, `rsqrt()`, `sin()`, `cos()`, `tan()`, `exp()`, `exp2()`, `log()`, and `log2()`. Mark leaves with `requires_grad=True` and call `backward()` on a scalar loss.
+Both backends support broadcasting for `+`, `-`, `*`, and `/`, vector and batched matrix multiplication with `@`, `matmul()`, or `dot()`, `relu()`, and axis reductions. FP32 expressions can use `reciprocal()`, `sqrt()`, `rsqrt()`, `sin()`, `cos()`, `tan()`, `exp()`, `exp2()`, `log()`, and `log2()`. Mark leaves with `requires_grad=True` and call `backward()` on a scalar loss.
 
 Tensor copies share their graph node. The accessors `shape()`, `values()`, and `grad()` return independent lists. On GPU, `values()`, `grad()`, and `item()` synchronize and copy results to the host.
+
+`Tensor.einsum(formula, operands)` accepts a list of FP32 tensors. It supports repeated labels for diagonals, ellipses for batch axes, and explicit or inferred output order. Matrix products and einsum support seeded backward through logical views. `qr()` returns full `(Q, R)`. `svd(full_matrices=False)` returns reduced `(U, S, Vt)`, and full factors are the default. QR and SVD require untracked finite FP32 input and compute on the host. GPU factors are copied back to the input device.
 
 ## Reductions and scans
 
@@ -146,7 +148,7 @@ pixi run test-gpu
 uv run --script tests/compare_tinygrad.py --gpu
 ```
 
-The differential runner compares shared fixtures against tinygrad 0.14.0 on CPU. It checks the layer loss and gradients and the Muon and AdamW training checkpoints and final parameters on each requested Mojo backend. The CPU replay also covers SGD, storage views, movement and aliasing, and the concrete dtype matrix. It also checks pointwise values, axis reductions, scans, ordering, indexed reads and writes, and FP32 gradients through broadcasting and movement. Negative controls cover axis, tie order, dtype, gradients, signed zero, infinity, and NaN. Omit `--gpu` for a CPU-only comparison. The inventory documents fixture inputs, tolerances, and open cases. [Behavior inventory](docs/tinygrad-inventory.md)
+The differential runner compares shared fixtures against tinygrad 0.14.0 on CPU. It checks the layer loss and gradients and the Muon and AdamW training checkpoints and final parameters on each requested Mojo backend. The CPU replay also covers SGD, storage views, movement and aliasing, and the concrete dtype matrix. It also checks pointwise values, axis reductions, scans, ordering, indexed reads and writes, FP32 gradients through broadcasting and movement, vector and batched products, einsum, and QR and SVD invariants. Negative controls cover axis, tie order, dtype, gradients, signed zero, infinity, and NaN. Omit `--gpu` for a CPU-only comparison. The inventory documents fixture inputs, tolerances, and open cases. [Behavior inventory](docs/tinygrad-inventory.md)
 
 ## Roadmap
 

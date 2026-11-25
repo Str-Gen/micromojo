@@ -309,13 +309,19 @@ def _evaluate[
     t: Float32,
 ) -> Float32:
     comptime if op == MAT or op == MAT_AT or op == MAT_BT:
-        var row = i // n
+        var matrix_row = i // n
+        var batch = matrix_row // m
+        var row = matrix_row % m
         var col = i % n
+        var a_offset = batch * m * k
+        var b_offset = batch * k * n
         var total: Float32 = 0
         for j in range(k):
             var ai = j * m + row if op == MAT_AT else row * k + j
             var bi = col * k + j if op == MAT_BT else j * n + col
-            total += a[unsafe_offset=ai] * b[unsafe_offset=bi]
+            total += (
+                a[unsafe_offset=a_offset + ai] * b[unsafe_offset=b_offset + bi]
+            )
         return total
     elif op == SUM_CHUNK:
         var total: Float32 = 0
@@ -549,14 +555,20 @@ struct _Array(Copyable):
 
     def matmul[
         op: Int
-    ](self, b: Self, rows: Int, inner: Int, cols: Int) raises -> Self:
+    ](
+        self, b: Self, rows: Int, inner: Int, cols: Int, batches: Int = 1
+    ) raises -> Self:
         comptime assert op == MAT or op == MAT_AT or op == MAT_BT
-        if cols > 0 and rows > Int.MAX // cols:
+        if batches == 0 or rows == 0 or cols == 0:
+            self.check_device(b)
+            return self.filled(0, 0)
+        if rows > Int.MAX // cols or batches > Int.MAX // (rows * cols):
             raise Error("matmul result size exceeds Int")
+        var size = batches * rows * cols
         if inner == 0:
             self.check_device(b)
-            return self.filled(rows * cols, 0)
-        return self._run[op](b, rows * cols, cols, inner, rows)
+            return self.filled(size, 0)
+        return self._run[op](b, size, cols, inner, rows)
 
     def binary[
         op: Int

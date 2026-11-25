@@ -117,11 +117,11 @@ Tensor.device	tensor	3	tinygrad/tensor.py:373::Tensor.device	-	per operation	per
 Tensor.diag	tensor	5	tinygrad/mixin/movement.py:502::MovementMixin.diag	test/backend/test_ops.py::TestOps.test_diag	per operation	per backend	-	-	open	open	-
 Tensor.diagonal	tensor	5	tinygrad/mixin/movement.py:513::MovementMixin.diagonal	test/backend/test_ops.py::TestOps.test_diagonal	per operation	per backend	-	-	open	open	-
 Tensor.div	tensor	6	tinygrad/mixin/elementwise.py:225::ElementwiseMixin.div	test/backend/test_ops.py::TestOps.test_div	per operation	per backend	-	-	open	open	-
-Tensor.dot	tensor	9	tinygrad/mixin/op.py:367::OpMixin.dot	test/backend/test_ops.py::TestOps.test_dot	per operation	per backend	Tensor.matmul	-	open	open	-
+Tensor.dot	tensor	9	tinygrad/mixin/op.py:367::OpMixin.dot	test/backend/test_ops.py::TestOps.test_dot	per operation	per backend	Tensor.dot	-	open	open	-
 Tensor.double	tensor	4	tinygrad/mixin/dtype.py:137::DTypeMixin.double	-	per operation	per backend	-	-	open	open	-
 Tensor.dropout	tensor	11	tinygrad/mixin/rand.py:278::RandMixin.dropout	-	per operation	per backend	-	-	open	open	-
 Tensor.dtype	tensor	4	tinygrad/tensor.py:379::Tensor.dtype	-	per operation	per backend	TypedTensor.dtype	-	open	open	-
-Tensor.einsum	tensor	9	tinygrad/mixin/op.py:413::OpMixin.einsum	test/backend/test_ops.py::TestOps.test_einsum	per operation	per backend	-	-	open	open	-
+Tensor.einsum	tensor	9	tinygrad/mixin/op.py:413::OpMixin.einsum	test/backend/test_ops.py::TestOps.test_einsum	per operation	per backend	Tensor.einsum	-	open	open	-
 Tensor.element_size	tensor	4	tinygrad/mixin/dtype.py:52::DTypeMixin.element_size	-	per operation	per backend	TypedTensor.element_size	-	open	open	-
 Tensor.elu	tensor	6	tinygrad/mixin/elementwise.py:960::ElementwiseMixin.elu	test/backend/test_ops.py::TestOps.test_elu	per operation	per backend	-	-	open	open	-
 Tensor.empty	tensor	4	tinygrad/mixin/creation.py:23::CreationMixin.empty	-	per operation	per backend	-	-	open	open	-
@@ -221,7 +221,7 @@ Tensor.pad_to	tensor	5	tinygrad/mixin/op.py:292::OpMixin.pad_to	-	per operation	
 Tensor.permute	tensor	5	tinygrad/mixin/movement.py:215::MovementMixin.permute	test/backend/test_ops.py::TestOps.test_permute	per operation	per backend	Tensor.permute; TypedTensor.permute	-	open	open	-
 Tensor.pow	tensor	6	tinygrad/mixin/elementwise.py:545::ElementwiseMixin.pow	test/backend/test_ops.py::TestOps.test_pow	per operation	per backend	-	-	open	open	-
 Tensor.prod	tensor	7	tinygrad/mixin/reduce.py:47::ReduceMixin.prod	test/backend/test_ops.py::TestOps.test_prod	per operation	per backend	-	-	open	open	-
-Tensor.qr	tensor	9	tinygrad/mixin/op.py:1803::OpMixin.qr	-	per operation	per backend	-	-	open	open	-
+Tensor.qr	tensor	9	tinygrad/mixin/op.py:1803::OpMixin.qr	-	per operation	per backend	Tensor.qr	-	open	open	-
 Tensor.quick_gelu	tensor	6	tinygrad/mixin/elementwise.py:766::ElementwiseMixin.quick_gelu	test/backend/test_ops.py::TestOps.test_quick_gelu	per operation	per backend	-	-	open	open	-
 Tensor.rand	tensor	11	tinygrad/mixin/rand.py:50::RandMixin.rand	test/backend/test_randomness.py::TestRandomness.test_rand	per operation	per backend	-	-	open	open	-
 Tensor.rand_like	tensor	11	tinygrad/mixin/rand.py:70::RandMixin.rand_like	test/backend/test_randomness.py::TestRandomness.test_rand_like	per operation	per backend	-	-	open	open	-
@@ -278,7 +278,7 @@ Tensor.std	tensor	7	tinygrad/mixin/op.py:571::OpMixin.std	test/backend/test_ops.
 Tensor.std_mean	tensor	7	tinygrad/mixin/op.py:595::OpMixin.std_mean	test/backend/test_ops.py::TestOps.test_std_mean	per operation	per backend	-	-	open	open	-
 Tensor.sub	tensor	6	tinygrad/mixin/elementwise.py:99::ElementwiseMixin.sub	test/backend/test_ops.py::TestOps.test_sub	per operation	per backend	Tensor.__sub__	-	open	open	-
 Tensor.sum	tensor	7	tinygrad/mixin/reduce.py:20::ReduceMixin.sum	test/backend/test_ops.py::TestOps.test_sum	per operation	per backend	Tensor.sum	-	open	open	-
-Tensor.svd	tensor	9	tinygrad/mixin/op.py:1821::OpMixin.svd	-	per operation	per backend	-	-	open	open	-
+Tensor.svd	tensor	9	tinygrad/mixin/op.py:1821::OpMixin.svd	-	per operation	per backend	Tensor.svd	-	open	open	-
 Tensor.swish	tensor	6	tinygrad/mixin/elementwise.py:793::ElementwiseMixin.swish	test/backend/test_ops.py::TestOps.test_swish	per operation	per backend	-	-	open	open	-
 Tensor.tan	tensor	6	tinygrad/mixin/elementwise.py:917::ElementwiseMixin.tan	test/backend/test_ops.py::TestOps.test_tan	per operation	per backend	-	-	open	open	-
 Tensor.tanh	tensor	6	tinygrad/mixin/elementwise.py:754::ElementwiseMixin.tanh	test/backend/test_ops.py::TestOps.test_tanh	per operation	per backend	-	-	open	open	-
@@ -415,6 +415,12 @@ dtype.float16	dtype	4	tinygrad/dtype.py:130::DTypes.float16	test/backend/test_dt
 dtype.bfloat16	dtype	4	tinygrad/dtype.py:131::DTypes.bfloat16	test/backend/test_dtype.py::TestBFloat16Type.test_casts_to	bfloat16	per renderer and architecture	-	-	open	open	16-bit scalar
 dtype.float32	dtype	4	tinygrad/dtype.py:132::DTypes.float32	test/backend/test_dtype.py::TestFloatDType.test_casts_to	float32	per renderer and architecture	-	-	open	open	32-bit scalar
 dtype.float64	dtype	4	tinygrad/dtype.py:133::DTypes.float64	test/backend/test_dtype.py::TestDoubleDType.test_casts_to	float64	per renderer and architecture	-	-	open	open	64-bit scalar
+matmul_vectors	behavior	9	Tensor.dot	test/backend/test_ops.py::TestOps.test_matmul_batched_vector	float32	CPU, RTX	Tensor.dot + Tensor.matmul	tests/run_fixtures.mojo:matmul_vectors	oracle-pass	blocked	dot to scalar, vector on either side of a batch, both gradients, scalar rejection
+matmul_broadcast	behavior	9	Tensor.matmul	test/backend/test_ops.py::TestOps.test_matmul_batched	float32	CPU, RTX	Tensor.matmul	tests/run_fixtures.mojo:matmul_broadcast	oracle-pass	blocked	odd products with broadcast batches and a reversed permuted input; seeded gradients and invalid shapes
+matmul_empty	behavior	9	Tensor.matmul	test/backend/test_ops.py::TestOps.test_matmul	float32	CPU, RTX	Tensor.matmul	tests/run_fixtures.mojo:matmul_empty	oracle-pass	blocked	zero contraction, empty batch and empty output columns; both empty and nonempty gradients
+einsum_contract	behavior	9	Tensor.einsum	test/backend/test_ops.py::TestOps.test_einsum_ellipsis	float32	CPU, RTX	Tensor.einsum	tests/run_fixtures.mojo:einsum	oracle-pass	blocked	right-aligned ellipsis, implicit and explicit order, diagonal, scalar operand and seeded shared gradients
+qr_factorization	behavior	9	Tensor.qr	test/unit/test_linalg.py::TestLinAlg.test_qr_general	float32	CPU, RTX	Tensor.qr	tests/run_fixtures.mojo:qr	oracle-pass	blocked	batched full QR through a reversed view and a zero column; orthogonality, reconstruction and triangularity
+svd_factorization	behavior	9	Tensor.svd	test/unit/test_linalg.py::TestLinAlg.test_svd_general	float32	CPU, RTX	Tensor.svd	tests/run_fixtures.mojo:svd	oracle-pass	blocked	batched full and reduced SVD on a permuted wide view; spectrum, reconstruction and both orthogonality checks
 layer_relu_backward	behavior	10	Tensor.backward	test/unit/test_gradient.py::TestTensorGradient.test_broadcast_gradient	float32	CPU, RTX	Tensor.matmul + Tensor.__add__ + Tensor.relu + Tensor.mean + Tensor.backward	tests/run_fixtures.mojo:layer_relu_backward	oracle-pass	blocked	rectangular FP32 layer; scalar loss and all input/weight/bias gradients
 axis_sum	behavior	7	Tensor.sum	test/backend/test_ops.py::TestOps.test_sum	float32	CPU, RTX	Tensor.sum + Tensor.backward	tests/run_fixtures.mojo:axis_sum	oracle-pass	blocked	negative axis, keepdim, seeded gradient and invalid axis
 axis_reductions	behavior	7	Tensor.var	test/backend/test_ops.py::TestOps.test_var_axis	float32	CPU, RTX	Tensor.sum + Tensor.mean + Tensor.min + Tensor.max + Tensor.variance + Tensor.std	tests/run_fixtures.mojo:axis_reductions	oracle-pass	blocked	multiple axes on a reversed and permuted view, empty and singleton cases, variance and tied-max gradients

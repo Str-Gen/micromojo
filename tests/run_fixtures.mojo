@@ -581,6 +581,123 @@ def stored_parameter(fixture: Fixture) raises:
     fixture.emit_bool("same_handle", same_handle)
 
 
+def matmul_vectors(fixture: Fixture) raises:
+    var a = fixture.tensor("a", tracked=True)
+    var b = fixture.tensor("b", tracked=True)
+    var dot = a.dot(b)
+    dot.backward()
+    fixture.emit("dot", dot)
+    fixture.emit_gradient("da", a)
+    fixture.emit_gradient("db", b)
+
+    var matrix = fixture.tensor("batch", tracked=True)
+    var vector = fixture.tensor("b", tracked=True)
+    var rows = matrix @ vector
+    rows.backward(fixture.tensor("seed"))
+    fixture.emit("rows", rows)
+    fixture.emit_gradient("drows_matrix", matrix)
+    fixture.emit_gradient("drows_vector", vector)
+
+    matrix = fixture.tensor("batch", tracked=True)
+    vector = fixture.tensor("a", tracked=True)
+    var columns = vector @ matrix
+    columns.backward(fixture.tensor("seed"))
+    fixture.emit("columns", columns)
+    fixture.emit_gradient("dcolumns_matrix", matrix)
+    fixture.emit_gradient("dcolumns_vector", vector)
+    with assert_raises(contains="matmul"):
+        _ = dot @ a
+    fixture.emit_string("scalar_error", "invalid_rank")
+
+
+def matmul_broadcast(fixture: Fixture) raises:
+    var a = fixture.tensor("a", tracked=True)
+    var b = fixture.tensor("b", tracked=True)
+    var left = a.slice([Slice(), Slice(), Slice(step=-1)]).permute([0, 1, 3, 2])
+    var output = left @ b
+    output.backward(fixture.tensor("seed"))
+    fixture.emit("output", output)
+    fixture.emit_gradient("da", a)
+    fixture.emit_gradient("db", b)
+    var invalid = b.reshape([3, 1, 5, 3])
+    with assert_raises(contains="incompatible broadcast"):
+        _ = left @ invalid
+    fixture.emit_string("batch_error", "incompatible_batch")
+    with assert_raises(contains="inner dimensions"):
+        _ = b @ b
+    fixture.emit_string("inner_error", "incompatible_inner")
+
+
+def matmul_empty(fixture: Fixture) raises:
+    var a = fixture.tensor("a", tracked=True)
+    var b = fixture.tensor("b", tracked=True)
+    var output = a @ b
+    output.sum().backward()
+    fixture.emit("zero_inner", output)
+    fixture.emit_gradient("da", a)
+    fixture.emit_gradient("db", b)
+
+    var empty = fixture.tensor("no_batches", tracked=True)
+    var singleton = fixture.tensor("singleton", tracked=True)
+    var empty_batches = empty @ singleton
+    empty_batches.sum().backward()
+    fixture.emit("empty_batches", empty_batches)
+    fixture.emit_gradient("dempty", empty)
+    fixture.emit_gradient("dsingleton", singleton)
+
+    var matrix = fixture.tensor("matrix", tracked=True)
+    var zero_cols = matrix @ fixture.tensor("zero_cols")
+    zero_cols.sum().backward()
+    fixture.emit("empty_columns", zero_cols)
+    fixture.emit_gradient("dmatrix", matrix)
+
+
+def einsum(fixture: Fixture) raises:
+    var a = fixture.tensor("a", tracked=True)
+    var b = fixture.tensor("b", tracked=True)
+    var output = Tensor.einsum(
+        "...ik,kj,...lj->...il", [a.copy(), b.copy(), a.copy()]
+    )
+    output.backward(fixture.tensor("seed"))
+    fixture.emit("output", output)
+    fixture.emit_gradient("da", a)
+    fixture.emit_gradient("db", b)
+
+    var square = fixture.tensor("square", tracked=True)
+    var scale = fixture.tensor("scale", tracked=True)
+    var trace = Tensor.einsum(" ...ii , -> ", [square.copy(), scale.copy()])
+    trace.backward()
+    fixture.emit("trace", trace)
+    fixture.emit_gradient("dsquare", square)
+    fixture.emit_gradient("dscale", scale)
+    fixture.emit("implicit", Tensor.einsum("...ji", [square.copy()]))
+    fixture.emit("diagonal", Tensor.einsum("...ii->i...", [square.copy()]))
+    with assert_raises(contains="dimensions"):
+        _ = Tensor.einsum("...ij,ij", [a.copy(), b.copy()])
+    fixture.emit_string("label_error", "incompatible_label")
+
+
+def qr(fixture: Fixture) raises:
+    var a = fixture.tensor("a").slice([Slice(), Slice(step=-1)])
+    var factors = a.qr()
+    fixture.emit("input", a)
+    fixture.emit("q", factors[0])
+    fixture.emit("r", factors[1])
+
+
+def svd(fixture: Fixture) raises:
+    var a = fixture.tensor("a").permute([0, 2, 1])
+    var full = a.svd()
+    fixture.emit("input", a)
+    fixture.emit("u", full[0])
+    fixture.emit("s", full[1])
+    fixture.emit("vt", full[2])
+    var thin = a.svd(full_matrices=False)
+    fixture.emit("thin_u", thin[0])
+    fixture.emit("thin_s", thin[1])
+    fixture.emit("thin_vt", thin[2])
+
+
 def main() raises:
     var args = argv()
     if len(args) < 4:
@@ -637,6 +754,18 @@ def main() raises:
                 scatter_updates(fixture)
             case "concat_split":
                 concat_split(fixture)
+            case "matmul_vectors":
+                matmul_vectors(fixture)
+            case "matmul_broadcast":
+                matmul_broadcast(fixture)
+            case "matmul_empty":
+                matmul_empty(fixture)
+            case "einsum":
+                einsum(fixture)
+            case "qr":
+                qr(fixture)
+            case "svd":
+                svd(fixture)
             case "stored_parameter":
                 stored_parameter(fixture)
             case _:

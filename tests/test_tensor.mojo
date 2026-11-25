@@ -141,6 +141,60 @@ def test_indexed_write_validation() raises:
     assert_equal(tracked.values(), [1, 2])
 
 
+def test_matmul_saved_inputs() raises:
+    var storage = Tensor([1, 2, 3, 4], [2, 2]).as_typed()
+    var left = Tensor.from_typed(storage, requires_grad=True)
+    var right = Tensor([1, 0, 0, 1, 2, 0, 0, -1], [2, 2, 2], requires_grad=True)
+    var product = left @ right
+    storage.set_element(0, 20)
+    product.sum().backward()
+    assert_equal(left.grad(), [3, 0, 3, 0])
+    assert_equal(right.grad(), [4, 4, 6, 6, 4, 4, 6, 6])
+
+    var empty = left @ Tensor([], [Int.MAX, 2, 0])
+    var empty_shape: List[Int] = [Int.MAX, 2, 0]
+    assert_equal(empty.shape(), empty_shape)
+    empty.backward(Tensor([], empty_shape^))
+    assert_equal(left.grad(), [3, 0, 3, 0])
+
+    var scalar = Tensor(2, requires_grad=True)
+    var dot = Tensor.einsum(",->", [scalar.copy(), scalar.copy()])
+    dot.backward()
+    assert_equal(dot.shape(), [])
+    assert_equal(dot.item(), Float32(4))
+    assert_equal(scalar.grad(), [4])
+
+
+def test_decomposition_edges() raises:
+    var a = Tensor([1, 1, 2, 2, 0, 0], [3, 2])
+    var factors = a.svd(full_matrices=False)
+    assert_equal(factors[0].shape(), [3, 2])
+    assert_almost_equal(factors[1].values()[0], Float32(3.16227766), atol=1e-6)
+    assert_equal(factors[1].values()[1], Float32(0))
+    var u = factors[0].copy()
+    var gram = (u.permute([1, 0]) @ u).values()
+    var identity: List[Float32] = [1, 0, 0, 1]
+    for i in range(len(gram)):
+        assert_almost_equal(gram[i], identity[i], atol=1e-6)
+    var reconstructed = ((u * factors[1]) @ factors[2]).values()
+    var expected = a.values()
+    for i in range(len(expected)):
+        assert_almost_equal(reconstructed[i], expected[i], atol=1e-6)
+
+    var empty = Tensor([], [2, 0])
+    var qr = empty.qr()
+    assert_equal(qr[0].values(), identity)
+    assert_equal(qr[1].shape(), [2, 0])
+    var svd = empty.svd()
+    assert_equal(svd[0].values(), identity)
+    assert_equal(svd[1].shape(), [0])
+    assert_equal(svd[2].shape(), [0, 0])
+    with assert_raises(contains="finite"):
+        _ = Tensor([inf[.float32]()], [1, 1]).svd()
+    with assert_raises(contains="untracked"):
+        _ = Tensor([1], [1, 1], requires_grad=True).qr()
+
+
 def test_errors() raises:
     with assert_raises(contains="data length"):
         _ = Tensor([1, 2], [1])
@@ -154,7 +208,7 @@ def test_errors() raises:
     with assert_raises(contains="incompatible broadcast"):
         _ = a + Tensor([1, 2, 3], [3])
     with assert_raises(contains="matmul"):
-        _ = a @ a
+        _ = a @ Tensor([1, 2, 3], [3])
     with assert_raises(contains="tracked scalar"):
         a.backward()
     with assert_raises(contains="tracked scalar"):
@@ -175,5 +229,7 @@ def main() raises:
     test_saved_reduction_weights()
     test_indexed_saved_positions()
     test_indexed_write_validation()
+    test_matmul_saved_inputs()
+    test_decomposition_edges()
     test_errors()
     print("All tensor tests passed.")

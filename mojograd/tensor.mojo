@@ -40,6 +40,8 @@ from .layout import (
     _pad,
 )
 from .typed_tensor import TypedTensor
+from .einsum import _Einsum
+from .decomposition import _qr, _svd
 from .reduction import (
     _Reduction,
     _AxisLines,
@@ -328,34 +330,193 @@ struct Tensor(Copyable):
         return self.sin() / self.cos()
 
     def matmul(self, other: Self) raises -> Self:
-        ref a = self._node[]
-        ref b = other._node[]
-        if (
-            len(a.layout.shape) != 2
-            or len(b.layout.shape) != 2
-            or a.layout.shape[1] != b.layout.shape[0]
-        ):
-            raise Error("matmul requires (m, k) and (k, n) matrices")
-        var m = a.layout.shape[0]
-        var k = a.layout.shape[1]
-        var n = b.layout.shape[1]
-        var shape: List[Int] = [m, n]
-        var left = a.dense()
-        var right = b.dense()
-        var data = left.matmul[MAT](right, m, k, n)
-        var layout = _Layout(shape^, data.size())
+        """Multiply vectors or matrices with right-aligned batch broadcasting.
+        """
+        var a_shape = self.shape()
+        var b_shape = other.shape()
+        var a_rank = len(a_shape)
+        var b_rank = len(b_shape)
+        if a_rank == 0 or b_rank == 0:
+            raise Error(
+                "matmul requires both operands to have at least one axis"
+            )
+        var m = a_shape[a_rank - 2] if a_rank > 1 else 1
+        var k = a_shape[a_rank - 1]
+        var n = b_shape[b_rank - 1] if b_rank > 1 else 1
+        if k != b_shape[max(0, b_rank - 2)]:
+            raise Error("matmul inner dimensions must match")
+
+        self._node[].data.check_device(other._node[].data)
+        var batch_shape = _broadcast_shape(
+            List[Int](a_shape[: max(0, a_rank - 2)]),
+            List[Int](b_shape[: max(0, b_rank - 2)]),
+        )
+        var matrix_shape = _matrix_shape(batch_shape, m, n)
+        var size = _size(matrix_shape)
+        var output_shape = batch_shape.copy()
+        if a_rank > 1:
+            output_shape.append(m)
+        if b_rank > 1:
+            output_shape.append(n)
+        if size == 0 or k == 0:
+            return self._result(
+                self._node[].data.filled(size, 0),
+                _Layout(output_shape^, size),
+                MAT,
+                [self._node.copy(), other._node.copy()],
+            )
+
+        var batches = size // m // n
+        var a = self.unsqueeze(0) if a_rank == 1 else self.copy()
+        var b = other.unsqueeze(-1) if b_rank == 1 else other.copy()
+        var expanded_a = _matrix_shape(batch_shape, m, k)
+        var expanded_b = _matrix_shape(batch_shape, k, n)
+        if a.shape() != expanded_a:
+            a = a.expand(expanded_a^)
+        if b.shape() != expanded_b:
+            b = b.expand(expanded_b^)
+
+        var left = a._node[].dense()
+        var right = b._node[].dense()
+        var data = left.matmul[MAT](right, m, k, n, batches)
         var result = self._result(
-            data^, layout^, MAT, [self._node.copy(), other._node.copy()]
+            data^,
+            _Layout(matrix_shape^, size),
+            MAT,
+            [a._node.copy(), b._node.copy()],
         )
         if result._node[].tracked:
-            result._node[].saved = [
-                left.saved_from(a.data),
-                right.saved_from(b.data),
-            ]
+            if b._node[].tracked:
+                left = left.saved_from(a._node[].data)
+            if a._node[].tracked:
+                right = right.saved_from(b._node[].data)
+            result._node[].saved = [left^, right^]
+        if a_rank == 1 or b_rank == 1:
+            return result.reshape(output_shape^)
         return result^
+
+    def dot(self, other: Self) raises -> Self:
+        return self.matmul(other)
 
     def __matmul__(self, other: Self) raises -> Self:
         return self.matmul(other)
+
+    @staticmethod
+    def einsum(formula: String, operands: List[Self]) raises -> Self:
+        """Contract FP32 operands with explicit or inferred output labels."""
+        var shapes = List[List[Int]](capacity=len(operands))
+        for tensor in operands:
+            shapes.append(tensor.shape())
+        var plan = _Einsum(formula, shapes)
+        for i in range(1, len(operands)):
+            operands[0]._node[].data.check_device(operands[i]._node[].data)
+
+        var aligned = List[Self](capacity=len(operands))
+        for i in range(len(operands)):
+            ref input = plan.inputs[i]
+            var unique = List[Int](capacity=len(input))
+            for label in input:
+                if label not in unique:
+                    unique.append(label)
+            var tensor = operands[i].copy()
+            if len(unique) < len(input):
+                tensor = tensor._take(plan.diagonal(input, unique))
+            var order = List[Int](capacity=len(unique))
+            var shape = List[Int](capacity=len(plan.labels))
+            for label in plan.labels:
+                if label in unique:
+                    order.append(unique.index(label))
+                    shape.append(plan.sizes[label])
+                else:
+                    shape.append(1)
+            aligned.append(tensor.permute(order).reshape(shape^))
+
+        var product = aligned[0].copy()
+        for i in range(1, len(aligned)):
+            product = product * aligned[i]
+        var reduce_axes = List[Int]()
+        var kept = List[Int]()
+        for axis in range(len(plan.labels)):
+            var label = plan.labels[axis]
+            if label in plan.output:
+                kept.append(label)
+            else:
+                reduce_axes.append(axis)
+        var output_order = List[Int](capacity=len(kept))
+        for label in plan.output:
+            output_order.append(kept.index(label))
+        return product.sum(reduce_axes).permute(output_order)
+
+    def _factor_batch(self) raises -> Tuple[List[Int], Int, Int]:
+        ref node = self._node[]
+        ref shape = node.layout.shape
+        var rank = len(shape)
+        if rank < 2:
+            raise Error("matrix decomposition requires at least two axes")
+        if node.tracked:
+            raise Error("matrix decomposition requires an untracked tensor")
+        return (List[Int](shape[: rank - 2]), shape[rank - 2], shape[rank - 1])
+
+    def _factor(
+        self, var values: List[Float32], var shape: List[Int]
+    ) raises -> Self:
+        return Self(
+            _Array(self._node[].data.buffer.from_host(values^)), shape^, False
+        )
+
+    def qr(self) raises -> Tuple[Self, Self]:
+        """Compute full Householder QR over the final two axes on the host."""
+        var dims = self._factor_batch()
+        ref batch = dims[0]
+        var m = dims[1]
+        var n = dims[2]
+        var q_shape = _matrix_shape(batch, m, m)
+        var q_size = _size(q_shape)
+        var q = List[Float32](capacity=q_size)
+        var r = List[Float32](capacity=self._node[].layout.size)
+        if q_size > 0:
+            var values = self.values()
+            for i in range(_size(batch)):
+                var factors = _qr(values, i * m * n, m, n)
+                _append_fp32(q, factors[0])
+                _append_fp32(r, factors[1])
+        return (self._factor(q^, q_shape^), self._factor(r^, self.shape()))
+
+    def svd(self, full_matrices: Bool = True) raises -> Tuple[Self, Self, Self]:
+        """Compute U, descending singular values, and V transpose on the host.
+        """
+        var dims = self._factor_batch()
+        ref batch = dims[0]
+        var m = dims[1]
+        var n = dims[2]
+        var k = min(m, n)
+        var u_shape = _matrix_shape(batch, m, m if full_matrices else k)
+        var vt_shape = _matrix_shape(batch, n if full_matrices else k, n)
+        var s_shape = batch.copy()
+        s_shape.append(k)
+        var u_size = _size(u_shape)
+        var vt_size = _size(vt_shape)
+        var u = List[Float32](capacity=u_size)
+        var s = List[Float32](capacity=_size(s_shape))
+        var vt = List[Float32](capacity=vt_size)
+        if u_size > 0 or vt_size > 0:
+            var values = self.values()
+            for i in range(_size(batch)):
+                var factors = _svd(
+                    values,
+                    i * m * n,
+                    m,
+                    n,
+                    full_matrices,
+                )
+                _append_fp32(u, factors[0])
+                _append_fp32(s, factors[1])
+                _append_fp32(vt, factors[2])
+        return (
+            self._factor(u^, u_shape^),
+            self._factor(s^, s_shape^),
+            self._factor(vt^, vt_shape^),
+        )
 
     def reshape(self, var shape: List[Int]) raises -> Self:
         ref node = self._node[]
@@ -857,6 +1018,18 @@ struct Tensor(Copyable):
         )
 
 
+def _matrix_shape(batch: List[Int], rows: Int, cols: Int) -> List[Int]:
+    var shape = batch.copy()
+    shape.append(rows)
+    shape.append(cols)
+    return shape^
+
+
+def _append_fp32(mut output: List[Float32], values: List[Float64]):
+    for value in values:
+        output.append(Float32(value))
+
+
 def _product_weights(
     input: _Array, product: _Array, kept: List[Int], shape: List[Int]
 ) raises -> _Array:
@@ -929,14 +1102,19 @@ def _propagate(node: _Node) raises:
     ref a = node.parents[0][]
     var grad = node.gradient()
     if node.op == MAT:
+        if not node.saved:
+            # An empty output or contraction contributes zero to both inputs.
+            return
         ref b = node.parents[1][]
-        var m = a.layout.shape[0]
-        var k = a.layout.shape[1]
-        var n = b.layout.shape[1]
+        var rank = len(a.layout.shape)
+        var m = a.layout.shape[rank - 2]
+        var k = a.layout.shape[rank - 1]
+        var n = b.layout.shape[rank - 1]
+        var batches = node.layout.size // m // n
         if a.tracked:
-            a.accumulate(grad.matmul[MAT_BT](node.saved[1], m, n, k))
+            a.accumulate(grad.matmul[MAT_BT](node.saved[1], m, n, k, batches))
         if b.tracked:
-            b.accumulate(node.saved[0].matmul[MAT_AT](grad, k, m, n))
+            b.accumulate(node.saved[0].matmul[MAT_AT](grad, k, m, n, batches))
     elif node.op == _TAKE:
         _propagate_take(node, grad)
     elif _SCATTER <= node.op <= _SCATTER_SUM_WITH_BASE:
