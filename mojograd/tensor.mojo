@@ -1,4 +1,5 @@
 from std.collections import Dict, Set
+from std.math import inf
 from std.memory import ArcPointer
 
 
@@ -43,6 +44,14 @@ from .typed_tensor import TypedTensor
 from .random import RNG
 from .einsum import _Einsum
 from .decomposition import _qr, _svd
+from .spatial import (
+    _Windows,
+    _kernel_extent,
+    _resize_selection,
+    _spatial_add,
+    _spatial_args,
+    _spatial_pads,
+)
 from .reduction import (
     _Reduction,
     _AxisLines,
@@ -461,6 +470,383 @@ struct Tensor(Copyable):
             return result.reshape(output_shape^)
         return result^
 
+    def conv2d(
+        self,
+        weight: Self,
+        bias: Optional[Self] = None,
+        *,
+        groups: Int = 1,
+        stride: List[Int] = [],
+        dilation: List[Int] = [],
+        padding: List[Int] = [],
+    ) raises -> Self:
+        """Cross-correlate NCHW-style tensors over one or more spatial axes.
+
+        A one-element option list applies to every axis. Padding also accepts
+        explicit pairs, ordered from the last spatial axis to the first.
+        """
+        var input_shape = self.shape()
+        var filter_shape = weight.shape()
+        var rank = len(input_shape)
+        if rank < 3 or len(filter_shape) != rank or groups <= 0:
+            raise Error("invalid convolution rank or groups")
+        var batch = input_shape[0]
+        var channels = input_shape[1]
+        var outputs = filter_shape[0]
+        var per_group = filter_shape[1]
+        if (
+            channels % groups
+            or channels // groups != per_group
+            or outputs % groups
+        ):
+            raise Error("convolution channels do not match groups and weights")
+        self._node[].data.check_device(weight._node[].data)
+        if case .Some(offset) = bias:
+            if offset.shape() != [outputs]:
+                raise Error(
+                    "convolution bias must have one value per output channel"
+                )
+            self._node[].data.check_device(offset._node[].data)
+        var steps = _spatial_args(stride, rank - 2, 1)
+        var plan = _Windows(
+            List[Int](input_shape[2:]),
+            List[Int](filter_shape[2:]),
+            steps,
+            dilation,
+            padding,
+        )
+        var windows = self._take(plan.selection([batch, channels]))
+        var spatial_size = _size(plan.output)
+        var inner = _size([per_group, plan.kernel_size])
+        var samples = (
+            windows.reshape(
+                [batch, groups, per_group, spatial_size, plan.kernel_size]
+            )
+            .permute([0, 1, 3, 2, 4])
+            .reshape([batch, groups, spatial_size, inner])
+        )
+        var filters = weight.reshape([groups, outputs // groups, inner])
+        var shape = List[Int](capacity=rank)
+        shape.extend([batch, outputs])
+        shape.extend(plan.output.copy())
+        var result = (
+            samples.matmul(filters.permute([0, 2, 1]))
+            .permute([0, 1, 3, 2])
+            .reshape(shape^)
+        )
+        if case .Some(offset) = bias:
+            var bias_shape = List[Int](length=rank, fill=1)
+            bias_shape[1] = outputs
+            return result + offset.reshape(bias_shape^)
+        return result^
+
+    def conv_transpose2d(
+        self,
+        weight: Self,
+        bias: Optional[Self] = None,
+        *,
+        groups: Int = 1,
+        stride: List[Int] = [],
+        dilation: List[Int] = [],
+        padding: List[Int] = [],
+        output_padding: List[Int] = [],
+    ) raises -> Self:
+        """Transpose a strided convolution in the spatial dimensions."""
+        var shape = self.shape()
+        var filters = weight.shape()
+        var rank = len(shape)
+        if rank < 3 or len(filters) != rank or groups <= 0:
+            raise Error("invalid transposed convolution rank or groups")
+        if filters[0] != shape[1] or filters[0] % groups:
+            raise Error(
+                "transposed convolution channels do not match groups and"
+                " weights"
+            )
+        self._node[].data.check_device(weight._node[].data)
+        var steps = _spatial_args(stride, rank - 2, 1)
+        var spacing = _spatial_args(dilation, rank - 2, 1)
+        var extra = _spatial_args(output_padding, rank - 2, 0)
+        var pads = _spatial_pads(padding, rank - 2)
+        var inserted_shape = List[Int](shape[:2])
+        var expanded_shape = List[Int](shape[:2])
+        var insert_pads: List[Tuple[Int, Int]] = [(0, 0), (0, 0)]
+        var bounds: List[Tuple[Int, Int]] = [(0, shape[0]), (0, shape[1])]
+        var flipped_pads = List[Int](length=2 * (rank - 2), fill=0)
+        var reverse: List[Slice] = [Slice(), Slice()]
+        for axis in range(rank - 2):
+            var size = shape[axis + 2]
+            var step = steps[axis]
+            if size == 0 or step <= 0 or extra[axis] < 0:
+                raise Error(
+                    "transposed convolution needs positive inputs and stride,"
+                    " and nonnegative output padding"
+                )
+            inserted_shape.extend([size, 1])
+            insert_pads.extend([(0, 0), (0, step - 1)])
+            var expanded = _size([size, step])
+            expanded_shape.append(expanded)
+            bounds.append((0, expanded - (step - 1)))
+            var extent = _kernel_extent(filters[axis + 2], spacing[axis]) - 1
+            var (before, after) = pads[axis]
+            if before == Int.MIN or after == Int.MIN:
+                raise Error("transposed convolution padding exceeds Int")
+            var pad_axis = 2 * (rank - 3 - axis)
+            flipped_pads[pad_axis] = _spatial_add(extent, -before)
+            flipped_pads[pad_axis + 1] = _spatial_add(
+                _spatial_add(extent, -after), extra[axis]
+            )
+            reverse.append(Slice(step=-1))
+
+        var grouped = List[Int](filters[2:])
+        grouped.insert(0, filters[1])
+        grouped.insert(0, filters[0] // groups)
+        grouped.insert(0, groups)
+        var order: List[Int] = [0, 2, 1]
+        for axis in range(3, rank + 1):
+            order.append(axis)
+        filters[0] = _size([groups, grouped[2]])
+        filters[1] = grouped[1]
+        var flipped = (
+            weight.reshape(grouped^)
+            .permute(order)
+            .reshape(filters^)
+            .slice(reverse)
+        )
+        var expanded = self.copy()
+        if steps != List[Int](length=rank - 2, fill=1):
+            expanded = (
+                self.reshape(inserted_shape^)
+                .pad(insert_pads)
+                .reshape(expanded_shape^)
+                .shrink(bounds)
+            )
+        return expanded.conv2d(
+            flipped, bias, groups=groups, dilation=spacing, padding=flipped_pads
+        )
+
+    def avg_pool2d(
+        self,
+        kernel_size: List[Int] = [2, 2],
+        *,
+        stride: List[Int] = [],
+        dilation: List[Int] = [],
+        padding: List[Int] = [],
+        ceil_mode: Bool = False,
+        count_include_pad: Bool = True,
+    ) raises -> Self:
+        """Average windows over the trailing axes."""
+        var plan = self._pool_plan(
+            kernel_size, stride, dilation, padding, ceil_mode
+        )
+        var windows = self._pool_windows(plan, 0)
+        if count_include_pad and not ceil_mode:
+            return windows.mean(-1)
+        ref counts = (
+            plan.padded_counts if count_include_pad else plan.valid_counts
+        )
+        var divisors = List[Float32](capacity=len(counts))
+        for count in counts:
+            divisors.append(Float32(count))
+        var denominator = Self(
+            _Array(self._node[].data.buffer.from_host(divisors^)),
+            plan.output.copy(),
+            False,
+        )
+        return windows.sum(-1) / denominator
+
+    def max_pool2d(
+        self,
+        kernel_size: List[Int] = [2, 2],
+        *,
+        stride: List[Int] = [],
+        dilation: List[Int] = [],
+        padding: List[Int] = [],
+        ceil_mode: Bool = False,
+    ) raises -> Self:
+        """Take the maximum of each window, with padding set to negative infinity.
+        """
+        var plan = self._pool_plan(
+            kernel_size, stride, dilation, padding, ceil_mode
+        )
+        return self._pool_windows(plan, -inf[DType.float32]()).max(-1)
+
+    def max_pool2d_with_indices(
+        self,
+        kernel_size: List[Int] = [2, 2],
+        *,
+        stride: List[Int] = [],
+        dilation: List[Int] = [],
+        padding: List[Int] = [],
+        ceil_mode: Bool = False,
+    ) raises -> Tuple[Self, TypedTensor[.int32]]:
+        """Return max values and the first matching flattened spatial indices.
+        """
+        var plan = self._pool_plan(
+            kernel_size, stride, dilation, padding, ceil_mode
+        )
+        if plan.plane_size > Int(Int32.MAX):
+            raise Error("pooling spatial indices exceed int32")
+        var windows = self._pool_windows(plan, -inf[DType.float32]())
+        var values = windows.max(-1)
+        var indices = windows._node[].data.pool_indices(
+            values._node[].dense(),
+            plan.positions,
+            plan.kernel_size,
+            plan.plane_size,
+        )
+        var index_layout = _Layout(values.shape(), values._node[].layout.size)
+        return (values^, TypedTensor[.int32](indices^, index_layout^))
+
+    def _pool_plan(
+        self,
+        kernel_size: List[Int],
+        stride: List[Int],
+        dilation: List[Int],
+        padding: List[Int],
+        ceil_mode: Bool,
+    ) raises -> _Windows:
+        var shape = self.shape()
+        var split = len(shape) - len(kernel_size)
+        if split < 0:
+            raise Error("pooling kernel exceeds input rank")
+        return _Windows(
+            List[Int](shape[split:]),
+            kernel_size,
+            stride,
+            dilation,
+            padding,
+            ceil_mode,
+        )
+
+    def _pool_windows(self, plan: _Windows, fill: Float32) raises -> Self:
+        ref shape = self._node[].layout.shape
+        var split = len(shape) - len(plan.output)
+        return self._take(plan.selection(List[Int](shape[:split])), fill)
+
+    def max_unpool2d(
+        self,
+        indices: TypedTensor[.int32],
+        kernel_size: List[Int] = [2, 2],
+        *,
+        stride: List[Int] = [],
+        dilation: List[Int] = [],
+        padding: List[Int] = [],
+        output_size: List[Int] = [],
+    ) raises -> Self:
+        """Scatter pooled values back to their spatial indices, summing repeats.
+        """
+        var shape = self.shape()
+        var rank = len(shape) - 2
+        if rank <= 0 or indices.shape() != shape:
+            raise Error("unpool indices must match an NC-spatial input")
+        self._node[].data.buffer.check_device(indices._buffer)
+        var spatial = List[Int](capacity=rank)
+        if output_size:
+            if len(output_size) < rank:
+                raise Error("unpool output size lacks spatial dimensions")
+            spatial = List[Int](output_size[len(output_size) - rank :])
+        else:
+            if len(kernel_size) != rank:
+                raise Error("unpool kernel requires one size per spatial axis")
+            var steps = _spatial_args(
+                stride, rank, 1
+            ) if stride else kernel_size.copy()
+            var spacing = _spatial_args(dilation, rank, 1)
+            var pads = _spatial_pads(padding, rank)
+            for axis in range(rank):
+                var step = steps[axis]
+                var width = shape[axis + 2]
+                if step <= 0 or width <= 0:
+                    raise Error(
+                        "unpool stride and input extent must be positive"
+                    )
+                var (before, after) = pads[axis]
+                if before == Int.MIN or after == Int.MIN:
+                    raise Error("unpool padding exceeds Int")
+                var length = _spatial_add(
+                    _size([width - 1, step]),
+                    _kernel_extent(kernel_size[axis], spacing[axis]),
+                )
+                spatial.append(
+                    _spatial_add(_spatial_add(length, -before), -after)
+                )
+        var plane = _size(spatial)
+        var input_plane = _size(List[Int](shape[2:]))
+        var target = List[Int](shape[:2])
+        target.extend(spatial^)
+        var size = _size(target)
+        var values = indices.values()
+        var positions = List[Int](capacity=len(values))
+        for i in range(len(values)):
+            var index = Int(values[i])
+            positions.append(
+                -1 if index < 0
+                or index >= plane else (i // input_plane) * plane + index
+            )
+        return _take_adjoint(self, target, size, positions)
+
+    def interpolate(
+        self,
+        size: List[Int],
+        mode: String = "linear",
+        *,
+        align_corners: Bool = False,
+    ) raises -> Self:
+        """Resize trailing axes using linear, nearest, or nearest-exact sampling.
+        """
+        var rank = len(self._node[].layout.shape)
+        if not size or len(size) > rank:
+            raise Error("invalid interpolation rank")
+        if mode != "linear" and mode != "nearest" and mode != "nearest-exact":
+            raise Error("invalid interpolation mode")
+        if align_corners and mode != "linear":
+            raise Error("align_corners requires linear interpolation")
+        var result = self.copy()
+        for i in reversed(range(len(size))):
+            var axis = rank - len(size) + i
+            var out_size = size[i]
+            var shape = result.shape()
+            var in_size = shape[axis]
+            if out_size < 0 or (out_size == 0 and mode != "linear"):
+                raise Error("invalid interpolation size")
+            var low = List[Int](capacity=out_size)
+            if mode != "linear":
+                var scale = Float32(in_size) / Float32(out_size)
+                var shift: Float32 = 0.5 if mode == "nearest-exact" else 0
+                for j in range(out_size):
+                    var index = Int(scale * (Float32(j) + shift))
+                    low.append(index if 0 <= index < in_size else -1)
+                result = result._take(_resize_selection(shape, axis, low))
+                continue
+
+            var high = List[Int](capacity=out_size)
+            var weights = List[Float32](capacity=out_size)
+            var denominator = out_size - 1 if align_corners else _size(
+                [out_size, 2]
+            )
+            if out_size > 0:
+                _ = _size([in_size, _size([out_size, 2])])
+            for j in range(out_size):
+                var numerator = j * (in_size - 1) if align_corners else (
+                    (2 * j + 1) * in_size - out_size
+                )
+                numerator = max(0, min(numerator, (in_size - 1) * denominator))
+                var (index, fraction) = divmod(numerator, max(1, denominator))
+                low.append(-1 if in_size == 0 else index)
+                high.append(-1 if in_size == 0 else index + Int(fraction != 0))
+                weights.append(Float32(fraction) / Float32(denominator))
+            var start = result._take(_resize_selection(shape, axis, low))
+            var end = result._take(_resize_selection(shape, axis, high))
+            var weight_shape = List[Int](length=rank, fill=1)
+            weight_shape[axis] = out_size
+            var weight = Self(
+                _Array(result._node[].data.buffer.from_host(weights^)),
+                weight_shape^,
+                False,
+            )
+            result = start + (end - start) * weight
+        return result^
+
     def dot(self, other: Self) raises -> Self:
         return self.matmul(other)
 
@@ -675,8 +1061,10 @@ struct Tensor(Copyable):
         )
 
     def _take(self, selection: _Selection, fill: Float32 = 0) raises -> Self:
-        var result = self._indexed_result(
-            self._typed_view()._take(selection, fill),
+        var size = len(selection.positions)
+        var result = self._result(
+            _Array(self._node[].dense().buffer.take(selection.positions, fill)),
+            _Layout(selection.shape.copy(), size),
             _TAKE,
             [self._node.copy()],
         )
@@ -1212,14 +1600,8 @@ def _unbroadcast(gradient: Tensor, shape: List[Int]) raises -> Tensor:
 def _take_adjoint(
     grad: Tensor, shape: List[Int], size: Int, positions: List[Int]
 ) raises -> Tensor:
-    var update = List[Float32](length=size, fill=0)
-    var incoming = grad.values()
-    for i in range(len(incoming)):
-        var position = positions[i]
-        if position >= 0:
-            update[position] += incoming[i]
     var result = grad._result(
-        _Array(grad._node[].data.buffer.from_host(update^)),
+        grad._node[].dense().take_adjoint(size, positions),
         _Layout(shape.copy(), size),
         _TAKE_BACK,
         [grad._node.copy()],

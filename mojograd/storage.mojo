@@ -146,6 +146,35 @@ struct _Buffer[dtype: DType](Copyable):
             return data^
         return self._allocation[].host.copy()
 
+    def take(
+        self, positions: List[Int], fill: Scalar[Self.dtype]
+    ) raises -> Self:
+        var count = len(positions)
+        if count == 0 or self.size == 0:
+            return self.from_host(
+                List[Scalar[Self.dtype]](length=count, fill=fill)
+            )
+        comptime if has_accelerator():
+            if case .Some(device) = self.device:
+                var indices = _upload_positions(device, positions)
+                var result = Self(device, count)
+                comptime kernel = _take_kernel[Self.dtype]
+                device._ctx[].enqueue_function[kernel](
+                    self.resident()[],
+                    indices.resident()[],
+                    result.resident()[],
+                    Int64(count),
+                    fill,
+                    grid_dim=ceildiv(count, _BLOCK),
+                    block_dim=_BLOCK,
+                )
+                return result^
+        ref source = self._allocation[].host
+        var values = List[Scalar[Self.dtype]](capacity=count)
+        for position in positions:
+            values.append(fill if position < 0 else source[position])
+        return Self(values^)
+
     def dense(
         self,
         layout: _Layout,
@@ -294,6 +323,96 @@ def _gather_kernel[
         var position = _layout_position(i, maps, Int(length), Int(offset))
         dst[unsafe_offset=i] = (
             fill if position < 0 else src[unsafe_offset=position]
+        )
+
+
+def _upload_positions(
+    device: GPU, positions: List[Int]
+) raises -> _Buffer[.int64]:
+    var indices = List[Int64](capacity=len(positions))
+    for position in positions:
+        indices.append(Int64(position))
+    return _Buffer[.int64].upload(device, indices)
+
+
+def _take_kernel[
+    dtype: DType
+](
+    src: ImmPointer[Scalar[dtype], ImmUntrackedOrigin],
+    indices: ImmPointer[Int64, ImmUntrackedOrigin],
+    dst: MutPointer[Scalar[dtype], MutUntrackedOrigin],
+    size: Int64,
+    fill: Scalar[dtype],
+):
+    var i = global_idx.x
+    if i < Int(size):
+        var position = Int(indices[unsafe_offset=i])
+        dst[unsafe_offset=i] = (
+            fill if position < 0 else src[unsafe_offset=position]
+        )
+
+
+def _take_adjoint_kernel(
+    src: ImmPointer[Float32, ImmUntrackedOrigin],
+    offsets: ImmPointer[Int64, ImmUntrackedOrigin],
+    indices: ImmPointer[Int64, ImmUntrackedOrigin],
+    dst: MutPointer[Float32, MutUntrackedOrigin],
+    size: Int64,
+):
+    var i = global_idx.x
+    if i < Int(size):
+        var total: Float32 = 0
+        for j in range(
+            Int(offsets[unsafe_offset=i]), Int(offsets[unsafe_offset=i + 1])
+        ):
+            total += src[unsafe_offset=Int(indices[unsafe_offset=j])]
+        dst[unsafe_offset=i] = total
+
+
+def _pool_index(
+    windows: ImmPointer[Float32, _],
+    positions: ImmPointer[Int64, _],
+    maximum: Float32,
+    start: Int,
+    first: Int,
+    taps: Int,
+    plane: Int,
+) -> Int32:
+    # tinygrad scores valid positions in descending order, so a maximum
+    # selects the earliest spatial index. An unmatched tap contributes zero.
+    var score = Int.MIN
+    for tap in range(taps):
+        if windows[unsafe_offset=start + tap] == maximum:
+            var position = Int(positions[unsafe_offset=first + tap])
+            if position >= 0:
+                return Int32(position)
+            score = max(score, Int(Int32.MIN))
+        else:
+            score = max(score, 0)
+    return Int32(plane - score)
+
+
+def _pool_indices_kernel(
+    windows: ImmPointer[Float32, ImmUntrackedOrigin],
+    maxima: ImmPointer[Float32, ImmUntrackedOrigin],
+    positions: ImmPointer[Int64, ImmUntrackedOrigin],
+    dst: MutPointer[Int32, MutUntrackedOrigin],
+    count: Int64,
+    plane_windows: Int64,
+    taps: Int64,
+    plane: Int64,
+):
+    var i = global_idx.x
+    if i < Int(count):
+        var start = i * Int(taps)
+        dst[unsafe_offset=i] = _pool_index(
+            windows,
+            positions,
+            maxima[unsafe_offset=i],
+            start,
+            start % Int(plane_windows),
+            Int(taps),
+            Int(plane),
         )
 
 
@@ -514,6 +633,96 @@ struct _Array(Copyable):
                 result.buffer.resident()[].enqueue_fill(value)
             return result^
         return Self(List[Float32](length=size, fill=value))
+
+    def take_adjoint(self, size: Int, positions: List[Int]) raises -> Self:
+        if size == 0 or not positions:
+            return self.filled(size, 0)
+        comptime if has_accelerator():
+            if case .Some(device) = self.buffer.device:
+                # Group incoming indices by destination in forward order.
+                # Each GPU thread owns a sum, so repeated indices use no atomics.
+                var offsets = List[Int](length=size, fill=0)
+                for position in positions:
+                    if position >= 0:
+                        offsets[position] += 1
+                var count = 0
+                for i in range(size):
+                    var length = offsets[i]
+                    offsets[i] = count
+                    count += length
+                if count == 0:
+                    return self.filled(size, 0)
+                offsets.append(count)
+                var ends = offsets.copy()
+                var indices = List[Int](length=count, fill=0)
+                for i in range(len(positions)):
+                    var position = positions[i]
+                    if position >= 0:
+                        indices[ends[position]] = i
+                        ends[position] += 1
+                var gpu_offsets = _upload_positions(device, offsets)
+                var gpu_indices = _upload_positions(device, indices)
+                var result = Self(device, size)
+                device._ctx[].enqueue_function[_take_adjoint_kernel](
+                    self.buffer.resident()[],
+                    gpu_offsets.resident()[],
+                    gpu_indices.resident()[],
+                    result.buffer.resident()[],
+                    Int64(size),
+                    grid_dim=ceildiv(size, _BLOCK),
+                    block_dim=_BLOCK,
+                )
+                return result^
+        var update = List[Float32](length=size, fill=0)
+        ref incoming = self.buffer._allocation[].host
+        for i in range(len(positions)):
+            var position = positions[i]
+            if position >= 0:
+                update[position] += incoming[i]
+        return Self(update^)
+
+    def pool_indices(
+        self, maxima: Self, positions: List[Int], taps: Int, plane: Int
+    ) raises -> _Buffer[.int32]:
+        var count = maxima.size()
+        comptime if has_accelerator():
+            if case .Some(device) = self.buffer.device:
+                var result = _Buffer[.int32](device, count)
+                if count > 0:
+                    var geometry = _upload_positions(device, positions)
+                    device._ctx[].enqueue_function[_pool_indices_kernel](
+                        self.buffer.resident()[],
+                        maxima.buffer.resident()[],
+                        geometry.resident()[],
+                        result.resident()[],
+                        Int64(count),
+                        Int64(len(positions)),
+                        Int64(taps),
+                        Int64(plane),
+                        grid_dim=ceildiv(count, _BLOCK),
+                        block_dim=_BLOCK,
+                    )
+                return result^
+        var geometry = List[Int64](capacity=len(positions))
+        for position in positions:
+            geometry.append(Int64(position))
+        ref windows = self.buffer._allocation[].host
+        ref max_values = maxima.buffer._allocation[].host
+        var result = List[Int32](capacity=count)
+        for i in range(count):
+            var start = i * taps
+            result.append(
+                _pool_index(
+                    windows.unsafe_ptr(),
+                    geometry.unsafe_ptr(),
+                    max_values[i],
+                    start,
+                    start % len(positions),
+                    taps,
+                    plane,
+                )
+            )
+        return _Buffer[.int32](result^)
 
     def _run[
         op: Int

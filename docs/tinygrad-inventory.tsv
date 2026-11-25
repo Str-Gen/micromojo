@@ -73,7 +73,7 @@ Tensor.asinh	tensor	6	tinygrad/mixin/elementwise.py:863::ElementwiseMixin.asinh	
 Tensor.assign	tensor	10	tinygrad/tensor.py:436::Tensor.assign	test/unit/test_assign.py::TestAssign.test_simple_assignment	per operation	per backend	Tensor.assign; TypedTensor.assign	-	open	open	-
 Tensor.atan	tensor	6	tinygrad/mixin/elementwise.py:950::ElementwiseMixin.atan	test/backend/test_ops.py::TestOps.test_atan	per operation	per backend	-	-	open	open	-
 Tensor.atanh	tensor	6	tinygrad/mixin/elementwise.py:851::ElementwiseMixin.atanh	test/backend/test_ops.py::TestOps.test_atanh	per operation	per backend	-	-	open	open	-
-Tensor.avg_pool2d	tensor	12	tinygrad/mixin/op.py:1290::OpMixin.avg_pool2d	test/backend/test_ops.py::TestOps.test_avg_pool2d	per operation	per backend	-	-	open	open	-
+Tensor.avg_pool2d	tensor	12	tinygrad/mixin/op.py:1290::OpMixin.avg_pool2d	test/backend/test_ops.py::TestOps.test_avg_pool2d	per operation	per backend	Tensor.avg_pool2d	-	open	open	-
 Tensor.backward	tensor	10	tinygrad/tensor.py:657::Tensor.backward	test/unit/test_gradient.py::TestTensorGradient.test_multiple_backward	per operation	per backend	Tensor.backward	-	open	open	-
 Tensor.batchnorm	tensor	13	tinygrad/mixin/op.py:1666::OpMixin.batchnorm	-	per operation	per backend	-	-	open	open	-
 Tensor.bfloat16	tensor	4	tinygrad/mixin/dtype.py:136::DTypeMixin.bfloat16	-	per operation	per backend	-	-	open	open	-
@@ -99,8 +99,8 @@ Tensor.const	tensor	4	tinygrad/tensor.py:352::Tensor.const	-	per operation	per b
 Tensor.const_like	tensor	4	tinygrad/mixin/creation.py:14::CreationMixin.const_like	-	per operation	per backend	-	-	open	open	-
 Tensor.contiguous	tensor	5	tinygrad/mixin/elementwise.py:55::ElementwiseMixin.contiguous	test/unit/test_assign.py::TestAssignToUnrealizedView.test_contiguous	per operation	per backend	Tensor.contiguous; TypedTensor.contiguous	-	open	open	-
 Tensor.contiguous_backward	tensor	5	tinygrad/mixin/elementwise.py:64::ElementwiseMixin.contiguous_backward	test/unit/test_assign.py::TestAssignToUnrealizedView.test_contiguous_backward	per operation	per backend	-	-	open	open	-
-Tensor.conv2d	tensor	12	tinygrad/mixin/op.py:1566::OpMixin.conv2d	test/backend/test_ops.py::TestOps.test_conv2d	per operation	per backend	-	-	open	open	-
-Tensor.conv_transpose2d	tensor	12	tinygrad/mixin/op.py:1609::OpMixin.conv_transpose2d	-	per operation	per backend	-	-	open	open	-
+Tensor.conv2d	tensor	12	tinygrad/mixin/op.py:1566::OpMixin.conv2d	test/backend/test_ops.py::TestOps.test_conv2d	per operation	per backend	Tensor.conv2d	-	open	open	-
+Tensor.conv_transpose2d	tensor	12	tinygrad/mixin/op.py:1609::OpMixin.conv_transpose2d	-	per operation	per backend	Tensor.conv_transpose2d	-	open	open	-
 Tensor.copysign	tensor	6	tinygrad/mixin/elementwise.py:406::ElementwiseMixin.copysign	test/backend/test_ops.py::TestOps.test_copysign	per operation	per backend	-	-	open	open	-
 Tensor.cos	tensor	6	tinygrad/mixin/elementwise.py:497::ElementwiseMixin.cos	test/backend/test_ops.py::TestOps.test_cos	per operation	per backend	-	-	open	open	-
 Tensor.cosh	tensor	6	tinygrad/mixin/elementwise.py:1042::ElementwiseMixin.cosh	test/backend/test_ops.py::TestOps.test_cosh	per operation	per backend	-	-	open	open	-
@@ -154,7 +154,7 @@ Tensor.hash	tensor	23	tinygrad/mixin/op.py:1956::OpMixin.hash	-	per operation	pe
 Tensor.image_conv2d	tensor	22	tinygrad/mixin/op.py:1484::OpMixin.image_conv2d	-	per operation	image-capable renderers	-	-	open	open	-
 Tensor.image_dot	tensor	22	tinygrad/mixin/op.py:1469::OpMixin.image_dot	-	per operation	image-capable renderers	-	-	open	open	-
 Tensor.int	tensor	4	tinygrad/mixin/dtype.py:106::DTypeMixin.int	-	per operation	per backend	-	-	open	open	-
-Tensor.interpolate	tensor	12	tinygrad/mixin/op.py:1046::OpMixin.interpolate	-	per operation	per backend	-	-	open	open	-
+Tensor.interpolate	tensor	12	tinygrad/mixin/op.py:1046::OpMixin.interpolate	-	per operation	per backend	Tensor.interpolate	-	open	open	-
 Tensor.invalids	tensor	19	tinygrad/mixin/creation.py:50::CreationMixin.invalids	-	per operation	per backend	-	-	open	open	-
 Tensor.is_floating_point	tensor	4	tinygrad/mixin/dtype.py:64::DTypeMixin.is_floating_point	-	per operation	per backend	-	-	open	open	-
 Tensor.is_param	tensor	10	tinygrad/tensor.py:285::Tensor.is_param	-	per operation	per backend	-	-	open	open	-
@@ -190,9 +190,9 @@ Tensor.masked_select	tensor	8	tinygrad/mixin/op.py:1182::OpMixin.masked_select	t
 Tensor.matmul	tensor	9	tinygrad/mixin/op.py:394::OpMixin.matmul	test/backend/test_ops.py::TestOps.test_matmul	per operation	per backend	Tensor.matmul	-	open	open	-
 Tensor.max	tensor	7	tinygrad/mixin/reduce.py:73::ReduceMixin.max	test/backend/test_ops.py::TestOps.test_max	per operation	per backend	-	-	open	open	-
 Tensor.max_numel	tensor	3	tinygrad/mixin/movement.py:55::MovementMixin.max_numel	-	per operation	per backend	-	-	open	open	-
-Tensor.max_pool2d	tensor	12	tinygrad/mixin/op.py:1338::OpMixin.max_pool2d	test/backend/test_ops.py::TestOps.test_max_pool2d	per operation	per backend	-	-	open	open	-
+Tensor.max_pool2d	tensor	12	tinygrad/mixin/op.py:1338::OpMixin.max_pool2d	test/backend/test_ops.py::TestOps.test_max_pool2d	per operation	per backend	Tensor.max_pool2d + Tensor.max_pool2d_with_indices	-	open	open	-
 Tensor.max_shape	tensor	3	tinygrad/mixin/movement.py:50::MovementMixin.max_shape	test/backend/test_tensor.py::TestZeroShapeTensor.test_max_shape	per operation	per backend	-	-	open	open	-
-Tensor.max_unpool2d	tensor	12	tinygrad/mixin/op.py:1383::OpMixin.max_unpool2d	test/backend/test_ops.py::TestOps.test_max_unpool2d	per operation	per backend	-	-	open	open	-
+Tensor.max_unpool2d	tensor	12	tinygrad/mixin/op.py:1383::OpMixin.max_unpool2d	test/backend/test_ops.py::TestOps.test_max_unpool2d	per operation	per backend	Tensor.max_unpool2d	-	open	open	-
 Tensor.maximum	tensor	6	tinygrad/mixin/elementwise.py:374::ElementwiseMixin.maximum	test/backend/test_ops.py::TestOps.test_maximum	per operation	per backend	-	-	open	open	-
 Tensor.mean	tensor	7	tinygrad/mixin/op.py:499::OpMixin.mean	test/backend/test_ops.py::TestOps.test_mean	per operation	per backend	Tensor.mean	-	open	open	-
 Tensor.meshgrid	tensor	5	tinygrad/mixin/movement.py:475::MovementMixin.meshgrid	test/backend/test_ops.py::TestOps.test_meshgrid	per operation	per backend	-	-	open	open	-
@@ -415,6 +415,12 @@ dtype.float16	dtype	4	tinygrad/dtype.py:130::DTypes.float16	test/backend/test_dt
 dtype.bfloat16	dtype	4	tinygrad/dtype.py:131::DTypes.bfloat16	test/backend/test_dtype.py::TestBFloat16Type.test_casts_to	bfloat16	per renderer and architecture	-	-	open	open	16-bit scalar
 dtype.float32	dtype	4	tinygrad/dtype.py:132::DTypes.float32	test/backend/test_dtype.py::TestFloatDType.test_casts_to	float32	per renderer and architecture	-	-	open	open	32-bit scalar
 dtype.float64	dtype	4	tinygrad/dtype.py:133::DTypes.float64	test/backend/test_dtype.py::TestDoubleDType.test_casts_to	float64	per renderer and architecture	-	-	open	open	64-bit scalar
+spatial_convolution	behavior	12	Tensor.conv2d	test/backend/test_ops.py::TestOps.test_grouped_conv2d	float32	CPU, RTX	Tensor.conv2d	tests/run_fixtures.mojo:spatial_convolution	oracle-pass	blocked	grouped and dilated correlation of a reversed view, asymmetric pad and crop, input/weight/bias adjoints and group error
+spatial_transposed	behavior	12	Tensor.conv_transpose2d	test/backend/test_ops.py::TestOps.test_output_padded_conv_transpose2d	float32	CPU, RTX	Tensor.conv_transpose2d	tests/run_fixtures.mojo:spatial_transposed	oracle-pass	blocked	grouped transposed correlation with dilation, anisotropic stride, asymmetric and output padding and seeded adjoints
+spatial_rank	behavior	12	Tensor.conv2d	test/backend/test_ops.py::TestOps.test_padded_conv3d	float32	CPU, RTX	Tensor.conv2d	tests/run_fixtures.mojo:spatial_rank	oracle-pass	blocked	padded 3D output and two gradients, asymmetric strided 1D output and mixed second derivative
+spatial_pooling	behavior	12	Tensor.avg_pool2d	test/backend/test_ops.py::TestOps.test_avg_pool2d_ceil_mode_include_pad_output_size_reduce_by_one	float32 values, int32 indices	CPU, RTX	Tensor.avg_pool2d + Tensor.max_pool2d + Tensor.max_pool2d_with_indices	tests/run_fixtures.mojo:spatial_pooling	oracle-pass	blocked	ceil boundaries, count inclusion, max ties and indices, dilation, all-padding windows and seeded adjoints
+spatial_unpool	behavior	12	Tensor.max_unpool2d	test/backend/test_ops.py::TestOps.test_max_unpool2d	float32 values, int32 indices	CPU, RTX	Tensor.max_unpool2d	tests/run_fixtures.mojo:spatial_pooling	oracle-pass	blocked	duplicate argmax indices sum, inferred and explicit output sizes, seeded value adjoint
+spatial_interpolation	behavior	12	Tensor.interpolate	test/backend/test_ops.py::TestOps.test_interpolate_bilinear_corners_aligned	float32	CPU, RTX	Tensor.interpolate	tests/run_fixtures.mojo:spatial_interpolation	oracle-pass	blocked	linear with and without corner alignment, both nearest modes, seeded adjoints, singleton and empty outputs
 random_streams	behavior	11	Tensor.rand	test/backend/test_randomness.py::TestRandomness.test_threefry_against_reference_full	float16, bfloat16, float32, float64	CPU, RTX	RNG.rand + RNG.rand_like + RNG.manual_seed	tests/run_fixtures.mojo:random_streams	oracle-pass	blocked	exact FP16/BF16/FP32/FP64 values; mixed-word counters and carry, scalar and empty shapes, reseeding and two device streams
 random_initializers	behavior	11	Tensor.kaiming_uniform	test/unit/test_randomness.py::TestRandomness.test_kaiming_uniform	float16, float32, int32	CPU, RTX	RNG.uniform + RNG.normal + RNG.randn + RNG.randn_like + RNG.randint + RNG.randperm + RNG.scaled_uniform + RNG.glorot_uniform + RNG.kaiming_uniform + RNG.kaiming_normal	tests/run_fixtures.mojo:random_initializers	oracle-pass	blocked	FP32 uniform, scaled, Glorot and Kaiming initialization; half and FP32 normals; exact integers and permutations
 random_sampling	behavior	11	Tensor.multinomial	test/unit/test_randomness.py::TestRandomness.test_multinomial	float32 weights, int32 indices	CPU, RTX	RNG.multinomial	tests/run_fixtures.mojo:random_sampling	oracle-pass	blocked	exact sampled indices with and without replacement, zero weights, batched view and advancing stream

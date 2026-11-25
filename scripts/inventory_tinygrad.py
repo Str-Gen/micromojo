@@ -114,6 +114,9 @@ BASELINE_ENTRY_POINTS = {
     "__mul__": "Tensor.__mul__", "__matmul__": "Tensor.__matmul__", "add": "Tensor.__add__",
     "sub": "Tensor.__sub__", "mul": "Tensor.__mul__", "dot": "Tensor.dot", "matmul": "Tensor.matmul",
     "einsum": "Tensor.einsum", "qr": "Tensor.qr", "svd": "Tensor.svd",
+    "conv2d": "Tensor.conv2d", "conv_transpose2d": "Tensor.conv_transpose2d",
+    "avg_pool2d": "Tensor.avg_pool2d", "max_pool2d": "Tensor.max_pool2d + Tensor.max_pool2d_with_indices",
+    "max_unpool2d": "Tensor.max_unpool2d", "interpolate": "Tensor.interpolate",
     "shape": "Tensor.shape", "item": "Tensor.item", "tolist": "Tensor.values", "relu": "Tensor.relu",
     "mean": "Tensor.mean", "sum": "Tensor.sum", "reshape": "Tensor.reshape", "backward": "Tensor.backward",
     "__getitem__": "Tensor.slice + Tensor.select + Tensor.unsqueeze + Tensor.index",
@@ -168,6 +171,25 @@ MODULES = {
 # Scoped contracts where a partial implementation or a gap is already known.
 # Named differential fixtures and native assertion-only coverage are identified below.
 BEHAVIORS = [
+    ("spatial_convolution", 12, "Tensor.conv2d", "backend/test_ops::TestOps.test_grouped_conv2d",
+     "Tensor.conv2d", "tests/run_fixtures.mojo:spatial_convolution", "oracle-pass", "blocked",
+     "grouped and dilated correlation of a reversed view, asymmetric pad and crop, input/weight/bias adjoints and group error"),
+    ("spatial_transposed", 12, "Tensor.conv_transpose2d", "backend/test_ops::TestOps.test_output_padded_conv_transpose2d",
+     "Tensor.conv_transpose2d", "tests/run_fixtures.mojo:spatial_transposed", "oracle-pass", "blocked",
+     "grouped transposed correlation with dilation, anisotropic stride, asymmetric and output padding and seeded adjoints"),
+    ("spatial_rank", 12, "Tensor.conv2d", "backend/test_ops::TestOps.test_padded_conv3d",
+     "Tensor.conv2d", "tests/run_fixtures.mojo:spatial_rank", "oracle-pass", "blocked",
+     "padded 3D output and two gradients, asymmetric strided 1D output and mixed second derivative"),
+    ("spatial_pooling", 12, "Tensor.avg_pool2d", "backend/test_ops::TestOps.test_avg_pool2d_ceil_mode_include_pad_output_size_reduce_by_one",
+     "Tensor.avg_pool2d + Tensor.max_pool2d + Tensor.max_pool2d_with_indices",
+     "tests/run_fixtures.mojo:spatial_pooling", "oracle-pass", "blocked",
+     "ceil boundaries, count inclusion, max ties and indices, dilation, all-padding windows and seeded adjoints"),
+    ("spatial_unpool", 12, "Tensor.max_unpool2d", "backend/test_ops::TestOps.test_max_unpool2d",
+     "Tensor.max_unpool2d", "tests/run_fixtures.mojo:spatial_pooling", "oracle-pass", "blocked",
+     "duplicate argmax indices sum, inferred and explicit output sizes, seeded value adjoint"),
+    ("spatial_interpolation", 12, "Tensor.interpolate", "backend/test_ops::TestOps.test_interpolate_bilinear_corners_aligned",
+     "Tensor.interpolate", "tests/run_fixtures.mojo:spatial_interpolation", "oracle-pass", "blocked",
+     "linear with and without corner alignment, both nearest modes, seeded adjoints, singleton and empty outputs"),
     ("random_streams", 11, "Tensor.rand", "backend/test_randomness::TestRandomness.test_threefry_against_reference_full",
      "RNG.rand + RNG.rand_like + RNG.manual_seed", "tests/run_fixtures.mojo:random_streams", "oracle-pass", "blocked",
      "exact FP16/BF16/FP32/FP64 values; mixed-word counters and carry, scalar and empty shapes, reseeding and two device streams"),
@@ -273,7 +295,9 @@ BEHAVIORS = [
      "Tensor.__mul__ + Tensor.reshape + Tensor.backward", "tests/test_training.mojo:test_broadcast",
      "native-pass", "blocked", "broadcast and reduce gradients, including repeated backward"),
 ]
-RANDOM_DTYPES = {
+BEHAVIOR_DTYPES = {
+    "spatial_pooling": "float32 values, int32 indices",
+    "spatial_unpool": "float32 values, int32 indices",
     "random_streams": "float16, bfloat16, float32, float64",
     "random_initializers": "float16, float32, int32",
     "random_sampling": "float32 weights, int32 indices",
@@ -493,7 +517,7 @@ def inventory(upstream):
                "-", "-", "open", "open", f"{dtype.bitsize}-bit scalar")
 
     for case, target, symbol, test, mojo, local, cpu, rtx, contract in BEHAVIORS:
-        scope = RANDOM_DTYPES.get(case, "float32")
+        scope = BEHAVIOR_DTYPES.get(case, "float32")
         yield (case, "behavior", target, symbol, test_ids(upstream, test), scope, "CPU, RTX", mojo, local, cpu, rtx, contract)
 
     yield ("typed_movement", "behavior", 5, "Tensor.permute", test_ids(upstream, "backend/test_ops::TestOps.test_permute"),

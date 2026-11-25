@@ -970,6 +970,145 @@ def random_distributions(fixture: Fixture) raises:
     )
 
 
+def spatial_convolution(fixture: Fixture) raises:
+    var x = fixture.tensor("x", tracked=True)
+    var w = fixture.tensor("weight", tracked=True)
+    var bias = fixture.tensor("bias", tracked=True)
+    var view = x.slice([Slice(), Slice(), Slice(), Slice(step=-1)])
+    var output = view.conv2d(
+        w,
+        bias.copy(),
+        groups=2,
+        stride=[2, 1],
+        dilation=[2, 2],
+        padding=[2, -1, 1, 0],
+    )
+    var seed = fixture.tensor("seed")
+    output.backward(seed)
+    fixture.emit("output", output)
+    fixture.emit_gradient("dx", x)
+    fixture.emit_gradient("dw", w)
+    fixture.emit_gradient("db", bias)
+    var before = output.gradient([x.copy(), w.copy()], seed)
+    x.detach().set_element(2, 29)
+    w.detach().set_element(0, -31)
+    var after = output.gradient([x.copy(), w.copy()], seed)
+    assert_equal(after[0].values(), before[0].values())
+    assert_equal(after[1].values(), before[1].values())
+    with assert_raises():
+        _ = x.conv2d(w, groups=3)
+    fixture.emit_string("bad_groups", "error")
+
+
+def spatial_transposed(fixture: Fixture) raises:
+    var x = fixture.tensor("x", tracked=True)
+    var w = fixture.tensor("weight", tracked=True)
+    var bias = fixture.tensor("bias", tracked=True)
+    var output = x.conv_transpose2d(
+        w,
+        bias.copy(),
+        groups=2,
+        stride=[2, 3],
+        dilation=[2, 1],
+        padding=[1, 2, 0, 1],
+        output_padding=[1, 2],
+    )
+    output.backward(fixture.tensor("seed"))
+    fixture.emit("output", output)
+    fixture.emit_gradient("dx", x)
+    fixture.emit_gradient("dw", w)
+    fixture.emit_gradient("db", bias)
+
+
+def spatial_rank(fixture: Fixture) raises:
+    var x = fixture.tensor("x", tracked=True)
+    var w = fixture.tensor("weight", tracked=True)
+    var volume = x.conv2d(w, padding=[0, 1, 0])
+    volume.backward(fixture.tensor("seed"))
+    fixture.emit("volume", volume)
+    fixture.emit_gradient("dx", x)
+    fixture.emit_gradient("dw", w)
+    var line = fixture.tensor("line", tracked=True)
+    var filter = fixture.tensor("filter", tracked=True)
+    var one_d = line.conv2d(filter, stride=[2], padding=[1, 0])
+    var first = one_d.sum().gradient([filter.copy()])
+    var mixed = first[0].sum().gradient([line.copy()])
+    fixture.emit("line", one_d)
+    fixture.emit("mixed", mixed[0])
+
+
+def spatial_pooling(fixture: Fixture) raises:
+    var x = fixture.tensor("x", tracked=True)
+    var seed = fixture.tensor("seed")
+    var pooled = x.max_pool2d_with_indices(
+        [2, 3], stride=[2], padding=[1, 0, 0, 0], ceil_mode=True
+    )
+    ref maximum = pooled[0]
+    ref indices = pooled[1]
+    fixture.emit("maximum", maximum)
+    fixture.emit("indices", indices)
+    fixture.emit("dmaximum", maximum.gradient([x.copy()], seed)[0])
+    for include in [True, False]:
+        var name = String("include" if include else "exclude")
+        var mean = x.avg_pool2d(
+            [2, 3],
+            stride=[2],
+            padding=[1, 0, 0, 0],
+            ceil_mode=True,
+            count_include_pad=include,
+        )
+        fixture.emit(name, mean)
+        fixture.emit("d" + name, mean.gradient([x.copy()], seed)[0])
+    var unpool = maximum.max_unpool2d(indices, output_size=x.shape())
+    fixture.emit("unpool", unpool)
+    fixture.emit("dunpool", unpool.gradient([maximum.copy()], x.detach())[0])
+    fixture.emit("unpool_inferred", maximum.max_unpool2d(indices))
+    fixture.emit(
+        "dilated",
+        x.max_pool2d(
+            [2, 2],
+            stride=[2],
+            dilation=[2],
+            padding=[0, 3, 0, 1],
+            ceil_mode=True,
+        ),
+    )
+    var edge = fixture.tensor("edge")
+    var all_pad = edge.max_pool2d_with_indices([1], padding=[2])
+    fixture.emit("all_pad", all_pad[0])
+    fixture.emit("all_pad_idx", all_pad[1])
+    fixture.emit(
+        "empty_count",
+        edge.avg_pool2d([1], padding=[2], count_include_pad=False),
+    )
+    fixture.emit("partial", edge.avg_pool2d([3], stride=[2], ceil_mode=True))
+    with assert_raises():
+        _ = edge.max_pool2d([3])
+    fixture.emit_string("oversize", "error")
+
+
+def spatial_interpolation(fixture: Fixture) raises:
+    var x = fixture.tensor("x", tracked=True)
+    var view = x.permute([0, 2, 1])
+    var seed = fixture.tensor("seed")
+    for mode in ["linear", "nearest", "nearest-exact"]:
+        var value = view.interpolate([3, 5], mode)
+        fixture.emit(mode, value)
+        fixture.emit("d" + mode, value.gradient([x.copy()], seed)[0])
+    var corners = view.interpolate([3, 5], align_corners=True)
+    fixture.emit("corners", corners)
+    fixture.emit("dcorners", corners.gradient([x.copy()], seed)[0])
+    fixture.emit("single", view.interpolate([1]))
+    fixture.emit("singleton_corner", view.interpolate([1], align_corners=True))
+    fixture.emit("empty", view.interpolate([0]))
+    with assert_raises():
+        _ = x.interpolate([2], "cubic")
+    with assert_raises():
+        _ = x.interpolate([2], "nearest", align_corners=True)
+    fixture.emit_string("bad_mode", "error")
+    fixture.emit_string("bad_align", "error")
+
+
 def main() raises:
     var args = argv()
     if len(args) < 4:
@@ -986,6 +1125,16 @@ def main() raises:
     for index in range(3, len(args)):
         fixture.name = String(args[index])
         match fixture.name:
+            case "spatial_convolution":
+                spatial_convolution(fixture)
+            case "spatial_transposed":
+                spatial_transposed(fixture)
+            case "spatial_rank":
+                spatial_rank(fixture)
+            case "spatial_pooling":
+                spatial_pooling(fixture)
+            case "spatial_interpolation":
+                spatial_interpolation(fixture)
             case "layer_relu_backward":
                 layer_relu_backward(fixture)
             case "train_sgd":

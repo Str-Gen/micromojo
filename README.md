@@ -52,6 +52,24 @@ For a nonscalar result, pass a same-shape, same-device seed to `backward(seed)`.
 
 `Tensor.einsum(formula, operands)` accepts a list of FP32 tensors. It supports repeated labels for diagonals, ellipses for batch axes, and explicit or inferred output order. Matrix products and einsum support seeded backward through logical views. `qr()` returns full `(Q, R)`. `svd(full_matrices=False)` returns reduced `(U, S, Vt)`, and full factors are the default. QR and SVD require untracked finite FP32 input and compute on the host. GPU factors are copied back to the input device.
 
+## Spatial operations
+
+FP32 `conv2d` and `conv_transpose2d` operate on tensors shaped `[batch, channels, spatial...]`. The weights use `[out_channels, in_channels / groups, kernel...]` for convolution and `[in_channels, out_channels / groups, kernel...]` for transposed convolution. Spatial options take a one-element list for a uniform value or one element per axis. Explicit 2D padding uses `[left, right, top, bottom]`, and negative padding crops.
+
+```mojo
+from mojograd import Tensor
+
+def main() raises:
+    var x = Tensor([1, 2, 3, 4, 5, 6], [1, 1, 2, 3], requires_grad=True)
+    var weight = Tensor([1, -1], [1, 1, 1, 2], requires_grad=True)
+    var output = x.conv2d(weight, padding=[1, 0, 0, 0])
+    output.sum().backward()
+    print(output.values())  # [-1.0, -1.0, -1.0, -4.0, -1.0, -1.0]
+    print(weight.grad())    # [12.0, 21.0]
+```
+
+Pooling operates over the trailing axes specified by the kernel. Stride defaults to the kernel size. Average pooling supports `ceil_mode` and `count_include_pad`. `max_pool2d_with_indices()` returns values and flattened INT32 spatial indices for `max_unpool2d()`. `interpolate(size)` resizes the trailing axes using linear, `nearest`, or `nearest-exact` sampling. Linear interpolation supports `align_corners`. These operations compose with seeded backward.
+
 ## Reductions and scans
 
 `Tensor` provides `sum`, `prod`, `mean`, `min`, `max`, `variance`, `std`, and `logsumexp`. Pass one axis, use `axes=[...]` for multiple axes, or omit axes to reduce the whole tensor. Negative axes count from the end. With `keepdim=True`, reduced dimensions have length one. Call `backward(gradient)` to seed a tracked output with a tensor of the same shape and placement.

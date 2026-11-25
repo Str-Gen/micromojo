@@ -725,7 +725,88 @@ def random_distributions(_):
     }
 
 
+def spatial_convolution(tensor):
+    x, w, bias = (tensor(name).realize() for name in ("x", "weight", "bias"))
+    out = x[..., ::-1].conv2d(w, bias, groups=2, stride=(2, 1),
+                               dilation=(2, 2), padding=(2, -1, 1, 0))
+    dx, dw, db = out.gradient(x, w, bias, gradient=tensor("seed"))
+    expected_error(lambda: x.conv2d(w, groups=3), AssertionError)
+    return {name: tensor_result(value) for name, value in
+            dict(output=out, dx=dx, dw=dw, db=db).items()} | {"bad_groups": "error"}
+
+
+def spatial_transposed(tensor):
+    x, w, bias = (tensor(name) for name in ("x", "weight", "bias"))
+    out = x.conv_transpose2d(w, bias, groups=2, stride=(2, 3), dilation=(2, 1),
+                             padding=(1, 2, 0, 1), output_padding=(1, 2))
+    dx, dw, db = out.gradient(x, w, bias, gradient=tensor("seed"))
+    return {name: tensor_result(value) for name, value in
+            dict(output=out, dx=dx, dw=dw, db=db).items()}
+
+
+def spatial_rank(tensor):
+    x, w = tensor("x"), tensor("weight")
+    out = x.conv2d(w, padding=(0, 1, 0))
+    dx, dw = out.gradient(x, w, gradient=tensor("seed"))
+    line, filt = tensor("line"), tensor("filter")
+    one_d = line.conv2d(filt, stride=2, padding=(1, 0))
+    mixed = one_d.sum().gradient(filt)[0].sum().gradient(line)[0]
+    return {name: typed_tensor_result(value) for name, value in
+            dict(volume=out, dx=dx, dw=dw, line=one_d, mixed=mixed).items()}
+
+
+def spatial_pooling(tensor):
+    x = tensor("x")
+    opts = dict(stride=(2, 2), padding=(1, 0, 0, 0), ceil_mode=True)
+    maximum, indices = x.max_pool2d((2, 3), return_indices=True, **opts)
+    outputs = dict(maximum=maximum, indices=indices)
+    outputs["dmaximum"] = maximum.gradient(x, gradient=tensor("seed"))[0]
+    for name, include in (("include", True), ("exclude", False)):
+        mean = x.avg_pool2d((2, 3), count_include_pad=include, **opts)
+        outputs[name] = mean
+        outputs["d" + name] = mean.gradient(x, gradient=tensor("seed"))[0]
+    outputs["unpool"] = maximum.max_unpool2d(indices, output_size=x.shape)
+    outputs["dunpool"] = outputs["unpool"].gradient(maximum, gradient=tensor("x"))[0]
+    outputs["unpool_inferred"] = maximum.max_unpool2d(indices)
+    outputs["dilated"] = x.max_pool2d((2, 2), stride=(2, 2), dilation=(2, 2),
+                                      padding=(0, 3, 0, 1), ceil_mode=True)
+    edge = tensor("edge")
+    outputs["all_pad"], outputs["all_pad_idx"] = edge.max_pool2d((1,), padding=2, return_indices=True)
+    outputs["empty_count"] = edge.avg_pool2d((1,), padding=2, count_include_pad=False)
+    outputs["partial"] = edge.avg_pool2d((3,), stride=2, ceil_mode=True)
+    results = {name: typed_tensor_result(value) for name, value in outputs.items()}
+    expected_error(lambda: edge.max_pool2d((3,)), AssertionError)
+    results["oversize"] = "error"
+    return results
+
+
+def spatial_interpolation(tensor):
+    x = tensor("x")
+    view = x.transpose(-1, -2)
+    outputs = {}
+    for mode in ("linear", "nearest", "nearest-exact"):
+        value = view.interpolate((3, 5), mode=mode)
+        outputs[mode] = value
+        outputs["d" + mode] = value.gradient(x, gradient=tensor("seed"))[0]
+    corners = view.interpolate((3, 5), align_corners=True)
+    outputs["corners"] = corners
+    outputs["dcorners"] = corners.gradient(x, gradient=tensor("seed"))[0]
+    outputs["single"] = view.interpolate((1,))
+    outputs["singleton_corner"] = view.interpolate((1,), align_corners=True)
+    outputs["empty"] = view.interpolate((0,))
+    results = {name: typed_tensor_result(value) for name, value in outputs.items()}
+    expected_error(lambda: x.interpolate((2,), mode="cubic"), AssertionError)
+    expected_error(lambda: x.interpolate((2,), mode="nearest", align_corners=True), AssertionError)
+    return results | {"bad_mode": "error", "bad_align": "error"}
+
+
 REFERENCE_CASES = {
+    "spatial_convolution": spatial_convolution,
+    "spatial_transposed": spatial_transposed,
+    "spatial_rank": spatial_rank,
+    "spatial_pooling": spatial_pooling,
+    "spatial_interpolation": spatial_interpolation,
+
     "random_streams": random_streams,
     "random_initializers": random_initializers,
     "random_sampling": random_sampling,
@@ -780,6 +861,8 @@ AUTOGRAD_CASES = ("stored_parameter", "gradient_seeds", "gradient_repeated", "gr
                   "detach_assign", "tied_parameter")
 RANDOM_CASES = ("random_streams", "random_initializers", "random_sampling", "random_dropout",
                 "random_distributions")
+SPATIAL_CASES = ("spatial_convolution", "spatial_transposed", "spatial_rank",
+                 "spatial_pooling", "spatial_interpolation")
 OPEN_CASES = ()
 TENSOR_FIELDS = {"shape", "dtype", "device", "values"}
 
@@ -1083,6 +1166,12 @@ def compare_keys(actual, expected, path):
 def fp32_tolerance(case, field):
     # Preserve the training example tolerances. The other fixtures use simple
     # FP32 arithmetic and allow small differences in backend rounding.
+    if case in ("spatial_convolution", "spatial_transposed", "spatial_rank"):
+        return 0, 0  # Small binary fractions and integers throughout.
+    if case == "spatial_pooling":
+        return 2e-6, 2e-7  # Fractional divisors and overlapping adjoints.
+    if case == "spatial_interpolation":
+        return (2e-6, 5e-7) if "nearest" not in field else (0, 0)
     if case in ("random_streams", "random_sampling"):
         return 0, 0
     if case == "random_initializers":
@@ -1157,10 +1246,9 @@ def compare_tensor(case, field, actual, expected, device, *, factor=False):
             if type(value) not in (int, float) or not math.isfinite(value):
                 raise Mismatch(path_at_index, f"expected a finite factor value, got {value!r}")
             continue
-        if case == "elementwise" or case in REDUCTION_CASES:
-            if isinstance(reference, str):
-                compare_exact(value, reference, path_at_index)
-                continue
+        if case in ("elementwise", *REDUCTION_CASES, *SPATIAL_CASES) and isinstance(reference, str):
+            compare_exact(value, reference, path_at_index)
+            continue
         if case == "elementwise":
             if reference == 0 and value == 0 and math.copysign(1, value) != math.copysign(1, reference):
                 raise Mismatch(path_at_index, f"got {value!r}, expected {reference!r}")
@@ -1355,6 +1443,18 @@ def check_negative_controls(actual, expected, passed):
         require_rejection("biased uniform", "random_distributions.uniform.mean",
                           lambda: check_distribution("uniform", biased_uniform))
 
+    if "spatial_pooling" in passed:
+        wrong_divisor = actual["spatial_pooling"] | {"exclude": actual["spatial_pooling"]["include"]}
+        require_rejection("pooling divisor", "spatial_pooling.exclude.values[0]", lambda: compare_case(
+            "spatial_pooling", wrong_divisor, expected["spatial_pooling"], "CPU"))
+
+    if "spatial_transposed" in passed:
+        wrong_weight_gradient = deepcopy(actual["spatial_transposed"])
+        wrong_weight_gradient["dw"]["values"][0] += 1
+        require_rejection("transposed convolution gradient", "spatial_transposed.dw.values[0]",
+                          lambda: compare_case("spatial_transposed", wrong_weight_gradient,
+                                               expected["spatial_transposed"], "CPU"))
+
     layer_actual, layer_expected = actual["layer_relu_backward"], expected["layer_relu_backward"]
     wrong_dtype = deepcopy(layer_actual)
     wrong_dtype["loss"]["dtype"] = "float64"
@@ -1369,7 +1469,7 @@ def check_negative_controls(actual, expected, passed):
 
 def check_backend(inputs, backend, *, include_open):
     cases = (BASELINE[backend] + STORAGE_CASES + MOVEMENT_CASES + ("elementwise_backward",)
-             + REDUCTION_CASES + INDEX_CASES + LINALG_CASES + AUTOGRAD_CASES + RANDOM_CASES
+             + REDUCTION_CASES + INDEX_CASES + LINALG_CASES + AUTOGRAD_CASES + RANDOM_CASES + SPATIAL_CASES
              + (OPEN_CASES if include_open else ()))
     actual = run_mojo(backend, cases)
     expected = {name: reference_case(inputs, name) for name in cases}
