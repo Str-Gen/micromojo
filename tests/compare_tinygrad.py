@@ -27,6 +27,8 @@ from tinygrad.helpers import Context, Target, cpu_profile
 from tinygrad.renderer.ptx import PTXRenderer
 from tinygrad.uop.ops import AxisType, KernelInfo
 
+from replay_support import check_gpu_placement
+
 ROOT = Path(__file__).resolve().parents[1]
 INPUTS = ROOT / "tests/fixtures/tinygrad.tsv"
 
@@ -823,7 +825,7 @@ def svd(tensor):
     return output
 
 
-def random_streams(_):
+def random_streams(_, *, float64=True):
     Tensor.manual_seed(1337)
     output = {
         "first": typed_tensor_result(Tensor.rand(20)),
@@ -833,7 +835,7 @@ def random_streams(_):
     output["reseeded"] = typed_tensor_result(Tensor.rand(20))
     output["empty"] = typed_tensor_result(Tensor.rand(2, 0, 3))
     output["scalar"] = typed_tensor_result(Tensor.rand())
-    for name in ("float16", "bfloat16", "float64"):
+    for name in (("float16", "bfloat16", "float64") if float64 else ("float16", "bfloat16")):
         output[name] = typed_tensor_result(Tensor.rand(3, dtype=name))
     base = Tensor.ones(3, 2).permute(1, 0)
     output["like"] = typed_tensor_result(base.rand_like())
@@ -1791,12 +1793,34 @@ def record_evidence(rows, backend, case, expected, status, detail="-"):
         rows.append((backend, case, dtype, count, status, detail))
 
 
-def check_dtype_matrix(backend, accelerator, runner, evidence):
+def scope_metal(expected, evidence):
+    """Exclude only records that require FP64 storage, including casts out of it."""
+    no_float64 = {
+        "tensor_creation": {"singleton"},
+        "random_streams": {"float64"},
+        "elementwise": {"float_pow", "double_log"},
+        "dtype_matrix": {field for field in expected.get("dtype_matrix", ())
+                         if "_promote_" not in field and "float64" in field},
+    }
+    scoped = {}
+    for case, fields in expected.items():
+        omitted = no_float64.get(case, set())
+        scoped[case] = {name: value for name, value in fields.items() if name not in omitted}
+        for name in sorted(omitted):
+            record_evidence(evidence, "gpu", case, {name: fields[name]}, "not-applicable",
+                            f"Metal excludes FP64 storage ({name})")
+    if "random_streams" in scoped:
+        # An unsupported draw cannot advance the stream used by rand_like.
+        scoped["random_streams"] = random_streams(None, float64=False)
+    return scoped
+
+
+def check_dtype_matrix(backend, accelerator, runner, evidence, api=None):
     name = "dtype_matrix"
     expected = {name: dtype_matrix(), "elementwise": elementwise()}
     failed, actual = check_cases(
         [*mojo_command("tests/run_dtype_matrix.mojo", accelerator, runner), backend],
-        backend, expected, evidence,
+        backend, expected, evidence, api,
     )
     if backend == "cpu" and not failed:
         check_elementwise_controls(actual["elementwise"], expected["elementwise"])
@@ -2215,12 +2239,15 @@ def check_negative_controls(actual, expected, passed):
         "layer_relu_backward", wrong_gradient, layer_expected, "CPU"))
 
 
-def check_cases(command, backend, expected, evidence):
+def check_cases(command, backend, expected, evidence, api):
     device = "CPU" if backend == "cpu" else "GPU"
+    if backend == "gpu" and api == "metal":
+        expected = scope_metal(expected, evidence)
     try:
         result = subprocess.run(command, cwd=ROOT, text=True, capture_output=True, check=True)
         if result.stderr:
             print(result.stderr, end="", file=sys.stderr, flush=True)
+        check_gpu_placement(result.stdout, {"cpu": 0, "gpu": 1, "multi-gpu": 2}[backend], api)
         actual = parse_mojo(result.stdout, expected)
     except (OSError, subprocess.CalledProcessError, ValueError) as error:
         detail = str(error)
@@ -2250,7 +2277,7 @@ def check_cases(command, backend, expected, evidence):
     return failed, actual
 
 
-def check_backend(inputs, backend, *, include_open, accelerator, runner, evidence):
+def check_backend(inputs, backend, *, include_open, accelerator, runner, evidence, api=None):
     if backend == "multi-gpu":
         cases = MULTI_CASES
     else:
@@ -2261,7 +2288,7 @@ def check_backend(inputs, backend, *, include_open, accelerator, runner, evidenc
     expected = {name: reference_case(inputs, name) for name in cases}
     failed, actual = check_cases(
         [*mojo_command("tests/run_fixtures.mojo", accelerator, runner), str(INPUTS), backend, *cases],
-        backend, expected, evidence,
+        backend, expected, evidence, api,
     )
     if backend == "cpu" and not failed:
         check_negative_controls(actual, expected, set(cases))
@@ -2277,12 +2304,13 @@ def main():
     mode.add_argument("--reference-cases", action="store_true", help="emit named CPU oracle results as JSON")
     parser.add_argument("--include-open", action="store_true", help="also compare the open behavior cases")
     parser.add_argument("--target-accelerator", help="compile the GPU replay for this Mojo target")
+    parser.add_argument("--gpu-api", help="require this MAX API (metal enables the Metal dtype scope)")
     parser.add_argument("--fixture-runner", type=Path, help="use a prebuilt tests/run_fixtures.mojo executable")
     parser.add_argument("--dtype-runner", type=Path, help="use a prebuilt tests/run_dtype_matrix.mojo executable")
     parser.add_argument("--evidence", type=Path, help="write case and observed dtype results as TSV")
     args = parser.parse_args()
-    if args.target_accelerator and not (args.gpu or args.gpu_only or args.multi_gpu):
-        parser.error("--target-accelerator requires a GPU replay")
+    if (args.target_accelerator or args.gpu_api) and not (args.gpu or args.gpu_only or args.multi_gpu):
+        parser.error("--target-accelerator and --gpu-api require a GPU replay")
     if version("tinygrad") != "0.14.0":
         parser.exit(1, "the oracle requires tinygrad 0.14.0\n")
     evidence = []
@@ -2298,7 +2326,7 @@ def main():
             if args.multi_gpu:
                 return int(check_backend(inputs, "multi-gpu", include_open=False,
                                          accelerator=args.target_accelerator, runner=args.fixture_runner,
-                                         evidence=evidence))
+                                         evidence=evidence, api=args.gpu_api))
             failed = False
             if not args.gpu_only:
                 failed = check_backend(inputs, "cpu", include_open=args.include_open,
@@ -2307,8 +2335,8 @@ def main():
             if args.gpu or args.gpu_only:
                 failed |= check_backend(inputs, "gpu", include_open=args.include_open,
                                         accelerator=args.target_accelerator, runner=args.fixture_runner,
-                                        evidence=evidence)
-                failed |= check_dtype_matrix("gpu", args.target_accelerator, args.dtype_runner, evidence)
+                                        evidence=evidence, api=args.gpu_api)
+                failed |= check_dtype_matrix("gpu", args.target_accelerator, args.dtype_runner, evidence, args.gpu_api)
     except (subprocess.CalledProcessError, Mismatch, ValueError) as error:
         parser.exit(1, f"{error}\n")
     finally:

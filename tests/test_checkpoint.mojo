@@ -1,5 +1,6 @@
 from std.sys import argv
 from std.testing import assert_equal, assert_raises, assert_true
+from replay_support import supports_float64
 
 from mojograd import (
     AdamW,
@@ -56,7 +57,11 @@ def exchange(directory: String, device: Optional[GPU]) raises:
     _copy_entry[.float16](source, target, "F16", device)
     _copy_entry[.bfloat16](source, target, "BF16", device)
     _copy_entry[.float32](source, target, "F32", device)
-    _copy_entry[.float64](source, target, "F64", device)
+    if supports_float64(device):
+        _copy_entry[.float64](source, target, "F64", device)
+    else:
+        with assert_raises(contains="Metal does not support float64"):
+            _ = source.load[.float64]("F64", device=device)
     _copy_entry[.float32](source, target, 'key"\\\n☃😃', device)
     _copy_entry[.int32](source, target, "", device)
     _copy_entry[.float32](source, target, "scalar", device)
@@ -294,6 +299,8 @@ def main() raises:
         device = GPU()
     elif args[2] != "cpu":
         raise Error("expected cpu or gpu")
+    if case .Some(gpu) = device:
+        print(t"# MAX {gpu.api()} device {gpu.ordinal()}: {gpu.name()}")
     for name in [
         "short",
         "duplicate",

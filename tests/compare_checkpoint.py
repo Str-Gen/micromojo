@@ -17,6 +17,8 @@ from tinygrad import Tensor, dtypes, nn
 from tinygrad.helpers import Context
 from tinygrad.nn.state import get_state_dict, load_state_dict, safe_load, safe_save
 
+from replay_support import check_gpu_placement
+
 ROOT = Path(__file__).resolve().parents[1]
 WEIGHT = [[0.2, -0.3, 0.4], [0.1, 0.5, -0.25]]
 RNG_KEY = "rng.threefry.v1"
@@ -113,10 +115,12 @@ def archive_bytes(path):
     return metadata, entries
 
 
-def check_exchange(directory):
+def check_exchange(directory, *, metal):
     meta, expected = archive_bytes(directory / "upstream.safetensors")
     actual_meta, actual = archive_bytes(directory / "mojo.safetensors")
     expected["view"] = ("I32", [2, 2], struct.pack("<4i", 1, 4, 2, 5))
+    if metal:
+        del expected["F64"]
     assert actual_meta == meta
     assert actual == expected
     oracle = safe_load(directory / "mojo.safetensors")
@@ -127,6 +131,7 @@ def check_exchange(directory):
         if raw:
             assert bytes(tensor.flatten().bitcast(dtypes.uint8).tolist()) == raw, key
     assert not list(directory.glob(".mojograd-save.*")), "temporary checkpoint leaked"
+    return len({tag for tag, _, _ in expected.values()})
 
 
 def make_reference(lr):
@@ -224,10 +229,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpu", action="store_true")
     parser.add_argument("--target-accelerator", help="Mojo target for GPU replay (default sm_120)")
+    parser.add_argument("--gpu-api", help="require this MAX API (metal enables the Metal dtype scope)")
     parser.add_argument("--runner", type=Path, help="use a compiled tests/test_checkpoint.mojo executable")
     args = parser.parse_args()
     if args.target_accelerator and (not args.gpu or args.runner):
         parser.error("--target-accelerator requires --gpu and is incompatible with --runner")
+    if args.gpu_api and not args.gpu:
+        parser.error("--gpu-api requires --gpu")
     assert version("tinygrad") == "0.14.0", "requires the tinygrad 0.14.0 oracle"
     backend = "gpu" if args.gpu else "cpu"
     with TemporaryDirectory(prefix="mojograd-checkpoint-") as temporary, Context(DEV="CPU"):
@@ -238,11 +246,17 @@ def main():
         command = [str(args.runner.resolve())] if args.runner else [
             "pixi", "run", "--locked", "mojo", "run", "-I", ".", *target, "tests/test_checkpoint.mojo"
         ]
-        subprocess.run([*command, temporary, backend], cwd=ROOT, check=True)
-        check_exchange(directory)
+        # Keep build and runtime diagnostics on stderr, including initialization failures.
+        result = subprocess.run([*command, temporary, backend], cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True)
+        print(result.stdout, end="", flush=True)
+        check_gpu_placement(result.stdout, int(args.gpu), args.gpu_api)
+        metal = args.gpu_api == "metal"
+        dtypes_exchanged = check_exchange(directory, metal=metal)
         raw = archive_bytes(directory / "uninterrupted.safetensors")
         assert raw == archive_bytes(directory / "resumed.safetensors")
-        print(f"{backend.upper()} PASS bidirectional safetensors (13 dtypes), tagged state and raw file views")
+        print(f"{backend.upper()} PASS bidirectional safetensors ({dtypes_exchanged} dtypes), tagged state and raw file views")
+        if metal:
+            print("METAL PASS FP64 safetensors placement rejected")
         print(f"{backend.upper()} PASS exact training resume ({len(raw[1])} tensors)")
         if not args.gpu:
             size = check_result(directory / "exchanged.safetensors", expected)

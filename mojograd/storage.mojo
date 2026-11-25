@@ -139,6 +139,12 @@ struct _Buffer[dtype: DType](Copyable):
     var device: Optional[GPU]
     var _allocation: ArcPointer[_Allocation[Self.dtype]]
 
+    @staticmethod
+    def _check_gpu_dtype(on_gpu: Bool) raises:
+        comptime if not Self._gpu_supported:
+            if on_gpu:
+                raise Error("Metal does not support float64 GPU tensors")
+
     def __init__(out self, var data: List[Scalar[Self.dtype]]):
         self.size = len(data)
         self.device = None
@@ -147,8 +153,7 @@ struct _Buffer[dtype: DType](Copyable):
         )
 
     def __init__(out self, device: GPU, size: Int) raises:
-        comptime if not Self._gpu_supported:
-            raise Error("Metal does not support float64 GPU tensors")
+        Self._check_gpu_dtype(True)
         if size < 0:
             raise Error("buffer size must be nonnegative")
         comptime element_bytes = size_of[Scalar[Self.dtype]]()

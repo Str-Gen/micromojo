@@ -1,7 +1,15 @@
 from std.sys import argv
 from std.testing import assert_equal, assert_false, assert_raises, assert_true
 
-from mojograd import DiskTensor, DeferredTensor, GPU, Slice, Tensor, TypedTensor
+from mojograd import (
+    DiskTensor,
+    DeferredTensor,
+    GPU,
+    RNG,
+    Slice,
+    Tensor,
+    TypedTensor,
+)
 from mojograd import inspect_schedule
 
 
@@ -124,6 +132,25 @@ def float64_contract(device: Optional[GPU]) raises:
                 _ = reverse_view.to(gpu.copy())
             with assert_raises(contains="Metal does not support float64"):
                 _ = TypedTensor[.float64]([], [0], device=gpu.copy())
+            var narrow = TypedTensor[.float32].scalar(0, device=gpu.copy())
+            with assert_raises(contains="Metal does not support float64"):
+                _ = narrow.cast[.float64]()
+            var bits = TypedTensor[.uint64].scalar(0, device=gpu.copy())
+            with assert_raises(contains="Metal does not support float64"):
+                _ = bits.bitcast[.float64]()
+            var rng = RNG(1337)
+            var control = RNG(1337)
+            with assert_raises(contains="Metal does not support float64"):
+                _ = rng.rand[.float64]([3], device=gpu.copy())
+            assert_equal(rng.rand([3]).values(), control.rand([3]).values())
+            with assert_raises(contains="Metal does not support float64"):
+                _ = rng.randn[.float64]([0], device=gpu.copy())
+            with assert_raises(contains="Metal does not support float64"):
+                _ = rng.normal[.float64]([3], device=gpu.copy())
+            assert_equal(
+                rng.rand([3], device=gpu.copy()).values(),
+                control.rand([3], device=gpu.copy()).values(),
+            )
 
 
 def inspect_contract() raises:

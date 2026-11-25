@@ -5,7 +5,7 @@ from std.sys import size_of
 
 from .layout import _size
 from .reduction import _sort_line
-from .storage import GPU
+from .storage import GPU, _Buffer
 from .typed_tensor import TypedTensor
 
 
@@ -161,6 +161,7 @@ struct RNG:
             or dtype == .float32
             or dtype == .float64
         ), "rand requires a supported floating dtype"
+        _Buffer[dtype]._check_gpu_dtype(on_gpu)
         comptime if dtype == .float64:
             if count > Int.MAX // 2:
                 raise Error("random word count exceeds Int")
@@ -219,6 +220,7 @@ struct RNG:
             or dtype == .float32
             or dtype == .float64
         ), "normal requires a supported floating dtype"
+        _Buffer[dtype]._check_gpu_dtype(on_gpu)
         if count > Int.MAX // 2:
             raise Error("normal sample count exceeds Int")
         var draws = self._uniform_values[.float32](2 * count, on_gpu)

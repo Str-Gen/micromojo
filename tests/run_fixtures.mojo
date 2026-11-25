@@ -3,6 +3,7 @@
 from std.sys import argv
 from std.math import inf, isnan, nan
 from std.testing import assert_equal, assert_false, assert_raises, assert_true
+from replay_support import supports_float64
 
 from mojograd import Adam, AdamW, GPU, LAMB, LARS, Muon, OptimizerGroup, RNG
 from mojograd import (
@@ -524,10 +525,11 @@ def tensor_creation(fixture: Fixture) raises:
     fixture.emit(
         "empty", TypedTensor[.float32].linspace(1, 9, 0, device=device)
     )
-    fixture.emit(
-        "singleton",
-        TypedTensor[.float64].linspace(1.0000000001, 9, 1, device=device),
-    )
+    if supports_float64(device):
+        fixture.emit(
+            "singleton",
+            TypedTensor[.float64].linspace(1.0000000001, 9, 1, device=device),
+        )
     fixture.emit("square_eye", TypedTensor[.float32].eye(3, device=device))
     fixture.emit("wide_eye", TypedTensor[.bool].eye(2, 5, device=device))
     fixture.emit("tall_eye", TypedTensor[.int16].eye(3, 2, device=device))
@@ -1235,7 +1237,8 @@ def random_streams(fixture: Fixture) raises:
     fixture.emit("scalar", rng.rand([], device=device))
     fixture.emit("float16", rng.rand[.float16]([3], device=device))
     fixture.emit("bfloat16", rng.rand[.bfloat16]([3], device=device))
-    fixture.emit("float64", rng.rand[.float64]([3], device=device))
+    if supports_float64(device):
+        fixture.emit("float64", rng.rand[.float64]([3], device=device))
     var base = TypedTensor[.float32].ones([3, 2], device=device).permute([1, 0])
     fixture.emit("like", rng.rand_like(base))
 

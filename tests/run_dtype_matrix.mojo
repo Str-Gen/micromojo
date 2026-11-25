@@ -4,6 +4,7 @@ from std.math import inf, isnan, nan
 from std.sys import argv, size_of
 from std.testing import assert_equal, assert_raises
 from mojograd import GPU, Slice, Tensor, TypedTensor, promote_dtype
+from replay_support import supports_float64
 
 comptime _DTYPES = (
     DType.bool,
@@ -54,7 +55,7 @@ def emit[
     )
 
 
-def check_dtype[src: DType](device: Optional[GPU]) raises:
+def check_dtype[src: DType](device: Optional[GPU], float64: Bool) raises:
     var base: List[Scalar[src]] = [0, 1, 1, 0]
     var rhs: List[Scalar[src]] = [1, 0]
     comptime if src != DType.bool:
@@ -85,7 +86,13 @@ def check_dtype[src: DType](device: Optional[GPU]) raises:
     assert_equal(x.shares_storage(x.bitcast[src]()), True)
     comptime for index in range(len(_DTYPES)):
         comptime dst = _DTYPES[index]
-        emit(String(t"{src}_cast_{dst}"), x.cast[dst]())
+        if dst != DType.float64 or float64:
+            emit(String(t"{src}_cast_{dst}"), x.cast[dst]())
+
+
+def check_promotion[src: DType]():
+    comptime for index in range(len(_DTYPES)):
+        comptime dst = _DTYPES[index]
         comptime promoted = promote_dtype[src, dst]()
         print(t'dtype_matrix.{src}_promote_{dst}\t"{promoted}"')
 
@@ -203,8 +210,9 @@ def check_boundaries(device: Optional[GPU]) raises:
         _ = singleton.reshape([0])
     with assert_raises(contains="shape dimensions must be nonnegative"):
         _ = TypedTensor[.int16].zeros([0, -1], device=device)
-    with assert_raises(contains="integer conversion range"):
-        _ = TypedTensor[.float64].scalar(1e30, device=device).cast[.int64]()
+    if supports_float64(device):
+        with assert_raises(contains="integer conversion range"):
+            _ = TypedTensor[.float64].scalar(1e30, device=device).cast[.int64]()
 
     var view = Tensor.from_typed(
         TypedTensor[.float32]([0, 1, 2, 3], [4], device=device)
@@ -357,12 +365,13 @@ def check_elementwise(device: Optional[GPU]) raises:
     )
     var half = TypedTensor[.float16]([0.125, 1.5], [2, 1], device=device)
     var bf = TypedTensor[.bfloat16]([0.5, 2, 4], [3], device=device)
-    var double = TypedTensor[.float64]([0.25, 3, 9], [3], device=device)
     elementwise("half_sin", half.sin())
     elementwise("bf_exp", bf.exp())
     elementwise("mixed_float", half / bf)
-    elementwise("float_pow", bf.pow(double))
-    elementwise("double_log", double.log())
+    if supports_float64(device):
+        var double = TypedTensor[.float64]([0.25, 3, 9], [3], device=device)
+        elementwise("float_pow", bf.pow(double))
+        elementwise("double_log", double.log())
     var exp2_limits = TypedTensor[.float32](
         [-150, -149, -127, 126, 127, 128], [6], device=device
     )
@@ -404,8 +413,11 @@ def main() raises:
             raise Error("backend must be cpu or gpu")
     if case .Some(gpu) = device:
         print(t"# MAX {gpu.api()} device {gpu.ordinal()}: {gpu.name()}")
+    var float64 = supports_float64(device)
     comptime for index in range(len(_DTYPES)):
         comptime dtype = _DTYPES[index]
-        check_dtype[dtype](device)
+        if dtype != DType.float64 or float64:
+            check_dtype[dtype](device, float64)
+        check_promotion[dtype]()
     check_boundaries(device)
     check_elementwise(device)
