@@ -32,9 +32,11 @@ def read_inputs(path):
         if name in inputs:
             raise ValueError(f"duplicate fixture input {name}")
         shape = [] if dims == "-" else [int(dim) for dim in dims.split(",")]
-        values = [] if data == "-" else [float(value) for value in data.split(",")]
+        tokens = [] if data == "-" else data.split(",")
+        values = [float(token) for token in tokens]
         if (any(dim < 0 for dim in shape) or math.prod(shape) != len(values)
-                or not all(math.isfinite(value) for value in values)):
+                or any(not math.isfinite(value) and token not in {"inf", "-inf", "nan"}
+                       for value, token in zip(values, tokens, strict=True))):
             raise ValueError(f"invalid fixture tensor {name}")
         inputs[name] = shape, values
     return inputs
@@ -69,8 +71,139 @@ def axis_sum(tensor):
     x = tensor("x")
     y = x.sum(axis=-1, keepdim=True)
     dx, = y.gradient(x, gradient=tensor("seed"))
+    expected_error(lambda: x.sum(axis=2), IndexError)
     return {"output": tensor_result(y), "dx": tensor_result(dx),
-            "invalid_axis": expected_error(lambda: x.sum(axis=2), IndexError)}
+            "other_axis": tensor_result(x.sum(axis=0, keepdim=True)),
+            "invalid_axis": "axis_out_of_range"}
+
+
+def axis_reductions(tensor):
+    def view(x):
+        return x[:, ::-1].permute(1, 0, 2)
+
+    x = tensor("x")
+    peak = view(x).max(axis=(-1, 0), keepdim=False).unsqueeze(-1)
+    dx, = peak.gradient(x, gradient=tensor("seed"))
+    variance_source = tensor("x")
+    variance = view(variance_source).var(axis=(-1, 0), correction=1)
+    dvariance, = variance.unsqueeze(-1).gradient(variance_source, gradient=tensor("seed"))
+    x = view(tensor("x"))
+    empty = tensor("empty")
+    expected_error(lambda: x.sum(axis=(0, -3)), RuntimeError)
+    results = {
+        "sum": x.sum(axis=(-1, 0), keepdim=True),
+        "none": x.sum(axis=()),
+        "mean": x.mean(axis=(-1, 0)),
+        "min": x.min(axis=(-1, 0)),
+        "variance": variance,
+        "dvariance": dvariance,
+        "std": x.std(axis=(-1, 0), keepdim=True, correction=0),
+        "max": peak,
+        "dx": dx,
+        "empty_sum": empty.sum(axis=1),
+        "empty_mean": empty.mean(axis=1),
+        "empty_min": empty.min(axis=1),
+        "empty_max": empty.max(axis=1),
+        "empty_output": empty.sum(axis=0, keepdim=True),
+        "empty_variance": empty.var(axis=1),
+        "singleton_variance": x[:, :1].var(axis=1),
+        "scalar_sum": Tensor(7., dtype=dtypes.float32, device="CPU").sum(axis=-1),
+    }
+    return {field: typed_tensor_result(value) for field, value in results.items()} | {
+        "duplicate_axis": "duplicate_axis",
+    }
+
+
+def reduction_backward(tensor):
+    x = tensor("x")
+    product = x.prod(-1)
+    dproduct, = product.gradient(x, gradient=tensor("seed"))
+    x = tensor("x")
+    scan = x[:, ::-1].T.cumsum(0)
+    dscan, = scan.gradient(x, gradient=tensor("scan_seed"))
+    return {field: typed_tensor_result(value) for field, value in {
+        "prod": product, "dprod": dproduct, "scan": scan, "dscan": dscan,
+        "empty_prod": x[:, :0].prod(-1),
+    }.items()}
+
+
+def stable_normalization(tensor):
+    x = tensor("x")
+    seed = tensor("seed")
+    probabilities = x.softmax(-1)
+    dx, = probabilities.gradient(x, gradient=seed)
+    special = tensor("special")
+    empty = tensor("empty")
+    results = {
+        "softmax": probabilities,
+        "log_softmax": tensor("x").log_softmax(-1),
+        "logsumexp": tensor("x").logsumexp(axis=(-1, 0), keepdim=True),
+        "dx": dx,
+        "special_softmax": special.softmax(-1),
+        "special_log_softmax": special.log_softmax(-1),
+        "special_logsumexp": special.logsumexp(-1),
+        "empty_softmax": empty.softmax(1),
+        "empty_logsumexp": empty.logsumexp(1),
+    }
+    return {field: typed_tensor_result(value) for field, value in results.items()}
+
+
+def typed_reductions(tensor):
+    signed = tensor("x").cast(dtypes.int8)
+    unsigned = tensor("x").abs().cast(dtypes.uint8)
+    flags = signed > 0
+    empty = tensor("empty").cast(dtypes.bool)
+    half = tensor("half").cast(dtypes.float16)
+    results = {
+        "signed_sum": signed.sum(-1, keepdim=True),
+        "unsigned_sum": unsigned.sum(-1),
+        "signed_prod": signed.prod(-1),
+        "wide_prod": signed.prod(-1, dtype=dtypes.int32),
+        "explicit_sum": signed.sum(-1, dtype=dtypes.int16),
+        "bool_sum": flags.sum(0),
+        "bool_prod": flags.prod(0),
+        "any": signed.any(0),
+        "all": flags.all(-1, keepdim=True),
+        "empty_any": empty.any(-1),
+        "empty_all": empty.all(-1),
+        "empty_prod": empty.prod(-1),
+        "half_sum": half.sum(-1),
+        "half_mean": half.mean(-1),
+        "integer_mean": signed.mean(-1),
+    }
+    return {field: typed_tensor_result(value) for field, value in results.items()}
+
+
+def scans_ordering(tensor):
+    x = tensor("x").cast(dtypes.int8).T
+    empty = tensor("empty")
+    low, low_idx = x.cummin(0)
+    high, high_idx = x.cummax(-2)
+    ascending, ascending_idx = x.sort(dim=0)
+    top, top_idx = x.topk(3, dim=0)
+    bottom, bottom_idx = x.topk(3, dim=0, largest=False)
+    zero, zero_idx = x.topk(0, dim=0)
+    expected_error(lambda: x.topk(6, dim=0), ValueError)
+    expected_error(lambda: x.topk(1, sorted_=False), NotImplementedError)
+    results = {
+        "cumsum": x.cumsum(-2),
+        "cumprod": x.cumprod(-2),
+        "low": low, "low_idx": low_idx,
+        "high": high, "high_idx": high_idx,
+        "ascending": ascending, "ascending_idx": ascending_idx,
+        "descending_idx": x.argsort(0, descending=True),
+        "top": top, "top_idx": top_idx,
+        "bottom": bottom, "bottom_idx": bottom_idx,
+        "zero": zero, "zero_idx": zero_idx,
+        "argmax": x.argmax(0, keepdim=True),
+        "argmin": x.argmin(0),
+        "flat_argmin": x.argmin(),
+        "empty_argmax": empty.argmax(1),
+        "empty_scan": empty.cumsum(1),
+    }
+    return {field: typed_tensor_result(value) for field, value in results.items()} | {
+        "invalid_count": "out_of_range", "unsorted": "unsupported",
+    }
 
 
 def empty_view(tensor):
@@ -222,6 +355,11 @@ def train_muon_adamw(tensor):
 REFERENCE_CASES = {
     "layer_relu_backward": layer_relu_backward,
     "axis_sum": axis_sum,
+    "axis_reductions": axis_reductions,
+    "reduction_backward": reduction_backward,
+    "stable_normalization": stable_normalization,
+    "typed_reductions": typed_reductions,
+    "scans_ordering": scans_ordering,
     "empty_view": empty_view,
     "scalar_roundtrip": scalar_roundtrip,
     "transposed_offset_view": transposed_offset_view,
@@ -238,7 +376,9 @@ BASELINE = {
 }
 STORAGE_CASES = ("scalar_roundtrip", "empty_view", "transposed_offset_view")
 MOVEMENT_CASES = ("movement_chain", "movement_padding")
-OPEN_CASES = ("axis_sum", "stored_parameter")
+REDUCTION_CASES = ("axis_sum", "axis_reductions", "reduction_backward", "stable_normalization",
+                   "typed_reductions", "scans_ordering")
+OPEN_CASES = ("stored_parameter",)
 TENSOR_FIELDS = {"shape", "dtype", "device", "values"}
 
 
@@ -556,6 +696,18 @@ def fp32_tolerance(case, field):
         return 0, 0
     if case == "elementwise_backward":
         return 5e-6, 5e-7
+    if case == "stable_normalization":
+        if field == "logsumexp":
+            return 0, 2e-3  # Two FP32 ULPs near the largest fixture logit.
+        return 5e-6, 5e-7
+    if case == "reduction_backward" and field == "dprod":
+        return 2e-6, 2e-7
+    if case == "axis_reductions" and field in ("dx", "dvariance", "mean", "variance", "std"):
+        return 2e-6, 2e-7
+    if case == "typed_reductions" and field in ("half_mean", "integer_mean"):
+        return 2e-6, 2e-7
+    if case in REDUCTION_CASES:
+        return 0, 0
     if case == "train_sgd":
         return 1e-5, 1e-6
     if case == "train_muon_adamw":
@@ -580,10 +732,11 @@ def compare_tensor(case, field, actual, expected, device):
     rel_tol, abs_tol = fp32_tolerance(case, field)
     for index, (value, reference) in enumerate(zip(values, references, strict=True)):
         path_at_index = f"{path}.values[{index}]"
-        if case == "elementwise":
+        if case == "elementwise" or case in REDUCTION_CASES:
             if isinstance(reference, str):
                 compare_exact(value, reference, path_at_index)
                 continue
+        if case == "elementwise":
             if reference == 0 and value == 0 and math.copysign(1, value) != math.copysign(1, reference):
                 raise Mismatch(path_at_index, f"got {value!r}, expected {reference!r}")
         if (type(value) not in (int, float) or not math.isfinite(value)
@@ -612,17 +765,27 @@ def require_rejection(control, expected_path, action):
     raise AssertionError(f"wrong {control} passed comparison")
 
 
-def check_negative_controls(inputs, layer_actual, layer_expected):
-    # Run a different axis on the same asymmetric input. Axis reduction remains
-    # an open Mojo fixture, so use the pinned oracle to produce the wrong result.
-    axis_expected = reference_case(inputs, "axis_sum")
-    wrong_axis = axis_expected | {
-        "output": tensor_result(oracle_input(inputs, "axis_sum", "x").sum(axis=0, keepdim=True)),
-    }
-    compare_case("axis_sum", axis_expected, axis_expected, "CPU")
+def check_negative_controls(actual, expected):
+    axis_expected = expected["axis_sum"]
+    axis_actual = actual["axis_sum"]
+    wrong_axis = axis_actual | {"output": axis_actual["other_axis"]}
     require_rejection("axis", "axis_sum.output.shape[0]",
                       lambda: compare_case("axis_sum", wrong_axis, axis_expected, "CPU"))
 
+    wrong_tie = deepcopy(actual["scans_ordering"])
+    wrong_tie["top_idx"]["values"][0], wrong_tie["top_idx"]["values"][2] = (
+        wrong_tie["top_idx"]["values"][2], wrong_tie["top_idx"]["values"][0]
+    )
+    require_rejection("tie order", "scans_ordering.top_idx.values[0]", lambda: compare_case(
+        "scans_ordering", wrong_tie, expected["scans_ordering"], "CPU"))
+
+    wrong_special = deepcopy(actual["stable_normalization"])
+    wrong_special["special_softmax"]["values"][0] = 0.
+    require_rejection("softmax NaN", "stable_normalization.special_softmax.values[0]",
+                      lambda: compare_case("stable_normalization", wrong_special,
+                                           expected["stable_normalization"], "CPU"))
+
+    layer_actual, layer_expected = actual["layer_relu_backward"], expected["layer_relu_backward"]
     wrong_dtype = deepcopy(layer_actual)
     wrong_dtype["loss"]["dtype"] = "float64"
     require_rejection("dtype", "layer_relu_backward.loss.dtype", lambda: compare_case(
@@ -635,10 +798,12 @@ def check_negative_controls(inputs, layer_actual, layer_expected):
 
 
 def check_backend(inputs, backend, *, include_open):
-    cases = BASELINE[backend] + STORAGE_CASES + MOVEMENT_CASES + ("elementwise_backward",) + (OPEN_CASES if include_open else ())
+    cases = (BASELINE[backend] + STORAGE_CASES + MOVEMENT_CASES + ("elementwise_backward",)
+             + REDUCTION_CASES + (OPEN_CASES if include_open else ()))
     actual = run_mojo(backend, cases)
     expected = {name: reference_case(inputs, name) for name in cases}
     failed = False
+    passed = set()
     for name in cases:
         try:
             compare_case(name, actual[name], expected[name], backend.upper())
@@ -647,8 +812,9 @@ def check_backend(inputs, backend, *, include_open):
             failed = True
         else:
             print(f"{backend.upper()} PASS {name}", flush=True)
-            if backend == "cpu" and name == "layer_relu_backward":
-                check_negative_controls(inputs, actual[name], expected[name])
+            passed.add(name)
+    if backend == "cpu" and {"layer_relu_backward", "axis_sum", "scans_ordering", "stable_normalization"} <= passed:
+        check_negative_controls(actual, expected)
     return failed
 
 

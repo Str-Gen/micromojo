@@ -7,6 +7,8 @@ from .storage import (
     _Array,
     _broadcast_shape,
     ADD,
+    EQUAL,
+    MASK_EQUAL,
     SUB,
     MUL,
     MAT,
@@ -29,15 +31,26 @@ from .layout import (
     _pad,
 )
 from .typed_tensor import TypedTensor
+from .reduction import (
+    _Reduction,
+    _AxisLines,
+    _all_axes,
+    _ADD_REDUCE,
+    _MUL_REDUCE,
+    _MIN_REDUCE,
+    _MAX_REDUCE,
+)
 from .pointwise import RECIPROCAL, SQRT, SIN, COS, EXP, EXP2, LOG, LOG2
 
 
 comptime _LEAF = 0
 comptime _SUM = 6
-comptime _MEAN = 7
+comptime _EXTREME = 7
 comptime _RESHAPE = 8
 comptime _MOVE = 9
 comptime _EXPAND = 10
+comptime _PRODUCT = 28
+comptime _CUMSUM = 29
 
 
 struct _Node:
@@ -49,6 +62,7 @@ struct _Node:
     var parents: List[ArcPointer[Self]]
     var inverse: Optional[_Layout]
     var saved: List[_Array]
+    var scan_axis: Int
 
     def __init__(
         out self, var data: _Array, var layout: _Layout, tracked: Bool
@@ -61,6 +75,7 @@ struct _Node:
         self.parents = []
         self.inverse = None
         self.saved = []
+        self.scan_axis = 0
 
     def accumulate(mut self, update: _Array) raises:
         self.grad = self.gradient().binary[ADD](update)
@@ -413,25 +428,233 @@ struct Tensor(Copyable):
             result._node[].saved = [result._node[].data.copy()]
         return result^
 
-    def _reduce[op: Int](self) raises -> Self:
+    def _reduce[
+        op: Int
+    ](self, plan: _Reduction, *, track: Bool = True) raises -> Self:
         ref node = self._node[]
-        var total = node.dense().total()
-        comptime if op == _MEAN:
-            total = total.scale(1 / Float32(node.layout.size))
-        return self._result(total^, _Layout([], 1), op, [self._node.copy()])
+        var size = plan.size
+        if track and size == node.layout.size:
+            return self.reshape(plan.shape.copy())
+        var input = node.dense()
+        var total = input.remap[True, op](plan.kept, node.layout.shape, size)
+        if not track:
+            return Self(total^, plan.shape.copy(), False)
+        comptime graph_op = _SUM if op == _ADD_REDUCE else (
+            _PRODUCT if op == _MUL_REDUCE else _EXTREME
+        )
+        var kept = _Layout(plan.kept.copy(), size)
+        var result = self._result(total^, kept^, graph_op, [self._node.copy()])
+        if result._node[].tracked:
+            comptime if op == _MUL_REDUCE:
+                result._node[].saved = [
+                    _product_weights(
+                        input, result._node[].data, plan.kept, node.layout.shape
+                    )
+                ]
+            elif op != _ADD_REDUCE:
+                var expanded = result._node[].data.remap[False](
+                    plan.kept, node.layout.shape, node.layout.size
+                )
+                var mask = input.binary[EQUAL](expanded)
+                var ties = mask.remap[True](plan.kept, node.layout.shape, size)
+                result._node[].saved = [mask^, ties.unary[RECIPROCAL]()]
+        return (
+            result.reshape(plan.shape.copy()) if plan.shape
+            != plan.kept else result^
+        )
 
-    def sum(self) raises -> Self:
-        return self._reduce[_SUM]()
+    def _scaled(self, factor: Float32) raises -> Self:
+        return self * Self(self._node[].data.filled(1, factor), [], False)
 
-    def mean(self) raises -> Self:
-        return self._reduce[_MEAN]()
+    def sum(self, *, keepdim: Bool = False) raises -> Self:
+        return self.sum(
+            _all_axes(len(self._node[].layout.shape)), keepdim=keepdim
+        )
+
+    def sum(self, axes: List[Int], *, keepdim: Bool = False) raises -> Self:
+        """Reduce all axes by default. An empty axis list keeps every axis."""
+        return self._reduce[_ADD_REDUCE](
+            _Reduction(self.shape(), axes, keepdim)
+        )
+
+    def sum(self, axis: Int, *, keepdim: Bool = False) raises -> Self:
+        return self.sum(axes=[axis], keepdim=keepdim)
+
+    def prod(self, *, keepdim: Bool = False) raises -> Self:
+        return self.prod(
+            _all_axes(len(self._node[].layout.shape)), keepdim=keepdim
+        )
+
+    def prod(self, axes: List[Int], *, keepdim: Bool = False) raises -> Self:
+        return self._reduce[_MUL_REDUCE](
+            _Reduction(self.shape(), axes, keepdim)
+        )
+
+    def prod(self, axis: Int, *, keepdim: Bool = False) raises -> Self:
+        return self.prod(axes=[axis], keepdim=keepdim)
+
+    def cumsum(self, axis: Int = 0) raises -> Self:
+        ref node = self._node[]
+        var lines = _AxisLines(node.layout.shape, axis, node.layout.size)
+        var data = node.dense().scan_sum(lines)
+        var result = self._result(
+            data^,
+            _Layout(self.shape(), node.layout.size),
+            _CUMSUM,
+            [self._node.copy()],
+        )
+        if result._node[].tracked:
+            result._node[].scan_axis = lines.axis
+        return result^
+
+    def mean(self, *, keepdim: Bool = False) raises -> Self:
+        return self.mean(
+            _all_axes(len(self._node[].layout.shape)), keepdim=keepdim
+        )
+
+    def mean(self, axes: List[Int], *, keepdim: Bool = False) raises -> Self:
+        var plan = _Reduction(self.shape(), axes, keepdim)
+        return self._reduce[_ADD_REDUCE](plan)._scaled(1 / Float32(plan.count))
+
+    def mean(self, axis: Int, *, keepdim: Bool = False) raises -> Self:
+        return self.mean(axes=[axis], keepdim=keepdim)
+
+    def max(self, *, keepdim: Bool = False) raises -> Self:
+        return self.max(
+            _all_axes(len(self._node[].layout.shape)), keepdim=keepdim
+        )
+
+    def max(self, axes: List[Int], *, keepdim: Bool = False) raises -> Self:
+        return self._reduce[_MAX_REDUCE](
+            _Reduction(self.shape(), axes, keepdim)
+        )
+
+    def max(self, axis: Int, *, keepdim: Bool = False) raises -> Self:
+        return self.max(axes=[axis], keepdim=keepdim)
+
+    def min(self, *, keepdim: Bool = False) raises -> Self:
+        return self.min(
+            _all_axes(len(self._node[].layout.shape)), keepdim=keepdim
+        )
+
+    def min(self, axes: List[Int], *, keepdim: Bool = False) raises -> Self:
+        return self._reduce[_MIN_REDUCE](
+            _Reduction(self.shape(), axes, keepdim)
+        )
+
+    def min(self, axis: Int, *, keepdim: Bool = False) raises -> Self:
+        return self.min(axes=[axis], keepdim=keepdim)
+
+    def variance(
+        self, *, keepdim: Bool = False, correction: Float32 = 1
+    ) raises -> Self:
+        return self.variance(
+            _all_axes(len(self._node[].layout.shape)),
+            keepdim=keepdim,
+            correction=correction,
+        )
+
+    def variance(
+        self,
+        axes: List[Int],
+        *,
+        keepdim: Bool = False,
+        correction: Float32 = 1,
+    ) raises -> Self:
+        var plan = _Reduction(self.shape(), axes, keepdim)
+        var squares = (self - self.mean(axes, keepdim=True)).square()
+        return squares._reduce[_ADD_REDUCE](plan)._scaled(
+            1 / max(Float32(plan.count) - correction, 0)
+        )
+
+    def variance(
+        self, axis: Int, *, keepdim: Bool = False, correction: Float32 = 1
+    ) raises -> Self:
+        return self.variance(
+            axes=[axis], keepdim=keepdim, correction=correction
+        )
+
+    def std(
+        self, *, keepdim: Bool = False, correction: Float32 = 1
+    ) raises -> Self:
+        return self.std(
+            _all_axes(len(self._node[].layout.shape)),
+            keepdim=keepdim,
+            correction=correction,
+        )
+
+    def std(
+        self,
+        axes: List[Int],
+        *,
+        keepdim: Bool = False,
+        correction: Float32 = 1,
+    ) raises -> Self:
+        return self.variance(
+            axes, keepdim=keepdim, correction=correction
+        ).sqrt()
+
+    def std(
+        self, axis: Int, *, keepdim: Bool = False, correction: Float32 = 1
+    ) raises -> Self:
+        return self.std(axes=[axis], keepdim=keepdim, correction=correction)
+
+    def logsumexp(self, *, keepdim: Bool = False) raises -> Self:
+        return self.logsumexp(
+            _all_axes(len(self._node[].layout.shape)), keepdim=keepdim
+        )
+
+    def logsumexp(
+        self, axes: List[Int], *, keepdim: Bool = False
+    ) raises -> Self:
+        var plan = _Reduction(self.shape(), axes, keepdim)
+        var peak = self._reduce[_MAX_REDUCE](
+            _Reduction(self.shape(), axes, True), track=False
+        )
+        return (self - peak).exp()._reduce[_ADD_REDUCE](
+            plan
+        ).log() + peak.reshape(plan.shape.copy())
+
+    def logsumexp(self, axis: Int, *, keepdim: Bool = False) raises -> Self:
+        return self.logsumexp(axes=[axis], keepdim=keepdim)
+
+    def softmax(self, axes: List[Int]) raises -> Self:
+        var plan = _Reduction(self.shape(), axes, True)
+        var numerator = (
+            self - self._reduce[_MAX_REDUCE](plan, track=False)
+        ).exp()
+        return numerator / numerator._reduce[_ADD_REDUCE](plan)
+
+    def softmax(self, axis: Int = -1) raises -> Self:
+        return self.softmax(axes=[axis])
+
+    def log_softmax(self, axes: List[Int]) raises -> Self:
+        var plan = _Reduction(self.shape(), axes, True)
+        var shifted = self - self._reduce[_MAX_REDUCE](plan, track=False)
+        return shifted - shifted.exp()._reduce[_ADD_REDUCE](plan).log()
+
+    def log_softmax(self, axis: Int = -1) raises -> Self:
+        return self.log_softmax(axes=[axis])
 
     def backward(self) raises:
-        """Differentiate a scalar output and accumulate gradients on tracked leaves.
-        """
-        if self._node[].layout.shape or not self._node[].tracked:
+        """Differentiate a tracked scalar with a unit seed."""
+        ref node = self._node[]
+        if node.layout.shape or not node.tracked:
             raise Error("backward requires a tracked scalar output")
+        self._backward(node.data.filled(1, 1))
 
+    def backward(self, gradient: Self) raises:
+        """Accumulate gradients from an explicit seed of the output shape."""
+        ref node = self._node[]
+        ref seed = gradient._node[]
+        if not node.tracked:
+            raise Error("backward requires a tracked output")
+        if node.layout.shape != seed.layout.shape:
+            raise Error("backward seed shape must match the output")
+        node.data.check_device(seed.data)
+        self._backward(seed.dense())
+
+    def _backward(self, seed: _Array) raises:
         # Iterative postorder visits each tracked node once, even on shared paths.
         var seen = Set[Int]()
         var order = List[ArcPointer[_Node]]()
@@ -454,7 +677,7 @@ struct Tensor(Copyable):
                 if parent[].tracked:
                     stack.append((parent.copy(), False))
 
-        self._node[].accumulate(self._node[].data.filled(1, 1))
+        self._node[].accumulate(seed)
         for i in reversed(range(len(order))):
             _propagate(order[i][])
 
@@ -472,6 +695,29 @@ struct Tensor(Copyable):
             self.shape(),
             True,
         )
+
+
+def _product_weights(
+    input: _Array, product: _Array, kept: List[Int], shape: List[Int]
+) raises -> _Array:
+    if input.size() == 0:
+        return input.copy()
+
+    var zeros = input.binary[EQUAL](input.filled(1, 0))
+    var safe_input = input.binary[ADD](zeros)
+    var zero_count = zeros.remap[True](kept, shape, product.size())
+    var nonzero_product = safe_input.remap[True, _MUL_REDUCE](
+        kept, shape, product.size()
+    )
+    # Exactly one zero receives the product of all other factors.
+    var at_zero = zero_count.binary[MASK_EQUAL](nonzero_product, s=1)
+    var zero_weights = zeros.binary[MASK_EQUAL](
+        at_zero.remap[False](kept, shape, input.size()), s=1
+    )
+    var quotient = product.remap[False](kept, shape, input.size()).binary[MUL](
+        safe_input.unary[RECIPROCAL]()
+    )
+    return zero_weights.binary[ADD](zeros.binary[MASK_EQUAL](quotient, s=0))
 
 
 def _propagate(node: _Node) raises:
@@ -503,13 +749,18 @@ def _propagate(node: _Node) raises:
                     parent.layout.shape, node.layout.shape, parent.layout.size
                 )
             )
-    elif node.op == _SUM or node.op == _MEAN:
-        var seed = grad.copy()
-        if node.op == _MEAN:
-            seed = seed.scale(1 / Float32(a.layout.size))
-        a.accumulate(
-            seed.remap[False](node.layout.shape, a.layout.shape, a.layout.size)
+    elif node.op == _CUMSUM:
+        var lines = _AxisLines(a.layout.shape, node.scan_axis, a.layout.size)
+        a.accumulate(grad.scan_sum[True](lines))
+    elif node.op == _SUM or node.op == _EXTREME or node.op == _PRODUCT:
+        if node.op == _EXTREME:
+            grad = grad.binary[MUL](node.saved[1])
+        var expanded = grad.remap[False](
+            node.layout.shape, a.layout.shape, a.layout.size
         )
+        if node.op == _EXTREME or node.op == _PRODUCT:
+            expanded = expanded.binary[MUL](node.saved[0])
+        a.accumulate(expanded)
     elif node.op == RELU:
         a.accumulate(grad.binary[RELU_BACK](node.saved[0]))
     elif RECIPROCAL <= node.op <= LOG2:

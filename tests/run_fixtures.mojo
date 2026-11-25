@@ -1,8 +1,10 @@
 """Run named differential fixtures through native Mojo."""
 
 from std.sys import argv
+from std.math import inf, isnan, nan
+from std.testing import assert_raises
 
-from mojograd import AdamW, GPU, Muon, Slice, Tensor
+from mojograd import AdamW, GPU, Muon, Slice, Tensor, TypedTensor
 
 
 @fieldwise_init
@@ -33,7 +35,15 @@ def read_inputs(path: String) raises -> Dict[String, TensorInput]:
                     shape.append(Int(String(dim)))
             if String(fields[2]) != "-":
                 for value in fields[2].split(","):
-                    values.append(Float32(Float64(String(value))))
+                    match String(value):
+                        case "inf":
+                            values.append(inf[DType.float32]())
+                        case "-inf":
+                            values.append(-inf[DType.float32]())
+                        case "nan":
+                            values.append(nan[DType.float32]())
+                        case _:
+                            values.append(Float32(Float64(String(value))))
             inputs[name] = TensorInput(shape^, values^)
     return inputs^
 
@@ -54,28 +64,47 @@ struct Fixture:
             input.values.copy(), input.shape.copy(), requires_grad=tracked
         )
 
-    def emit_tensor(
+    def emit_tensor[
+        dtype: DType, //
+    ](
         self,
         name: String,
         shape: List[Int],
-        values: List[Float32],
-        dtype: DType,
+        values: List[Scalar[dtype]],
         on_gpu: Bool,
     ):
+        var tokens = List[String](capacity=len(values))
+        for value in values:
+            comptime if dtype == DType.bool:
+                tokens.append("true" if Bool(value) else "false")
+            elif dtype.is_floating_point():
+                var number = value.cast[DType.float64]()
+                if isnan(number):
+                    tokens.append('"nan"')
+                elif number == inf[DType.float64]():
+                    tokens.append('"inf"')
+                elif number == -inf[DType.float64]():
+                    tokens.append('"-inf"')
+                else:
+                    tokens.append(String(number))
+            else:
+                tokens.append(String(value))
         var device = "GPU" if on_gpu else "CPU"
         print(
             t'{self.name}.{name}\t{{"shape": {shape}, "dtype": "{dtype}", '
-            t'"device": "{device}", "values": {values}}}'
+            t'"device": "{device}", "values": [{",".join(tokens)}]}}'
         )
 
     def emit(self, name: String, tensor: Tensor) raises:
-        self.emit_tensor(
-            name,
-            tensor.shape(),
-            tensor.values(),
-            tensor.dtype(),
-            tensor.is_gpu(),
-        )
+        self.emit_tensor(name, tensor.shape(), tensor.values(), tensor.is_gpu())
+
+    def emit[
+        dtype: DType, //
+    ](self, name: String, tensor: TypedTensor[dtype]) raises:
+        self.emit_tensor(name, tensor.shape(), tensor.values(), tensor.is_gpu())
+
+    def emit_string(self, name: String, value: String):
+        print(t'{self.name}.{name}\t"{value}"')
 
     def emit_gradient(self, name: String, tensor: Tensor) raises:
         var grad = tensor._node[].gradient()
@@ -83,7 +112,6 @@ struct Fixture:
             name,
             tensor.shape(),
             grad.read(),
-            grad.buffer.dtype,
             Bool(grad.buffer.device),
         )
 
@@ -272,6 +300,150 @@ def elementwise_backward(fixture: Fixture) raises:
     fixture.emit_gradient("dy", y)
 
 
+def axis_sum(fixture: Fixture) raises:
+    var x = fixture.tensor("x", tracked=True)
+    var output = x.sum(-1, keepdim=True)
+    output.backward(fixture.tensor("seed"))
+    fixture.emit("output", output)
+    fixture.emit_gradient("dx", x)
+    fixture.emit("other_axis", x.sum(0, keepdim=True))
+    with assert_raises(contains="axis is outside tensor rank"):
+        _ = x.sum(2)
+    fixture.emit_string("invalid_axis", "axis_out_of_range")
+
+
+def axis_reductions(fixture: Fixture) raises:
+    var x = fixture.tensor("x", tracked=True)
+    var view = x.slice([Slice(), Slice(step=-1)]).permute([1, 0, 2])
+    var axes: List[Int] = [-1, 0]
+    var peak = view.max(axes).unsqueeze(-1)
+    peak.backward(fixture.tensor("seed"))
+    var empty = fixture.tensor("empty")
+    fixture.emit("sum", view.sum(axes, keepdim=True))
+    fixture.emit("none", view.sum(axes=[]))
+    fixture.emit("mean", view.mean(axes))
+    fixture.emit("min", view.min(axes))
+    fixture.emit("variance", view.variance(axes, correction=1))
+    fixture.emit("std", view.std(axes, keepdim=True, correction=0))
+    fixture.emit("max", peak)
+    fixture.emit_gradient("dx", x)
+    x.zero_grad()
+    view.variance(axes, correction=1).unsqueeze(-1).backward(
+        fixture.tensor("seed")
+    )
+    fixture.emit_gradient("dvariance", x)
+    fixture.emit("empty_sum", empty.sum(1))
+    fixture.emit("empty_mean", empty.mean(1))
+    fixture.emit("empty_min", empty.min(1))
+    fixture.emit("empty_max", empty.max(1))
+    fixture.emit("empty_output", empty.sum(0, keepdim=True))
+    fixture.emit("empty_variance", empty.variance(1))
+    fixture.emit(
+        "singleton_variance", view.slice([Slice(), Slice(stop=1)]).variance(1)
+    )
+    var scalar = Tensor.from_typed(
+        TypedTensor[DType.float32].scalar(7, device=fixture.device)
+    )
+    fixture.emit("scalar_sum", scalar.sum(-1))
+    with assert_raises(contains="duplicate reduction axis"):
+        _ = view.sum(axes=[0, -3])
+    fixture.emit_string("duplicate_axis", "duplicate_axis")
+
+
+def reduction_backward(fixture: Fixture) raises:
+    var x = fixture.tensor("x", tracked=True)
+    var product = x.prod(-1)
+    product.backward(fixture.tensor("seed"))
+    fixture.emit("prod", product)
+    fixture.emit_gradient("dprod", x)
+    x.zero_grad()
+    var scan = x.slice([Slice(), Slice(step=-1)]).permute([1, 0]).cumsum(0)
+    scan.backward(fixture.tensor("scan_seed"))
+    fixture.emit("scan", scan)
+    fixture.emit_gradient("dscan", x)
+    fixture.emit("empty_prod", x.slice([Slice(), Slice(stop=0)]).prod(-1))
+
+
+def stable_normalization(fixture: Fixture) raises:
+    var x = fixture.tensor("x", tracked=True)
+    var special = fixture.tensor("special")
+    var empty = fixture.tensor("empty")
+    var probabilities = x.softmax(-1)
+    probabilities.backward(fixture.tensor("seed"))
+    fixture.emit("softmax", probabilities)
+    fixture.emit("log_softmax", x.log_softmax(-1))
+    fixture.emit("logsumexp", x.logsumexp(axes=[-1, 0], keepdim=True))
+    fixture.emit_gradient("dx", x)
+    fixture.emit("special_softmax", special.softmax(-1))
+    fixture.emit("special_log_softmax", special.log_softmax(-1))
+    fixture.emit("special_logsumexp", special.logsumexp(-1))
+    fixture.emit("empty_softmax", empty.softmax(1))
+    fixture.emit("empty_logsumexp", empty.logsumexp(1))
+
+
+def typed_reductions(fixture: Fixture) raises:
+    var x = fixture.tensor("x").as_typed()
+    var signed = x.cast[DType.int8]()
+    var unsigned = x.abs().cast[DType.uint8]()
+    var flags = signed.gt(
+        TypedTensor[DType.int8].scalar(0, device=fixture.device)
+    )
+    var empty = fixture.tensor("empty").as_typed().cast[DType.bool]()
+    var half = fixture.tensor("half").as_typed().cast[DType.float16]()
+    fixture.emit("signed_sum", signed.sum(-1, keepdim=True))
+    fixture.emit("unsigned_sum", unsigned.sum(-1))
+    fixture.emit("signed_prod", signed.prod(-1))
+    fixture.emit("wide_prod", signed.prod_as[DType.int32]([-1]))
+    fixture.emit("explicit_sum", signed.sum_as[DType.int16]([-1]))
+    fixture.emit("bool_sum", flags.sum(0))
+    fixture.emit("bool_prod", flags.prod(0))
+    fixture.emit("any", signed.any(0))
+    fixture.emit("all", flags.all(-1, keepdim=True))
+    fixture.emit("empty_any", empty.any(-1))
+    fixture.emit("empty_all", empty.all(-1))
+    fixture.emit("empty_prod", empty.prod(-1))
+    fixture.emit("half_sum", half.sum(-1))
+    fixture.emit("half_mean", half.mean(-1))
+    fixture.emit("integer_mean", signed.mean(-1))
+
+
+def scans_ordering(fixture: Fixture) raises:
+    var x = fixture.tensor("x").as_typed().cast[DType.int8]().permute([1, 0])
+    var empty = fixture.tensor("empty").as_typed()
+    var low = x.cummin(0)
+    var high = x.cummax(-2)
+    var ascending = x.sort(0)
+    var top = x.topk(3, 0)
+    var bottom = x.topk(3, 0, largest=False)
+    var zero = x.topk(0, 0)
+    fixture.emit("cumsum", x.cumsum(-2))
+    fixture.emit("cumprod", x.cumprod(-2))
+    fixture.emit("low", low[0])
+    fixture.emit("low_idx", low[1])
+    fixture.emit("high", high[0])
+    fixture.emit("high_idx", high[1])
+    fixture.emit("ascending", ascending[0])
+    fixture.emit("ascending_idx", ascending[1])
+    fixture.emit("descending_idx", x.argsort(0, descending=True))
+    fixture.emit("top", top[0])
+    fixture.emit("top_idx", top[1])
+    fixture.emit("bottom", bottom[0])
+    fixture.emit("bottom_idx", bottom[1])
+    fixture.emit("zero", zero[0])
+    fixture.emit("zero_idx", zero[1])
+    fixture.emit("argmax", x.argmax(0, keepdim=True))
+    fixture.emit("argmin", x.argmin(0))
+    fixture.emit("flat_argmin", x.argmin())
+    fixture.emit("empty_argmax", empty.argmax(1))
+    fixture.emit("empty_scan", empty.cumsum(1))
+    with assert_raises(contains="outside axis length"):
+        _ = x.topk(6, 0)
+    with assert_raises(contains="not supported"):
+        _ = x.topk(1, sorted_=False)
+    fixture.emit_string("invalid_count", "out_of_range")
+    fixture.emit_string("unsorted", "unsupported")
+
+
 def stored_parameter(fixture: Fixture) raises:
     var stored = fixture.tensor("weight", tracked=True)
     var optimizer = AdamW(stored, lr=0.02)
@@ -310,9 +482,17 @@ def main() raises:
             case "train_muon_adamw":
                 train_muon_adamw(fixture)
             case "axis_sum":
-                print(
-                    'axis_sum.unsupported\t"axis reduction and seeded backward"'
-                )
+                axis_sum(fixture)
+            case "axis_reductions":
+                axis_reductions(fixture)
+            case "reduction_backward":
+                reduction_backward(fixture)
+            case "stable_normalization":
+                stable_normalization(fixture)
+            case "typed_reductions":
+                typed_reductions(fixture)
+            case "scans_ordering":
+                scans_ordering(fixture)
             case "empty_view":
                 empty_view(fixture)
             case "scalar_roundtrip":

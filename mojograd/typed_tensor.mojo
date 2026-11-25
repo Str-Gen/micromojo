@@ -30,6 +30,23 @@ from .pointwise import (
     ROUND,
 )
 
+from .reduction import (
+    _Reduction,
+    _all_axes,
+    _AxisLines,
+    _ADD_REDUCE,
+    _MUL_REDUCE,
+    _MIN_REDUCE,
+    _MAX_REDUCE,
+    _fold,
+    _reduce_group,
+    _reduction_dims,
+    _sum_dtype,
+    _sum_acc_dtype,
+    _ordered_before,
+    _sort_line,
+)
+
 from .layout import (
     Slice,
     _Layout,
@@ -843,6 +860,315 @@ struct TypedTensor[element: DType = DType.float32](Copyable):
             .sub_scalar(Float32(1))
             .cast[_float_dtype[Self.element]()]()
         )
+
+    def _reduce[op: Int](self, plan: _Reduction) raises -> Self:
+        if plan.count == 1:
+            return self.reshape(plan.shape.copy())
+        var values = self.values()
+        var dims = _reduction_dims(plan.kept, self._layout.shape)
+        var data = List[Scalar[Self.element]](capacity=plan.size)
+        for group in range(plan.size):
+            data.append(
+                _reduce_group[op=op](
+                    group,
+                    values.unsafe_ptr(),
+                    dims.unsafe_ptr(),
+                    len(plan.kept),
+                    plan.count,
+                )
+            )
+        return Self(data^, plan.shape.copy(), device=self._buffer.device)
+
+    def sum(
+        self, *, keepdim: Bool = False
+    ) raises -> TypedTensor[_sum_dtype[Self.element]()]:
+        return self.sum(_all_axes(len(self._layout.shape)), keepdim=keepdim)
+
+    def sum(
+        self, axes: List[Int], *, keepdim: Bool = False
+    ) raises -> TypedTensor[_sum_dtype[Self.element]()]:
+        var plan = _Reduction(self._layout.shape, axes, keepdim)
+        return (
+            self.cast[_sum_acc_dtype[Self.element]()]()
+            ._reduce[_ADD_REDUCE](plan)
+            .cast[_sum_dtype[Self.element]()]()
+        )
+
+    def sum(
+        self, axis: Int, *, keepdim: Bool = False
+    ) raises -> TypedTensor[_sum_dtype[Self.element]()]:
+        return self.sum(axes=[axis], keepdim=keepdim)
+
+    def sum_as[
+        dtype: DType
+    ](self, *, keepdim: Bool = False) raises -> TypedTensor[dtype]:
+        return self.sum_as[dtype](
+            _all_axes(len(self._layout.shape)), keepdim=keepdim
+        )
+
+    def sum_as[
+        dtype: DType
+    ](self, axes: List[Int], *, keepdim: Bool = False) raises -> TypedTensor[
+        dtype
+    ]:
+        """Specify the accumulation and result dtype."""
+        return self.cast[dtype]()._reduce[_ADD_REDUCE](
+            _Reduction(self._layout.shape, axes, keepdim)
+        )
+
+    def prod(self, *, keepdim: Bool = False) raises -> Self:
+        return self.prod(_all_axes(len(self._layout.shape)), keepdim=keepdim)
+
+    def prod(self, axes: List[Int], *, keepdim: Bool = False) raises -> Self:
+        return self._reduce[_MUL_REDUCE](
+            _Reduction(self._layout.shape, axes, keepdim)
+        )
+
+    def prod(self, axis: Int, *, keepdim: Bool = False) raises -> Self:
+        return self.prod(axes=[axis], keepdim=keepdim)
+
+    def prod_as[
+        dtype: DType
+    ](self, *, keepdim: Bool = False) raises -> TypedTensor[dtype]:
+        return self.prod_as[dtype](
+            _all_axes(len(self._layout.shape)), keepdim=keepdim
+        )
+
+    def prod_as[
+        dtype: DType
+    ](self, axes: List[Int], *, keepdim: Bool = False) raises -> TypedTensor[
+        dtype
+    ]:
+        return self.cast[dtype]().prod(axes, keepdim=keepdim)
+
+    def max(self, *, keepdim: Bool = False) raises -> Self:
+        return self.max(_all_axes(len(self._layout.shape)), keepdim=keepdim)
+
+    def max(self, axes: List[Int], *, keepdim: Bool = False) raises -> Self:
+        return self._reduce[_MAX_REDUCE](
+            _Reduction(self._layout.shape, axes, keepdim)
+        )
+
+    def max(self, axis: Int, *, keepdim: Bool = False) raises -> Self:
+        return self.max(axes=[axis], keepdim=keepdim)
+
+    def min(self, *, keepdim: Bool = False) raises -> Self:
+        return self.min(_all_axes(len(self._layout.shape)), keepdim=keepdim)
+
+    def min(self, axes: List[Int], *, keepdim: Bool = False) raises -> Self:
+        return self._reduce[_MIN_REDUCE](
+            _Reduction(self._layout.shape, axes, keepdim)
+        )
+
+    def min(self, axis: Int, *, keepdim: Bool = False) raises -> Self:
+        return self.min(axes=[axis], keepdim=keepdim)
+
+    def any(self, *, keepdim: Bool = False) raises -> TypedTensor[DType.bool]:
+        return self.any(_all_axes(len(self._layout.shape)), keepdim=keepdim)
+
+    def any(
+        self, axes: List[Int], *, keepdim: Bool = False
+    ) raises -> TypedTensor[DType.bool]:
+        return self.cast[DType.bool]().max(axes, keepdim=keepdim)
+
+    def any(
+        self, axis: Int, *, keepdim: Bool = False
+    ) raises -> TypedTensor[DType.bool]:
+        return self.any(axes=[axis], keepdim=keepdim)
+
+    def all(self, *, keepdim: Bool = False) raises -> TypedTensor[DType.bool]:
+        return self.all(_all_axes(len(self._layout.shape)), keepdim=keepdim)
+
+    def all(
+        self, axes: List[Int], *, keepdim: Bool = False
+    ) raises -> TypedTensor[DType.bool]:
+        return self.cast[DType.bool]().min(axes, keepdim=keepdim)
+
+    def all(
+        self, axis: Int, *, keepdim: Bool = False
+    ) raises -> TypedTensor[DType.bool]:
+        return self.all(axes=[axis], keepdim=keepdim)
+
+    def mean(
+        self, *, keepdim: Bool = False
+    ) raises -> TypedTensor[_float_dtype[Self.element]()]:
+        return self.mean(_all_axes(len(self._layout.shape)), keepdim=keepdim)
+
+    def mean(
+        self, axes: List[Int], *, keepdim: Bool = False
+    ) raises -> TypedTensor[_float_dtype[Self.element]()]:
+        var plan = _Reduction(self._layout.shape, axes, keepdim)
+        var total = self.cast[_sum_acc_dtype[Self.element]()]()._reduce[
+            _ADD_REDUCE
+        ](plan)
+        comptime dtype = _float_dtype[_sum_acc_dtype[Self.element]()]()
+        var divisor = TypedTensor[dtype].scalar(
+            Int64(plan.count).cast[dtype](), device=self._buffer.device
+        )
+        return (total.cast[dtype]() / divisor).cast[
+            _float_dtype[Self.element]()
+        ]()
+
+    def mean(
+        self, axis: Int, *, keepdim: Bool = False
+    ) raises -> TypedTensor[_float_dtype[Self.element]()]:
+        return self.mean(axes=[axis], keepdim=keepdim)
+
+    def _scan[op: Int](self, axis: Int) raises -> Self:
+        var lines = _AxisLines(self._layout.shape, axis, self._layout.size)
+        var data = self.values()
+        for line in range(lines.count):
+            var start = lines.start(line)
+            for i in range(1, lines.length):
+                var position = start + i * lines.stride
+                data[position] = _fold[op=op](
+                    data[position - lines.stride], data[position]
+                )
+        return Self(data^, self.shape(), device=self._buffer.device)
+
+    def cumsum(
+        self, axis: Int = 0
+    ) raises -> TypedTensor[_sum_dtype[Self.element]()]:
+        return (
+            self.cast[_sum_acc_dtype[Self.element]()]()
+            ._scan[_ADD_REDUCE](axis)
+            .cast[_sum_dtype[Self.element]()]()
+        )
+
+    def cumprod(self, axis: Int) raises -> Self:
+        return self._scan[_MUL_REDUCE](axis)
+
+    def _cumextreme[
+        op: Int
+    ](self, axis: Int) raises -> Tuple[Self, TypedTensor[DType.int32]]:
+        var lines = _AxisLines(self._layout.shape, axis, self._layout.size)
+        var data = self.values()
+        var indices = List[Int32](length=len(data), fill=0)
+        for line in range(lines.count):
+            var start = lines.start(line)
+            var best = data[start]
+            var index = 0
+            for i in range(lines.length):
+                var position = start + i * lines.stride
+                if _ordered_before[op=op](data[position], best):
+                    best = data[position]
+                    index = i
+                data[position] = best
+                indices[position] = Int32(
+                    index if best == best else lines.length
+                )
+        return (
+            Self(data^, self.shape(), device=self._buffer.device),
+            TypedTensor[DType.int32](
+                indices^, self.shape(), device=self._buffer.device
+            ),
+        )
+
+    def cummax(
+        self, axis: Int = 0
+    ) raises -> Tuple[Self, TypedTensor[DType.int32]]:
+        return self._cumextreme[_MAX_REDUCE](axis)
+
+    def cummin(
+        self, axis: Int = 0
+    ) raises -> Tuple[Self, TypedTensor[DType.int32]]:
+        return self._cumextreme[_MIN_REDUCE](axis)
+
+    def _argextreme[
+        op: Int
+    ](self, axis: Optional[Int], keepdim: Bool) raises -> TypedTensor[
+        DType.int32
+    ]:
+        if case .Some(dim) = axis:
+            return self._argextreme[op](dim, keepdim)
+        return self.reshape([self._layout.size])._argextreme[op](0, False)
+
+    def _argextreme[
+        op: Int
+    ](self, dim: Int, keepdim: Bool) raises -> TypedTensor[DType.int32]:
+        if not self._layout.shape:
+            raise Error(
+                "index reduction requires an axis of a nonscalar tensor"
+            )
+        var lines = _AxisLines(self._layout.shape, dim, self._layout.size)
+        var plan = _Reduction(self._layout.shape, [dim], keepdim)
+        var indices = List[Int32](length=plan.size, fill=Int32.MIN)
+        if lines.length > 0:
+            var data = self.values()
+            for line in range(lines.count):
+                var start = lines.start(line)
+                var best = data[start]
+                var index = 0
+                for i in range(1, lines.length):
+                    var value = data[start + i * lines.stride]
+                    if _ordered_before[op=op](value, best):
+                        best = value
+                        index = i
+                indices[line] = Int32(index if best == best else lines.length)
+        return TypedTensor[DType.int32](
+            indices^, plan.shape.copy(), device=self._buffer.device
+        )
+
+    def argmax(
+        self, axis: Optional[Int] = None, *, keepdim: Bool = False
+    ) raises -> TypedTensor[DType.int32]:
+        return self._argextreme[_MAX_REDUCE](axis, keepdim)
+
+    def argmin(
+        self, axis: Optional[Int] = None, *, keepdim: Bool = False
+    ) raises -> TypedTensor[DType.int32]:
+        return self._argextreme[_MIN_REDUCE](axis, keepdim)
+
+    def sort(
+        self, dim: Int = -1, *, descending: Bool = False
+    ) raises -> Tuple[Self, TypedTensor[DType.int32]]:
+        if not self._layout.shape:
+            raise Error("sort requires a nonscalar tensor")
+        var lines = _AxisLines(self._layout.shape, dim, self._layout.size)
+        var input = self.values()
+        var sorted_values = input.copy()
+        var sorted_indices = List[Int32](length=len(input), fill=0)
+        for line in range(lines.count):
+            var start = lines.start(line)
+            var indices = _sort_line(
+                input, start, lines.stride, lines.length, descending
+            )
+            for i in range(lines.length):
+                sorted_values[start + i * lines.stride] = input[
+                    start + indices[i] * lines.stride
+                ]
+                sorted_indices[start + i * lines.stride] = Int32(indices[i])
+        return (
+            Self(sorted_values^, self.shape(), device=self._buffer.device),
+            TypedTensor[DType.int32](
+                sorted_indices^, self.shape(), device=self._buffer.device
+            ),
+        )
+
+    def argsort(
+        self, dim: Int = -1, *, descending: Bool = False
+    ) raises -> TypedTensor[DType.int32]:
+        return self.sort(dim, descending=descending)[1].copy()
+
+    def topk(
+        self,
+        k: Int,
+        dim: Int = -1,
+        *,
+        largest: Bool = True,
+        sorted_: Bool = True,
+    ) raises -> Tuple[Self, TypedTensor[DType.int32]]:
+        if not sorted_:
+            raise Error("topk with sorted_=False is not supported")
+        if not self._layout.shape:
+            raise Error("topk requires a nonscalar tensor")
+        var lines = _AxisLines(self._layout.shape, dim, self._layout.size)
+        if k < 0 or k > lines.length:
+            raise Error("topk count is outside axis length")
+        var cuts = List[Slice](length=lines.axis + 1, fill=Slice())
+        cuts[lines.axis] = Slice(stop=k)
+        var ordered = self.sort(dim, descending=largest)
+        return (ordered[0].slice(cuts), ordered[1].slice(cuts))
 
     def _with_scalar[
         src: DType, //, op: Int

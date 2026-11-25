@@ -1,6 +1,6 @@
 # tinygrad 0.14.0 behavior inventory
 
-The [tracked report](tinygrad-inventory.tsv) has 442 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 77 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 26 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
+The [tracked report](tinygrad-inventory.tsv) has 449 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 77 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 33 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
 
 ## Reproduce
 
@@ -21,13 +21,13 @@ Use `--write` after editing the inventory rules. Omit both flags to emit TSV on 
 ## Read the report
 
 - `milestone` is the first release responsible for the surface or behavior. Each invariant with different dtype or device requirements should get its own behavior row as it is specified. The report already splits empty reshape from general reshape and axis sum from whole-tensor sum.
-- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 264 rows, including 257 with exact test IDs.
+- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 271 rows, including 264 with exact test IDs.
 - `dtype_scope` and `device_scope` describe scope at the granularity currently known. For runtime and Tensor surface rows, the per-renderer and per-operation entries need expansion. Upstream dynamically filters dtypes by renderer, architecture, and emulation flags. For example, WebGPU has a restricted WGSL dtype set, and the native NV runtime provides the HEVC execution path. CUDA and NV have separate upstream runtime rows even though they can target the same hardware. [Base renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/__init__.py#L82) · [WGSL renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/wgsl.py#L114) · [NV allocator](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/runtime/ops_nv.py#L349)
 - `mojo` records an existing entry point where one is known. `local_test` identifies native or oracle coverage. `open` means evidence or behavior is incomplete, `unrun` means there is no run for that backend, and `blocked` means GPU verification was attempted and stopped at device initialization. `native-pass` means the named Mojo assertion passed. `oracle-pass` means the differential comparison against the CPU oracle passed within its tolerances. `compile-pass` means the expected compiler outcome was observed without a runtime assertion. These statuses apply to the scoped local behavior only.
 
 ## Named differential fixtures
 
-Both runners load the same tensor inputs. Each row has a `case.input` name, a comma-separated shape, and flattened FP32 values. A dash denotes an empty list. The native runner emits a tab-separated `case.result` name and JSON payload for each observation. The Python comparator checks record names, shapes, dtypes, and placement exactly, then checks values. The GPU replay compares values with the CPU oracle and independently checks that the Mojo data and gradient buffers are GPU-resident. [Shared fixture inputs](../tests/fixtures/tinygrad.tsv)
+Both runners load the same tensor inputs. Each row has a `case.input` name, a comma-separated shape, and flattened FP32 values. A dash denotes an empty list. The literals `inf`, `-inf`, and `nan` denote nonfinite values. The native runner emits a tab-separated `case.result` name and JSON payload for each observation. The Python comparator checks record names, shapes, dtypes, and placement exactly, then checks values. The GPU replay compares values with the CPU oracle and independently checks that the Mojo data and gradient buffers are GPU-resident. [Shared fixture inputs](../tests/fixtures/tinygrad.tsv)
 
 ```sh
 uv run --script tests/compare_tinygrad.py
@@ -38,7 +38,7 @@ pixi run --locked mojo run -I . tests/run_fixtures.mojo tests/fixtures/tinygrad.
 
 Storage fixture values compare exactly. The layer and open-case FP32 values allow an absolute tolerance of `1e-6` for backend rounding. SGD retains the original relative tolerance of `1e-5` and absolute tolerance of `1e-6`. Muon and AdamW retain absolute tolerances of `2e-6` for losses and `1e-5` for parameters. Discrete fields use exact comparison.
 
-The CPU baseline also requires three negative controls to fail at specific fields. For the axis control, tinygrad reduces the same rectangular input on axis 0 instead of -1, changing the output shape. The other two controls change the dtype label and flip one gradient sign in independent copies of the successful Mojo layer result.
+The named CPU replay requires five negative controls to fail at specific fields. The native runner reduces the axis fixture on both axes so the comparator can reject the alternate output shape. The other controls swap tied top-k indices, replace a softmax NaN with zero, change a dtype label, and flip a gradient sign.
 
 ## Session 02 evidence
 
@@ -102,3 +102,19 @@ The CPU chain exit case passed. The v0.2 through v0.5 gates remain open pending 
 The CPU comparison requires exact results for discrete values, error categories, classification, signed zeros, and the tested exponential boundary bit patterns. NaNs compare by category. Selected FP32 approximations allow relative tolerance `2e-6` and absolute tolerance `2e-7` for rounding and range reduction differences. The FP64 logarithm and mixed floating power allow `1e-12` relative and absolute tolerance. The FP32 graph fixture allows relative tolerance `5e-6` and absolute tolerance `5e-7` across its compound expression. Negative controls prove that flipping a zero or infinity sign, changing a NaN mask, or substituting a finite value for a NaN fails the comparison.
 
 Typed operators use existing host staging for GPU buffers. The FP32 graph uses native kernels for its covered arithmetic and math. Integer zero divisors, negative integer tensor exponents, and shift counts outside the element width raise local errors. Broad pointwise API coverage, weak or reflected scalar variants, typed autograd, additional dtype combinations, and RTX runtime behavior remain open. The v0.2 through v0.6 gates remain open and the package stays at v0.1.0.
+
+
+## Session 07 reduction evidence
+
+| Case | CPU evidence against tinygrad 0.14.0 | RTX evidence |
+| --- | --- | --- |
+| `axis_sum` | Kept negative axis, seeded backward, alternate axis, and invalid-axis rejection. | Builds for `sm_120`. Device initialization blocks runtime verification. |
+| `axis_reductions` | Multiple axes on a reversed and permuted view, omitted dimensions and keepdim, an explicit empty axis list, scalar and empty inputs, singleton variance, variance gradients, and gradients split across tied maxima. | Same blocker. |
+| `reduction_backward` | Products and gradients for zero, one, and multiple zero factors. The empty product is one. Inclusive sum scans and their seeded gradients match on a reversed and permuted view. | Same blocker. |
+| `stable_normalization` | Softmax, log-softmax, and logsumexp for extreme finite logits, infinities, NaNs, and empty reductions. The weighted softmax gradient matches. | Same blocker. |
+| `typed_reductions` | Signed and unsigned accumulator promotion, explicit accumulation dtypes, integer product overflow, half-precision roundoff, integer mean, and boolean empty identities. | Same blocker. |
+| `scans_ordering` | Cumulative sum, product, min and max, stable ties in sort and top-k, first extrema indices, flattened and empty arg reductions, and rejection of invalid top-k options. | Same blocker. |
+
+Shapes, dtypes, placements, discrete values, and nonfinite categories compare exactly. The mean, variance, standard deviation, and selected gradients allow relative tolerance `2e-6` and absolute tolerance `2e-7`. Stable-normalization values and gradients allow `5e-6` relative and `5e-7` absolute tolerance. The multi-axis logsumexp near 10,000 uses `2e-3` absolute tolerance, about two FP32 ULPs. Native assertions verify repeated seeded backward, seed shape validation, empty gradients, and saved reduction weights after writes through a typed alias.
+
+The FP32 graph reduces and scans on the selected device. Typed reductions, scans, and ordering stage through the host when the tensors use GPU storage. Broader dtype combinations, special-value ordering, scan rounding at long axis lengths, and graph support for cumulative product and extrema, typed ordering gradients, and additional statistical and normalization helpers remain open. The stored optimizer handle is still an open case. The v0.2 through v0.7 gates remain open, and the package version is 0.1.0.

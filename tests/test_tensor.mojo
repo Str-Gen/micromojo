@@ -1,6 +1,6 @@
 from std.math import inf, nan
 from std.testing import assert_almost_equal, assert_equal, assert_raises
-from mojograd import Tensor
+from mojograd import Slice, Tensor
 
 
 def neural_loss(x: Tensor, w: Tensor, b: Tensor) raises -> Tensor:
@@ -82,6 +82,38 @@ def test_saved_unary_input() raises:
     assert_almost_equal(x.grad()[0], Float32(0.6035534), atol=1e-6)
 
 
+def test_seeded_backward() raises:
+    var x = Tensor([1, 2, 3, 4], [2, 2], requires_grad=True)
+    var sums = x.sum(1)
+    with assert_raises(contains="seed shape must match"):
+        sums.backward(Tensor([2, -3], [2, 1]))
+    with assert_raises(contains="gradient is unavailable"):
+        _ = x.grad()
+    var seed = Tensor([-3, 2], [2]).slice([Slice(step=-1)])
+    sums.backward(seed)
+    sums.backward(seed)
+    assert_equal(x.grad(), [4, 4, -6, -6])
+    with assert_raises(contains="tracked output"):
+        seed.backward(seed)
+    var empty = Tensor([], [2, 0, 3], requires_grad=True)
+    empty.mean(-1).backward(Tensor([], [2, 0]))
+    assert_equal(len(empty.grad()), 0)
+
+
+def test_saved_reduction_weights() raises:
+    var storage = Tensor([1, 0, 3, 3], [4]).as_typed()
+    var x = Tensor.from_typed(storage, requires_grad=True)
+    var product = x.prod()
+    var peak = x.max()
+    storage.set_element(1, 7)
+    storage.set_element(2, -6)
+    product.backward()
+    assert_equal(x.grad(), [0, 9, 0, 0])
+    x.zero_grad()
+    peak.backward()
+    assert_equal(x.grad(), [0, 0, 0.5, 0.5])
+
+
 def test_errors() raises:
     with assert_raises(contains="data length"):
         _ = Tensor([1, 2], [1])
@@ -112,5 +144,7 @@ def main() raises:
     test_graph_lifetime()
     test_relu_special_values()
     test_saved_unary_input()
+    test_seeded_backward()
+    test_saved_reduction_weights()
     test_errors()
     print("All tensor tests passed.")

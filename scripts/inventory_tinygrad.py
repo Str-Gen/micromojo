@@ -30,7 +30,7 @@ TENSOR_GROUPS = {
     4: "arange linspace eye const dtype element_size is_floating_point",
     5: "contiguous contiguous_backward pad pad_to reshape tril triu",
     6: "__eq__ allclose",
-    7: ("sum min mean argmax argmin argsort cummax cummin cumprod cumsum logcumsumexp "
+    7: ("sum prod min max mean any all argmax argmin argsort cummax cummin cumprod cumsum logcumsumexp "
         "log_softmax logsumexp softmax softmin sort std std_mean topk var var_mean usum uprod"),
     8: "__getitem__ __setitem__ __delitem__ cat chunk split stack gather scatter scatter_reduce nonzero masked_select",
     9: "dot matmul __matmul__ __rmatmul__ einsum qr svd newton_schulz",
@@ -163,7 +163,21 @@ BEHAVIORS = [
      "tests/run_fixtures.mojo:layer_relu_backward", "oracle-pass", "blocked",
      "rectangular FP32 layer; scalar loss and all input/weight/bias gradients"),
     ("axis_sum", 7, "Tensor.sum", "backend/test_ops::TestOps.test_sum",
-     "Tensor.sum (whole-tensor only)", "tests/run_fixtures.mojo:axis_sum (unsupported)", "open", "open", "negative axis, keepdim, seeded gradient and invalid axis"),
+     "Tensor.sum + Tensor.backward", "tests/run_fixtures.mojo:axis_sum",
+     "oracle-pass", "blocked", "negative axis, keepdim, seeded gradient and invalid axis"),
+    ("axis_reductions", 7, "Tensor.var", "backend/test_ops::TestOps.test_var_axis",
+     "Tensor.sum + Tensor.mean + Tensor.min + Tensor.max + Tensor.variance + Tensor.std",
+     "tests/run_fixtures.mojo:axis_reductions", "oracle-pass", "blocked",
+     "multiple axes on a reversed and permuted view, empty and singleton cases, variance and tied-max gradients"),
+    ("product_backward", 7, "Tensor.prod", "backend/test_ops::TestOps.test_prod",
+     "Tensor.prod + Tensor.backward", "tests/run_fixtures.mojo:reduction_backward",
+     "oracle-pass", "blocked", "seeded gradients with zero, one and multiple zero factors; empty product identity"),
+    ("cumsum_backward", 7, "Tensor.cumsum", "backend/test_ops::TestOps.test_cumsum",
+     "Tensor.cumsum + Tensor.backward", "tests/run_fixtures.mojo:reduction_backward",
+     "oracle-pass", "blocked", "inclusive prefix sum and seeded gradient through a reversed and permuted view"),
+    ("stable_normalization", 7, "Tensor.softmax", "backend/test_ops::TestOps.test_softmax",
+     "Tensor.softmax + Tensor.log_softmax + Tensor.logsumexp", "tests/run_fixtures.mojo:stable_normalization",
+     "oracle-pass", "blocked", "large logits, infinities, NaNs, empty axes, and softmax gradient"),
     ("empty_view", 3, "Tensor.reshape", "backend/test_tensor::TestZeroShapeTensor.test_reshape",
      "Tensor.reshape", "tests/run_fixtures.mojo:empty_view", "oracle-pass", "blocked",
      "round-trip zero elements; reject reshape to scalar"),
@@ -430,6 +444,27 @@ def inventory(upstream):
            test_ids(upstream, "backend/test_ops::TestOps.test_div"), "float32", "CPU, RTX",
            "Tensor pointwise math and backward", "tests/run_fixtures.mojo:elementwise_backward",
            "oracle-pass", "blocked", "transcendental and division gradients through a strided view and broadcast")
+
+    yield ("typed_reductions", "behavior", 7, "Tensor.sum",
+           test_ids(upstream, "backend/test_ops::TestOps.test_sum_dtype_arg"),
+           "bool, int8, int16, int32, uint8, uint32, float16, float32", "CPU, RTX",
+           "TypedTensor.sum + TypedTensor.sum_as + TypedTensor.prod + TypedTensor.prod_as + TypedTensor.mean + TypedTensor.any + TypedTensor.all",
+           "tests/run_fixtures.mojo:typed_reductions", "oracle-pass", "blocked",
+           "accumulator promotion, explicit dtype, integer product overflow, half accumulation, boolean identities")
+
+    yield ("typed_scans", "behavior", 7, "Tensor.cummax",
+           test_ids(upstream, "backend/test_ops::TestOps.test_cummax"),
+           "int8, int32, float32", "CPU, RTX",
+           "TypedTensor.cumsum + TypedTensor.cumprod + TypedTensor.cummax + TypedTensor.cummin",
+           "tests/run_fixtures.mojo:scans_ordering", "oracle-pass", "blocked",
+           "negative axis, transposed input, first prefix extrema index, empty sum scan")
+
+    yield ("typed_ordering", "behavior", 7, "Tensor.topk",
+           test_ids(upstream, "backend/test_ops::TestOps.test_topk"),
+           "int8, int32, float32 (empty argmax)", "CPU, RTX",
+           "TypedTensor.sort + TypedTensor.argsort + TypedTensor.topk + TypedTensor.argmax + TypedTensor.argmin",
+           "tests/run_fixtures.mojo:scans_ordering", "oracle-pass", "blocked",
+           "stable ties in both directions, top and bottom selection, empty and flattened arg reductions, invalid top-k options")
 
     yield ("dtype_fp8_native_restriction", "behavior", 4, "dtype.fp8e4m3", "-",
            "FP8 E4M3", "CPU, sm_120 PTX renderer", "TypedTensor",

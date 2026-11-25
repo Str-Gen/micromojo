@@ -8,6 +8,14 @@ from std.sys import has_accelerator
 
 from .layout import _Layout, _layout_position
 from .pointwise import _float_unary, RECIPROCAL, LOG2
+from .reduction import (
+    _ADD_REDUCE,
+    _AxisLines,
+    _line_start,
+    _fold_identity,
+    _reduce_group,
+    _reduction_dims,
+)
 
 comptime ADD = 1
 comptime SUB = 2
@@ -22,6 +30,8 @@ comptime SUM_CHUNK = 10
 comptime MAT_AT = 11  # A transpose times B
 comptime MAT_BT = 12  # A times B transpose
 comptime SCALE = 13
+comptime EQUAL = 26
+comptime MASK_EQUAL = 27
 comptime _BLOCK = 128
 
 
@@ -304,6 +314,10 @@ def _evaluate[
             return x - y
         elif op == MUL:
             return x * y
+        elif op == EQUAL:
+            return 1 if x == y else 0
+        elif op == MASK_EQUAL:
+            return y if x == s else 0
         elif op == AXPBY:
             return s * x + t * y
         elif op == DIV_SQRT:
@@ -334,7 +348,7 @@ def _kernel[
 
 
 def _remap[
-    reduce: Bool
+    reduce: Bool, op: Int
 ](
     i: Int,
     src: ImmPointer[Float32, _],
@@ -342,36 +356,24 @@ def _remap[
     rank: Int,
     repeats: Int,
 ) -> Float32:
-    # dims stores aligned small and expanded shapes. Enumerate only coordinates
-    # that contribute to this output, so each thread owns one gradient.
-    var total: Float32 = 0
-    for j in range(repeats):
+    comptime if reduce:
+        return _reduce_group[op=op](i, src, dims, rank, repeats)
+    else:
         var coord = i
-        var repeated = j
         var offset = 0
         var stride = 1
-        for ax in reversed(range(rank)):
-            var small = Int(dims[unsafe_offset=ax])
-            var large = Int(dims[unsafe_offset=ax + rank])
-            comptime if reduce:
-                if small == 1:
-                    offset += repeated % large * stride
-                    repeated //= large
-                else:
-                    offset += coord % small * stride
-                    coord //= small
-                stride *= large
-            else:
-                if small != 1:
-                    offset += coord % large * stride
-                coord //= large
-                stride *= small
-        total += src[unsafe_offset=offset]
-    return total
+        for axis in reversed(range(rank)):
+            var small = Int(dims[unsafe_offset=axis])
+            var large = Int(dims[unsafe_offset=axis + rank])
+            if small != 1:
+                offset += coord % large * stride
+            coord //= large
+            stride *= small
+        return src[unsafe_offset=offset]
 
 
 def _remap_kernel[
-    reduce: Bool
+    reduce: Bool, op: Int
 ](
     src: ImmPointer[Float32, ImmUntrackedOrigin],
     dims: ImmPointer[Int64, ImmUntrackedOrigin],
@@ -382,9 +384,45 @@ def _remap_kernel[
 ):
     var i = global_idx.x
     if i < Int(size):
-        dst[unsafe_offset=i] = _remap[reduce](
+        dst[unsafe_offset=i] = _remap[reduce, op](
             i, src, dims, Int(rank), Int(repeats)
         )
+
+
+def _scan_sum_line[
+    reverse: Bool
+](
+    line: Int,
+    src: ImmPointer[Float32, _],
+    dst: MutPointer[Float32, _],
+    length: Int,
+    stride: Int,
+):
+    var start = _line_start(line, length, stride)
+    var step = stride
+    comptime if reverse:
+        start += (length - 1) * stride
+        step = -stride
+    var total = src[unsafe_offset=start]
+    dst[unsafe_offset=start] = total
+    for i in range(1, length):
+        var position = start + i * step
+        total += src[unsafe_offset=position]
+        dst[unsafe_offset=position] = total
+
+
+def _scan_sum_kernel[
+    reverse: Bool
+](
+    src: ImmPointer[Float32, ImmUntrackedOrigin],
+    dst: MutPointer[Float32, MutUntrackedOrigin],
+    count: Int64,
+    length: Int64,
+    stride: Int64,
+):
+    var line = global_idx.x
+    if line < Int(count):
+        _scan_sum_line[reverse](line, src, dst, Int(length), Int(stride))
 
 
 struct _Array(Copyable):
@@ -516,29 +554,56 @@ struct _Array(Copyable):
             x = x._run[SUM_CHUNK](x, ceildiv(x.size(), _BLOCK), x.size(), 0)
         return x^
 
+    def scan_sum[reverse: Bool = False](self, lines: _AxisLines) raises -> Self:
+        if lines.count == 0 or lines.length == 1:
+            return self.copy()
+        comptime if has_accelerator():
+            if case .Some(device) = self.buffer.device:
+                var result = Self(device, self.size())
+                comptime kernel = _scan_sum_kernel[reverse]
+                device._ctx[].enqueue_function[kernel](
+                    self.buffer.resident()[],
+                    result.buffer.resident()[],
+                    Int64(lines.count),
+                    Int64(lines.length),
+                    Int64(lines.stride),
+                    grid_dim=ceildiv(lines.count, _BLOCK),
+                    block_dim=_BLOCK,
+                )
+                return result^
+        var data = List[Float32](length=self.size(), fill=0)
+        for line in range(lines.count):
+            _scan_sum_line[reverse](
+                line,
+                self.buffer._allocation[].host.unsafe_ptr(),
+                data.unsafe_ptr(),
+                lines.length,
+                lines.stride,
+            )
+        return Self(data^)
+
     def remap[
-        reduce: Bool
+        reduce: Bool, op: Int = _ADD_REDUCE
     ](self, small: List[Int], large: List[Int], size: Int) raises -> Self:
         if size == self.size():
             return self.copy()
         if size == 0 or self.size() == 0:
-            return self.filled(size, 0)
-        comptime if reduce:
+            comptime if reduce:
+                return self.filled(size, _fold_identity[DType.float32, op]())
+            else:
+                return self.filled(size, 0)
+        comptime if reduce and op == _ADD_REDUCE:
             if size == 1:
                 return self.total()
         var rank = len(large)
-        var dims = List[Int64](length=2 * rank, fill=1)
-        for i in range(len(small)):
-            dims[rank - len(small) + i] = Int64(small[i])
-        for i in range(rank):
-            dims[rank + i] = Int64(large[i])
+        var dims = _reduction_dims(small, large)
         var repeats = self.size() // size if reduce else 1
         comptime if has_accelerator():
             if case .Some(device) = self.buffer.device:
                 ref ctx = device._ctx[]
                 var metadata = _Buffer[.int64].upload(device, dims)
                 var result = Self(device, size)
-                comptime kernel = _remap_kernel[reduce]
+                comptime kernel = _remap_kernel[reduce, op]
                 ctx.enqueue_function[kernel](
                     self.buffer.resident()[],
                     metadata.resident()[],
@@ -553,7 +618,7 @@ struct _Array(Copyable):
         var data = List[Float32](capacity=size)
         for i in range(size):
             data.append(
-                _remap[reduce](
+                _remap[reduce, op](
                     i,
                     self.buffer._allocation[].host.unsafe_ptr(),
                     dims.unsafe_ptr(),

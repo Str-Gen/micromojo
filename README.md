@@ -42,9 +42,26 @@ Each optimizer owns one parameter. Call `parameter()` in each forward pass to ge
 
 Construct CPU tensors with `Tensor(value)` or `Tensor(flat_values, shape)`. Construct GPU tensors with `Tensor.on_gpu(gpu, flat_values, shape)`. The scalar shape is `[]`. A zero dimension gives an empty tensor.
 
-Both backends support broadcasting for `+`, `-`, `*`, and `/`, rank-two matrix multiplication with `@` or `matmul()`, `relu()`, and whole-tensor `sum()` and `mean()`. FP32 expressions can use `reciprocal()`, `sqrt()`, `rsqrt()`, `sin()`, `cos()`, `tan()`, `exp()`, `exp2()`, `log()`, and `log2()`. Mark leaves with `requires_grad=True` and call `backward()` on a scalar loss.
+Both backends support broadcasting for `+`, `-`, `*`, and `/`, rank-two matrix multiplication with `@` or `matmul()`, `relu()`, and axis reductions. FP32 expressions can use `reciprocal()`, `sqrt()`, `rsqrt()`, `sin()`, `cos()`, `tan()`, `exp()`, `exp2()`, `log()`, and `log2()`. Mark leaves with `requires_grad=True` and call `backward()` on a scalar loss.
 
 Tensor copies share their graph node. The accessors `shape()`, `values()`, and `grad()` return independent lists. On GPU, `values()`, `grad()`, and `item()` synchronize and copy results to the host.
+
+## Reductions and scans
+
+`Tensor` provides `sum`, `prod`, `mean`, `min`, `max`, `variance`, `std`, and `logsumexp`. Pass one axis, use `axes=[...]` for multiple axes, or omit axes to reduce the whole tensor. Negative axes count from the end. With `keepdim=True`, reduced dimensions have length one. Call `backward(gradient)` to seed a tracked output with a tensor of the same shape and placement.
+
+```mojo
+from mojograd import Tensor
+
+def main() raises:
+    var x = Tensor([1, 2, 3, 4, 5, 6], [2, 3], requires_grad=True)
+    var totals = x.sum(-1, keepdim=True)
+    totals.backward(Tensor([2, -3], [2, 1]))
+    print(totals.values())  # [6.0, 15.0]
+    print(x.grad())         # [2.0, 2.0, 2.0, -3.0, -3.0, -3.0]
+```
+
+FP32 tensors also support `cumsum`, `softmax`, and `log_softmax` with backward. Softmax and log-softmax subtract a per-slice maximum before exponentiation. `TypedTensor` provides dtype-aware reductions, inclusive scans, and ordering and selection through `sort`, `argsort`, `topk`, `argmax`, and `argmin`. Ordering preserves the original indices of equal finite values. See the inventory for verified cases. [Behavior inventory](docs/tinygrad-inventory.md)
 
 ## Movement and views
 
@@ -63,7 +80,7 @@ def main() raises:
     print(dense.values())  # [2, 5, 3, 6, 2, 5, 3, 6]
 ```
 
-Movement views retain their allocation through `realize()`. `contiguous()` gathers mapped layouts into row-major storage and can share storage for an existing contiguous range. Zero padding is a masked view. A nonzero fill materializes the padded result. `set_element()` writes one flat logical index through an untracked view and rejects writes to virtual padding. FP32 movement participates in scalar backward, including summing the gradient contributions of repeated elements.
+Movement views retain their allocation through `realize()`. `contiguous()` gathers mapped layouts into row-major storage and can share storage for an existing contiguous range. Zero padding is a masked view. A nonzero fill materializes the padded result. `set_element()` writes one flat logical index through an untracked view and rejects writes to virtual padding. FP32 movement participates in backward, including summing the gradient contributions of repeated elements.
 
 ## Concrete dtypes
 
@@ -111,7 +128,7 @@ pixi run test-gpu
 uv run --script tests/compare_tinygrad.py --gpu
 ```
 
-The differential runner compares shared fixtures against tinygrad 0.14.0 on CPU. It checks the layer loss and gradients and the Muon and AdamW training checkpoints and final parameters on each requested Mojo backend. The CPU replay also covers SGD, storage views, movement and aliasing, and the concrete dtype matrix. It also checks pointwise values and FP32 gradients through broadcasting and movement. Negative controls cover axis, dtype, gradients, signed zero, infinity, and NaN. Omit `--gpu` for a CPU-only comparison. The inventory documents fixture inputs, tolerances, and open cases. [Behavior inventory](docs/tinygrad-inventory.md)
+The differential runner compares shared fixtures against tinygrad 0.14.0 on CPU. It checks the layer loss and gradients and the Muon and AdamW training checkpoints and final parameters on each requested Mojo backend. The CPU replay also covers SGD, storage views, movement and aliasing, and the concrete dtype matrix. It also checks pointwise values, axis reductions, scans, ordering, and FP32 gradients through broadcasting and movement. Negative controls cover axis, tie order, dtype, gradients, signed zero, infinity, and NaN. Omit `--gpu` for a CPU-only comparison. The inventory documents fixture inputs, tolerances, and open cases. [Behavior inventory](docs/tinygrad-inventory.md)
 
 ## Roadmap
 
