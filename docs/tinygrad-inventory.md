@@ -485,3 +485,15 @@ model and graph fixtures now link from the corresponding surface rows.
 Each link identifies a tested subset. The 109 scoped contracts have
 104 CPU oracle passes, four native passes and one compile-only pass.
 The 420 remaining rows are open on CPU.
+
+The `sm_120` and `gfx942` fixture binaries reproduced all three new
+fixtures in CPU mode. The NVIDIA single- and two-device runs stopped
+at NVML initialization with code 9. The AMD run stopped at the missing
+`libamdhip64.so`. The full fixture runner emitted Apple M4 AIR on
+Linux. Physical Metal execution remains open.
+
+The offline classifier and Llama inference replay both pass from
+fresh locked Mojo/MAX and tinygrad environments. The CPU report records
+process timings, peak resident memory and build costs. The v0.23 gate
+remains open pending inventory closure and target hardware evidence.
+[Reproduction and performance results](../benchmarks/README.md#offline-classifier-and-gguf-transformer-on-cpu)
