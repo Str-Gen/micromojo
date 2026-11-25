@@ -12,6 +12,7 @@ from std.math import (
     log2,
     sin,
     sqrt,
+    tanh,
     trunc,
 )
 from std.sys import is_gpu, llvm_intrinsic
@@ -28,6 +29,8 @@ comptime TRUNC = 22
 comptime FLOOR = 23
 comptime CEIL = 24
 comptime ROUND = 25
+comptime SIGMOID = 38
+comptime TANH = 39
 
 
 def _float_unary[dtype: DType, //, op: Int](x: Scalar[dtype]) -> Scalar[dtype]:
@@ -64,6 +67,11 @@ def _float_unary[dtype: DType, //, op: Int](x: Scalar[dtype]) -> Scalar[dtype]:
                 result = llvm_intrinsic[
                     intrinsic, Scalar[work], has_side_effect=False
                 ](value)
+        case == TANH:
+            result = tanh(value)
+        case == SIGMOID:
+            var decay = _float_unary[EXP](-abs(value))
+            result = (1 if value >= 0 else decay) / (1 + decay)
         case == LOG:
             result = log(value)
         case == LOG2:

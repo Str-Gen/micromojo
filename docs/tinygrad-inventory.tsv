@@ -77,8 +77,8 @@ Tensor.avg_pool2d	tensor	12	tinygrad/mixin/op.py:1290::OpMixin.avg_pool2d	test/b
 Tensor.backward	tensor	10	tinygrad/tensor.py:657::Tensor.backward	test/unit/test_gradient.py::TestTensorGradient.test_multiple_backward	per operation	per backend	Tensor.backward	-	open	open	-
 Tensor.batchnorm	tensor	13	tinygrad/mixin/op.py:1666::OpMixin.batchnorm	-	per operation	per backend	-	-	open	open	-
 Tensor.bfloat16	tensor	4	tinygrad/mixin/dtype.py:136::DTypeMixin.bfloat16	-	per operation	per backend	-	-	open	open	-
-Tensor.binary_crossentropy	tensor	13	tinygrad/mixin/op.py:1696::OpMixin.binary_crossentropy	test/backend/test_ops.py::TestOps.test_binary_crossentropy	per operation	per backend	-	-	open	open	-
-Tensor.binary_crossentropy_logits	tensor	13	tinygrad/mixin/op.py:1710::OpMixin.binary_crossentropy_logits	-	per operation	per backend	-	-	open	open	-
+Tensor.binary_crossentropy	tensor	13	tinygrad/mixin/op.py:1696::OpMixin.binary_crossentropy	test/backend/test_ops.py::TestOps.test_binary_crossentropy	per operation	per backend	binary_crossentropy	-	open	open	-
+Tensor.binary_crossentropy_logits	tensor	13	tinygrad/mixin/op.py:1710::OpMixin.binary_crossentropy_logits	-	per operation	per backend	binary_crossentropy_logits	-	open	open	-
 Tensor.bitcast	tensor	4	tinygrad/mixin/dtype.py:35::DTypeMixin.bitcast	test/backend/test_dtype.py::TestDType.test_bitcast	per operation	per backend	TypedTensor.bitcast	-	open	open	-
 Tensor.bitwise_and	tensor	6	tinygrad/mixin/elementwise.py:155::ElementwiseMixin.bitwise_and	-	per operation	per backend	-	-	open	open	-
 Tensor.bitwise_not	tensor	6	tinygrad/mixin/elementwise.py:141::ElementwiseMixin.bitwise_not	test/backend/test_ops.py::TestOps.test_bitwise_not	per operation	per backend	-	-	open	open	-
@@ -104,7 +104,7 @@ Tensor.conv_transpose2d	tensor	12	tinygrad/mixin/op.py:1609::OpMixin.conv_transp
 Tensor.copysign	tensor	6	tinygrad/mixin/elementwise.py:406::ElementwiseMixin.copysign	test/backend/test_ops.py::TestOps.test_copysign	per operation	per backend	-	-	open	open	-
 Tensor.cos	tensor	6	tinygrad/mixin/elementwise.py:497::ElementwiseMixin.cos	test/backend/test_ops.py::TestOps.test_cos	per operation	per backend	-	-	open	open	-
 Tensor.cosh	tensor	6	tinygrad/mixin/elementwise.py:1042::ElementwiseMixin.cosh	test/backend/test_ops.py::TestOps.test_cosh	per operation	per backend	-	-	open	open	-
-Tensor.cross_entropy	tensor	13	tinygrad/mixin/op.py:1750::OpMixin.cross_entropy	-	per operation	per backend	-	-	open	open	-
+Tensor.cross_entropy	tensor	13	tinygrad/mixin/op.py:1750::OpMixin.cross_entropy	-	per operation	per backend	cross_entropy	-	open	open	-
 Tensor.cummax	tensor	7	tinygrad/mixin/op.py:801::OpMixin.cummax	test/backend/test_ops.py::TestOps.test_cummax	per operation	per backend	-	-	open	open	-
 Tensor.cummin	tensor	7	tinygrad/mixin/op.py:819::OpMixin.cummin	test/backend/test_ops.py::TestOps.test_cummin	per operation	per backend	-	-	open	open	-
 Tensor.cumprod	tensor	7	tinygrad/mixin/op.py:787::OpMixin.cumprod	test/backend/test_ops.py::TestOps.test_cumprod	per operation	per backend	-	-	open	open	-
@@ -167,10 +167,10 @@ Tensor.item	tensor	3	tinygrad/mixin/op.py:22::OpMixin.item	-	per operation	per b
 Tensor.kaiming_normal	tensor	11	tinygrad/mixin/rand.py:224::RandMixin.kaiming_normal	test/unit/test_randomness.py::TestRandomness.test_kaiming_normal	per operation	per backend	-	-	open	open	-
 Tensor.kaiming_uniform	tensor	11	tinygrad/mixin/rand.py:208::RandMixin.kaiming_uniform	test/unit/test_randomness.py::TestRandomness.test_kaiming_uniform	per operation	per backend	-	-	open	open	-
 Tensor.keccak	tensor	23	tinygrad/mixin/op.py:1896::OpMixin.keccak	-	per operation	per backend	-	-	open	open	-
-Tensor.layernorm	tensor	13	tinygrad/mixin/op.py:1648::OpMixin.layernorm	test/backend/test_nn.py::TestNN.test_layernorm	per operation	per backend	-	-	open	open	-
+Tensor.layernorm	tensor	13	tinygrad/mixin/op.py:1648::OpMixin.layernorm	test/backend/test_nn.py::TestNN.test_layernorm	per operation	per backend	layer_norm	-	open	open	-
 Tensor.leaky_relu	tensor	6	tinygrad/mixin/elementwise.py:741::ElementwiseMixin.leaky_relu	test/backend/test_ops.py::TestOps.test_leaky_relu	per operation	per backend	-	-	open	open	-
 Tensor.lerp	tensor	6	tinygrad/mixin/elementwise.py:1078::ElementwiseMixin.lerp	test/backend/test_ops.py::TestOps.test_lerp	per operation	per backend	-	-	open	open	-
-Tensor.linear	tensor	13	tinygrad/mixin/op.py:1257::OpMixin.linear	test/backend/test_nn.py::TestNN.test_linear	per operation	per backend	-	-	open	open	-
+Tensor.linear	tensor	13	tinygrad/mixin/op.py:1257::OpMixin.linear	test/backend/test_nn.py::TestNN.test_linear	per operation	per backend	linear (out-by-in weight)	-	open	open	-
 Tensor.linear_with_vars	tensor	18	tinygrad/tensor.py:404::Tensor.linear_with_vars	-	per operation	per backend	-	-	open	open	-
 Tensor.linspace	tensor	4	tinygrad/mixin/op.py:198::OpMixin.linspace	-	per operation	per backend	-	-	open	open	-
 Tensor.log	tensor	6	tinygrad/mixin/elementwise.py:827::ElementwiseMixin.log	test/backend/test_ops.py::TestOps.test_log	per operation	per backend	-	-	open	open	-
@@ -207,7 +207,7 @@ Tensor.ndim	tensor	3	tinygrad/mixin/movement.py:27::MovementMixin.ndim	test/back
 Tensor.ne	tensor	6	tinygrad/mixin/elementwise.py:329::ElementwiseMixin.ne	-	per operation	per backend	-	-	open	open	-
 Tensor.neg	tensor	6	tinygrad/mixin/elementwise.py:70::ElementwiseMixin.neg	test/backend/test_ops.py::TestOps.test_neg	per operation	per backend	-	-	open	open	-
 Tensor.newton_schulz	tensor	9	tinygrad/mixin/op.py:1877::OpMixin.newton_schulz	test/unit/test_linalg.py::TestLinAlg.test_newton_schulz	per operation	per backend	-	-	open	open	-
-Tensor.nll_loss	tensor	13	tinygrad/mixin/op.py:1777::OpMixin.nll_loss	test/backend/test_ops.py::TestOps.test_nll_loss	per operation	per backend	-	-	open	open	-
+Tensor.nll_loss	tensor	13	tinygrad/mixin/op.py:1777::OpMixin.nll_loss	test/backend/test_ops.py::TestOps.test_nll_loss	per operation	per backend	nll_loss	-	open	open	-
 Tensor.nonzero	tensor	8	tinygrad/mixin/op.py:1211::OpMixin.nonzero	test/backend/test_ops.py::TestOps.test_nonzero	per operation	per backend	-	-	open	open	-
 Tensor.normal	tensor	11	tinygrad/mixin/rand.py:141::RandMixin.normal	test/unit/test_randomness.py::TestRandomness.test_normal	per operation	per backend	-	-	open	open	-
 Tensor.normalize	tensor	13	tinygrad/mixin/op.py:612::OpMixin.normalize	test/backend/test_ops.py::TestOps.test_normalize	per operation	per backend	-	-	open	open	-
@@ -243,7 +243,7 @@ Tensor.roll	tensor	5	tinygrad/mixin/movement.py:537::MovementMixin.roll	test/bac
 Tensor.round	tensor	6	tinygrad/mixin/elementwise.py:887::ElementwiseMixin.round	test/backend/test_ops.py::TestOps.test_round	per operation	per backend	-	-	open	open	-
 Tensor.rshift	tensor	6	tinygrad/mixin/elementwise.py:351::ElementwiseMixin.rshift	test/backend/test_ops.py::TestOps.test_rshift	per operation	per backend	-	-	open	open	-
 Tensor.rsqrt	tensor	6	tinygrad/mixin/elementwise.py:817::ElementwiseMixin.rsqrt	test/backend/test_ops.py::TestOps.test_rsqrt	per operation	per backend	-	-	open	open	-
-Tensor.scaled_dot_product_attention	tensor	13	tinygrad/mixin/rand.py:298::RandMixin.scaled_dot_product_attention	test/backend/test_ops.py::TestOps.test_scaled_dot_product_attention	per operation	per backend	-	-	open	open	-
+Tensor.scaled_dot_product_attention	tensor	13	tinygrad/mixin/rand.py:298::RandMixin.scaled_dot_product_attention	test/backend/test_ops.py::TestOps.test_scaled_dot_product_attention	per operation	per backend	scaled_dot_product_attention	-	open	open	-
 Tensor.scaled_uniform	tensor	11	tinygrad/mixin/rand.py:176::RandMixin.scaled_uniform	test/unit/test_randomness.py::TestRandomness.test_scaled_uniform	per operation	per backend	-	-	open	open	-
 Tensor.scatter	tensor	8	tinygrad/mixin/op.py:1139::OpMixin.scatter	test/backend/test_ops.py::TestOps.test_scatter	per operation	per backend	Tensor.scatter; TypedTensor.scatter	-	open	open	-
 Tensor.scatter_reduce	tensor	8	tinygrad/mixin/op.py:1098::OpMixin.scatter_reduce	test/backend/test_ops.py::TestOps.test_scatter_reduce	per operation	per backend	Tensor.scatter_sum; TypedTensor.scatter_sum (sum)	-	open	open	-
@@ -257,7 +257,7 @@ Tensor.shard_like	tensor	20	tinygrad/tensor.py:583::Tensor.shard_like	test/unit/
 Tensor.short	tensor	4	tinygrad/mixin/dtype.py:139::DTypeMixin.short	-	per operation	per backend	-	-	open	open	-
 Tensor.shrink	tensor	5	tinygrad/mixin/movement.py:193::MovementMixin.shrink	-	per operation	per backend	Tensor.shrink; TypedTensor.shrink	-	open	open	-
 Tensor.shrink_to	tensor	5	tinygrad/mixin/movement.py:277::MovementMixin.shrink_to	-	per operation	per backend	-	-	open	open	-
-Tensor.sigmoid	tensor	6	tinygrad/mixin/elementwise.py:682::ElementwiseMixin.sigmoid	test/backend/test_ops.py::TestOps.test_sigmoid	per operation	per backend	-	-	open	open	-
+Tensor.sigmoid	tensor	6	tinygrad/mixin/elementwise.py:682::ElementwiseMixin.sigmoid	test/backend/test_ops.py::TestOps.test_sigmoid	per operation	per backend	Tensor.sigmoid	-	open	open	-
 Tensor.sign	tensor	6	tinygrad/mixin/elementwise.py:897::ElementwiseMixin.sign	test/backend/test_ops.py::TestOps.test_sign	per operation	per backend	-	-	open	open	-
 Tensor.silu	tensor	6	tinygrad/mixin/elementwise.py:805::ElementwiseMixin.silu	test/backend/test_ops.py::TestOps.test_silu	per operation	per backend	-	-	open	open	-
 Tensor.sin	tensor	6	tinygrad/mixin/elementwise.py:487::ElementwiseMixin.sin	test/backend/test_ops.py::TestOps.test_sin	per operation	per backend	-	-	open	open	-
@@ -268,7 +268,7 @@ Tensor.softmin	tensor	7	tinygrad/mixin/op.py:712::OpMixin.softmin	test/backend/t
 Tensor.softplus	tensor	6	tinygrad/mixin/elementwise.py:996::ElementwiseMixin.softplus	test/backend/test_ops.py::TestOps.test_softplus	per operation	per backend	-	-	open	open	-
 Tensor.softsign	tensor	6	tinygrad/mixin/elementwise.py:1068::ElementwiseMixin.softsign	test/backend/test_ops.py::TestOps.test_softsign	per operation	per backend	-	-	open	open	-
 Tensor.sort	tensor	7	tinygrad/mixin/op.py:916::OpMixin.sort	test/backend/test_ops.py::TestOps.test_sort	per operation	per backend	-	-	open	open	-
-Tensor.sparse_categorical_crossentropy	tensor	13	tinygrad/mixin/op.py:1725::OpMixin.sparse_categorical_crossentropy	test/backend/test_ops.py::TestOps.test_sparse_categorical_crossentropy	per operation	per backend	-	-	open	open	-
+Tensor.sparse_categorical_crossentropy	tensor	13	tinygrad/mixin/op.py:1725::OpMixin.sparse_categorical_crossentropy	test/backend/test_ops.py::TestOps.test_sparse_categorical_crossentropy	per operation	per backend	sparse_categorical_crossentropy	-	open	open	-
 Tensor.split	tensor	8	tinygrad/mixin/movement.py:424::MovementMixin.split	test/backend/test_ops.py::TestOps.test_split	per operation	per backend	Tensor.split; TypedTensor.split	-	open	open	-
 Tensor.sqrt	tensor	6	tinygrad/mixin/elementwise.py:477::ElementwiseMixin.sqrt	test/backend/test_ops.py::TestOps.test_sqrt	per operation	per backend	-	-	open	open	-
 Tensor.square	tensor	6	tinygrad/mixin/elementwise.py:572::ElementwiseMixin.square	-	per operation	per backend	-	-	open	open	-
@@ -281,7 +281,7 @@ Tensor.sum	tensor	7	tinygrad/mixin/reduce.py:20::ReduceMixin.sum	test/backend/te
 Tensor.svd	tensor	9	tinygrad/mixin/op.py:1821::OpMixin.svd	-	per operation	per backend	Tensor.svd	-	open	open	-
 Tensor.swish	tensor	6	tinygrad/mixin/elementwise.py:793::ElementwiseMixin.swish	test/backend/test_ops.py::TestOps.test_swish	per operation	per backend	-	-	open	open	-
 Tensor.tan	tensor	6	tinygrad/mixin/elementwise.py:917::ElementwiseMixin.tan	test/backend/test_ops.py::TestOps.test_tan	per operation	per backend	-	-	open	open	-
-Tensor.tanh	tensor	6	tinygrad/mixin/elementwise.py:754::ElementwiseMixin.tanh	test/backend/test_ops.py::TestOps.test_tanh	per operation	per backend	-	-	open	open	-
+Tensor.tanh	tensor	6	tinygrad/mixin/elementwise.py:754::ElementwiseMixin.tanh	test/backend/test_ops.py::TestOps.test_tanh	per operation	per backend	Tensor.tanh	-	open	open	-
 Tensor.threefry	tensor	11	tinygrad/mixin/elementwise.py:454::ElementwiseMixin.threefry	-	per operation	per backend	-	-	open	open	-
 Tensor.to	tensor	20	tinygrad/tensor.py:543::Tensor.to	test/backend/test_multitensor.py::TestMultiTensor.test_to	per operation	transfers and sharding	-	-	open	open	-
 Tensor.to_	tensor	20	tinygrad/tensor.py:553::Tensor.to_	test/backend/test_multitensor.py::TestMultiTensor.test_to	per operation	transfers and sharding	-	-	open	open	-
@@ -305,23 +305,23 @@ Tensor.view	tensor	5	tinygrad/mixin/movement.py:284::MovementMixin.view	test/bac
 Tensor.where	tensor	6	tinygrad/mixin/elementwise.py:422::ElementwiseMixin.where	test/backend/test_ops.py::TestOps.test_where	per operation	per backend	-	-	open	open	-
 Tensor.zeros	tensor	4	tinygrad/mixin/creation.py:106::CreationMixin.zeros	-	per operation	per backend	TypedTensor.zeros	-	open	open	-
 Tensor.zeros_like	tensor	4	tinygrad/mixin/creation.py:122::CreationMixin.zeros_like	-	per operation	per backend	-	-	open	open	-
-nn.BatchNorm	api	13	tinygrad/nn/__init__.py:8::BatchNorm	-	per operation	per backend	-	-	open	open	-
+nn.BatchNorm	api	13	tinygrad/nn/__init__.py:8::BatchNorm	-	per operation	per backend	BatchNorm	-	open	open	-
 nn.BatchNorm2d	api	13	tinygrad/nn/__init__.py:60::BatchNorm2d	test/backend/test_nn.py::TestNN.test_batchnorm2d	per operation	per backend	-	-	open	open	-
 nn.BatchNorm3d	api	13	tinygrad/nn/__init__.py:60::BatchNorm3d	test/backend/test_nn.py::TestNN.test_batchnorm3d	per operation	per backend	-	-	open	open	-
-nn.Conv1d	api	13	tinygrad/nn/__init__.py:62::Conv1d	test/backend/test_nn.py::TestNN.test_conv1d	per operation	per backend	-	-	open	open	-
-nn.Conv2d	api	13	tinygrad/nn/__init__.py:80::Conv2d	test/backend/test_nn.py::TestNN.test_conv2d	per operation	per backend	-	-	open	open	-
-nn.ConvTranspose1d	api	13	tinygrad/nn/__init__.py:111::ConvTranspose1d	-	per operation	per backend	-	-	open	open	-
-nn.ConvTranspose2d	api	13	tinygrad/nn/__init__.py:130::ConvTranspose2d	-	per operation	per backend	-	-	open	open	-
-nn.Linear	api	13	tinygrad/nn/__init__.py:156::Linear	test/backend/test_nn.py::TestNN.test_linear	per operation	per backend	-	-	open	open	-
-nn.GroupNorm	api	13	tinygrad/nn/__init__.py:179::GroupNorm	test/backend/test_nn.py::TestNN.test_groupnorm	per operation	per backend	-	-	open	open	-
-nn.InstanceNorm	api	13	tinygrad/nn/__init__.py:209::InstanceNorm	-	per operation	per backend	-	-	open	open	-
-nn.LayerNorm	api	13	tinygrad/nn/__init__.py:235::LayerNorm	test/backend/test_nn.py::TestNN.test_layernorm	per operation	per backend	-	-	open	open	-
-nn.LayerNorm2d	api	13	tinygrad/nn/__init__.py:263::LayerNorm2d	-	per operation	per backend	-	-	open	open	-
-nn.RMSNorm	api	13	tinygrad/nn/__init__.py:281::RMSNorm	test/backend/test_nn.py::TestNN.test_rmsnorm	per operation	per backend	-	-	open	open	-
-nn.Embedding	api	13	tinygrad/nn/__init__.py:377::Embedding	test/backend/test_nn.py::TestNN.test_embedding	per operation	per backend	-	-	open	open	-
-nn.LSTMCell	api	13	tinygrad/nn/__init__.py:398::LSTMCell	-	per operation	per backend	-	-	open	open	-
-nn.datasets.mnist	api	13	tinygrad/nn/datasets.py:4::mnist	-	per operation	per backend	-	-	open	open	-
-nn.datasets.cifar	api	13	tinygrad/nn/datasets.py:10::cifar	-	per operation	per backend	-	-	open	open	-
+nn.Conv1d	api	13	tinygrad/nn/__init__.py:62::Conv1d	test/backend/test_nn.py::TestNN.test_conv1d	per operation	per backend	Conv2d (single spatial dimension)	-	open	open	-
+nn.Conv2d	api	13	tinygrad/nn/__init__.py:80::Conv2d	test/backend/test_nn.py::TestNN.test_conv2d	per operation	per backend	Conv2d	-	open	open	-
+nn.ConvTranspose1d	api	13	tinygrad/nn/__init__.py:111::ConvTranspose1d	-	per operation	per backend	ConvTranspose2d (single spatial dimension)	-	open	open	-
+nn.ConvTranspose2d	api	13	tinygrad/nn/__init__.py:130::ConvTranspose2d	-	per operation	per backend	ConvTranspose2d	-	open	open	-
+nn.Linear	api	13	tinygrad/nn/__init__.py:156::Linear	test/backend/test_nn.py::TestNN.test_linear	per operation	per backend	Linear	-	open	open	-
+nn.GroupNorm	api	13	tinygrad/nn/__init__.py:179::GroupNorm	test/backend/test_nn.py::TestNN.test_groupnorm	per operation	per backend	GroupNorm	-	open	open	-
+nn.InstanceNorm	api	13	tinygrad/nn/__init__.py:209::InstanceNorm	-	per operation	per backend	InstanceNorm	-	open	open	-
+nn.LayerNorm	api	13	tinygrad/nn/__init__.py:235::LayerNorm	test/backend/test_nn.py::TestNN.test_layernorm	per operation	per backend	LayerNorm	-	open	open	-
+nn.LayerNorm2d	api	13	tinygrad/nn/__init__.py:263::LayerNorm2d	-	per operation	per backend	LayerNorm2d	-	open	open	-
+nn.RMSNorm	api	13	tinygrad/nn/__init__.py:281::RMSNorm	test/backend/test_nn.py::TestNN.test_rmsnorm	per operation	per backend	RMSNorm	-	open	open	-
+nn.Embedding	api	13	tinygrad/nn/__init__.py:377::Embedding	test/backend/test_nn.py::TestNN.test_embedding	per operation	per backend	Embedding	-	open	open	-
+nn.LSTMCell	api	13	tinygrad/nn/__init__.py:398::LSTMCell	-	per operation	per backend	LSTMCell	-	open	open	-
+nn.datasets.mnist	api	13	tinygrad/nn/datasets.py:4::mnist	-	per operation	per backend	mnist (local extracted IDX files)	-	open	open	-
+nn.datasets.cifar	api	13	tinygrad/nn/datasets.py:10::cifar	-	per operation	per backend	cifar (local extracted binary batches)	-	open	open	-
 nn.optim.Optimizer	api	14	tinygrad/nn/optim.py:7::Optimizer	test/backend/test_optim.py::TestOptim.test_duped_weights	per operation	per backend	-	-	open	open	-
 nn.optim.Optimizer.zero_grad	api	14	tinygrad/nn/optim.py:29::Optimizer.zero_grad	-	per operation	per backend	-	-	open	open	-
 nn.optim.Optimizer.step	api	14	tinygrad/nn/optim.py:35::Optimizer.step	-	per operation	per backend	-	-	open	open	-
@@ -415,6 +415,15 @@ dtype.float16	dtype	4	tinygrad/dtype.py:130::DTypes.float16	test/backend/test_dt
 dtype.bfloat16	dtype	4	tinygrad/dtype.py:131::DTypes.bfloat16	test/backend/test_dtype.py::TestBFloat16Type.test_casts_to	bfloat16	per renderer and architecture	-	-	open	open	16-bit scalar
 dtype.float32	dtype	4	tinygrad/dtype.py:132::DTypes.float32	test/backend/test_dtype.py::TestFloatDType.test_casts_to	float32	per renderer and architecture	-	-	open	open	32-bit scalar
 dtype.float64	dtype	4	tinygrad/dtype.py:133::DTypes.float64	test/backend/test_dtype.py::TestDoubleDType.test_casts_to	float64	per renderer and architecture	-	-	open	open	64-bit scalar
+offline_classifier	behavior	13	nn.BatchNorm	test/models/test_end2end.py::TestEnd2End.test_conv_mnist	float32 model, uint8 images and labels, int64 count	CPU, RTX	Conv2d + BatchNorm + Linear + cross_entropy	tests/run_fixtures.mojo:offline_classifier	oracle-pass	blocked	fixed offline images and labels; two training steps with logits, losses, six parameter gradients, running mean and unbiased variance; final parameters and eval
+normalization_layers	behavior	13	nn.LayerNorm	test/backend/test_nn.py::TestNN.test_layernorm	float32	CPU, RTX	LayerNorm + GroupNorm + RMSNorm + BatchNorm	tests/run_fixtures.mojo:normalization_layers	oracle-pass	blocked	seeded input gradients, multi-axis normalization and eval without running state
+spatial_layers	behavior	13	nn.ConvTranspose2d	test/backend/test_nn.py::TestNN.test_conv_transpose2d	float32	CPU, RTX	Conv2d + ConvTranspose2d + LayerNorm2d + InstanceNorm	tests/run_fixtures.mojo:spatial_layers	oracle-pass	blocked	seeded grouped kernels, same padding with anisotropic dilation, output padding, and weight and input gradients
+embedding_lookup	behavior	13	nn.Embedding	test/backend/test_nn.py::TestNN.test_embedding	float32 weights, int32 indices	CPU, RTX	Embedding	tests/run_fixtures.mojo:sequence_layers	oracle-pass	blocked	seeded weight, two-dimensional integer indices, repeated gradient accumulation and zero for out-of-range indices
+recurrent_cell	behavior	13	nn.LSTMCell	test/backend/test_nn.py::TestNN.test_lstm_cell	float32	CPU, RTX	LSTMCell	tests/run_fixtures.mojo:sequence_layers	oracle-pass	blocked	two recurrent steps, implicit zero state and explicit recurrent state, seeded parameters and all parameter gradients
+attention_layer	behavior	13	Tensor.scaled_dot_product_attention	test/backend/test_ops.py::TestOps.test_scaled_dot_product_attention_gqa	float32 tensors, bool mask	CPU, RTX	scaled_dot_product_attention	tests/run_fixtures.mojo:attention_layer	oracle-pass	blocked	rectangular grouped-query attention with causal, boolean and additive masks, seeded dropout and gradients of query, key and value
+categorical_losses	behavior	13	Tensor.cross_entropy	test/backend/test_ops.py::TestOps.test_cross_entropy_smoothing	float32 logits and weights, float32 or int32 targets	CPU, RTX	cross_entropy + sparse_categorical_crossentropy + nll_loss	tests/run_fixtures.mojo:categorical_losses	oracle-pass	blocked	smoothed integer and differentiable dense targets, large logits, ignored labels and weighted NLL
+binary_losses	behavior	13	Tensor.binary_crossentropy_logits	test/backend/test_ops.py::TestOps.test_binary_crossentropy_logits_pos_weights	float32	CPU, RTX	binary_crossentropy + binary_crossentropy_logits	tests/run_fixtures.mojo:categorical_losses	oracle-pass	blocked	probability BCE, positive weights, large finite logits and input gradients
+offline_records	behavior	13	nn.datasets.cifar	test/null/test_real_world.py::TestRealWorld.test_forward_cifar	uint8	CPU, RTX	decode_cifar + decode_idx	tests/run_fixtures.mojo:offline_records	oracle-pass	blocked	planar CIFAR image bytes and labels compared with the packaged parser; native rejection of truncated CIFAR and IDX records
 spatial_convolution	behavior	12	Tensor.conv2d	test/backend/test_ops.py::TestOps.test_grouped_conv2d	float32	CPU, RTX	Tensor.conv2d	tests/run_fixtures.mojo:spatial_convolution	oracle-pass	blocked	grouped and dilated correlation of a reversed view, asymmetric pad and crop, input/weight/bias adjoints and group error
 spatial_transposed	behavior	12	Tensor.conv_transpose2d	test/backend/test_ops.py::TestOps.test_output_padded_conv_transpose2d	float32	CPU, RTX	Tensor.conv_transpose2d	tests/run_fixtures.mojo:spatial_transposed	oracle-pass	blocked	grouped transposed correlation with dilation, anisotropic stride, asymmetric and output padding and seeded adjoints
 spatial_rank	behavior	12	Tensor.conv2d	test/backend/test_ops.py::TestOps.test_padded_conv3d	float32	CPU, RTX	Tensor.conv2d	tests/run_fixtures.mojo:spatial_rank	oracle-pass	blocked	padded 3D output and two gradients, asymmetric strided 1D output and mixed second derivative

@@ -5,3 +5,29 @@ from .dtype import promote_dtype
 from .typed_tensor import TypedTensor
 from .layout import Slice
 from .random import RNG
+from .nn import (
+    BatchNorm,
+    Conv2d,
+    Embedding,
+    GroupNorm,
+    LayerNorm,
+    Linear,
+    LSTMCell,
+    RMSNorm,
+)
+from .nn import (
+    BatchNorm2d,
+    BatchNorm3d,
+    ConvTranspose2d,
+    InstanceNorm,
+    LayerNorm2d,
+)
+from .nn import layer_norm, linear, scaled_dot_product_attention
+from .losses import (
+    binary_crossentropy,
+    cross_entropy,
+    sparse_categorical_crossentropy,
+    binary_crossentropy_logits,
+    nll_loss,
+)
+from .datasets import cifar, decode_cifar, decode_idx, mnist

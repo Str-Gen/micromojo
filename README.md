@@ -70,6 +70,35 @@ def main() raises:
 
 Pooling operates over the trailing axes specified by the kernel. Stride defaults to the kernel size. Average pooling supports `ceil_mode` and `count_include_pad`. `max_pool2d_with_indices()` returns values and flattened INT32 spatial indices for `max_unpool2d()`. `interpolate(size)` resizes the trailing axes using linear, `nearest`, or `nearest-exact` sampling. Linear interpolation supports `align_corners`. These operations compose with seeded backward.
 
+## Layers, losses, and offline data
+
+Layers with random weights take an explicit `RNG`. Their FP32 parameters are tracked leaves. Pass `device=gpu` when constructing layers for GPU inputs. BatchNorm uses batch statistics and updates running state with `training=True`. The default call uses the running statistics when tracking is enabled. Read the state through `running_mean()`, `running_var()`, and `num_batches_tracked`.
+
+```mojo
+from mojograd import BatchNorm, Conv2d, Linear, RNG, Tensor, TypedTensor, cross_entropy
+
+def main() raises:
+    var rng = RNG(349)
+    var conv = Conv2d(rng, 1, 2, [2, 2])
+    var norm = BatchNorm(2)
+    var head = Linear(rng, 2, 3)
+    var images = Tensor([0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1], [2, 1, 3, 3])
+    var labels = TypedTensor[.int32]([0, 2], [2])
+    var features = norm(conv(images), training=True).relu().avg_pool2d([2, 2])
+    var loss = cross_entropy(head(features.reshape([2, 2])), labels)
+    loss.backward()
+    var weight = head.weight.copy()
+    weight.assign(weight.sgd(0.125))
+    weight.zero_grad()
+    print(loss.item())
+```
+
+`cross_entropy` accepts integer labels or dense targets with the class axis at 1, or 0 for a vector. `sparse_categorical_crossentropy` takes class-last logits and supports ignored labels. The binary losses accept probabilities or logits, and `nll_loss` takes log-probabilities and optional class weights.
+
+`Embedding` accepts typed integer indices. `LSTMCell` returns the next hidden and cell state as a tuple. `scaled_dot_product_attention` takes an explicit RNG and supports causal, boolean and additive masks, grouped-query attention, and training dropout.
+
+`mnist(directory)` reads extracted MNIST or Fashion-MNIST IDX files. `cifar(directory)` reads the five CIFAR-10 binary training batches and the test batch. Both return `((train_images, train_labels), (test_images, test_labels))` with UINT8 NCHW images and labels. Use `decode_idx` or `decode_cifar` for bytes already in memory.
+
 ## Reductions and scans
 
 `Tensor` provides `sum`, `prod`, `mean`, `min`, `max`, `variance`, `std`, and `logsumexp`. Pass one axis, use `axes=[...]` for multiple axes, or omit axes to reduce the whole tensor. Negative axes count from the end. With `keepdim=True`, reduced dimensions have length one. Call `backward(gradient)` to seed a tracked output with a tensor of the same shape and placement.
@@ -192,7 +221,7 @@ pixi run test-gpu
 uv run --script tests/compare_tinygrad.py --gpu
 ```
 
-The differential runner compares shared fixtures against tinygrad 0.14.0 on CPU. It checks the layer loss and gradients and the Muon and AdamW training checkpoints and final parameters on each requested Mojo backend. The CPU replay also covers SGD, storage views, movement and aliasing, and the concrete dtype matrix. It also checks pointwise values, axis reductions, scans, ordering, indexed reads and writes, FP32 gradients through broadcasting and movement, vector and batched products, einsum, QR and SVD invariants, seeded sampling and initialization, and dropout in train and eval modes. Negative controls cover axis, tie order, dtype, gradients, signed zero, infinity, NaN, RNG advancement, and distribution bias. Omit `--gpu` for a CPU-only comparison. The inventory documents fixture inputs, tolerances, and open cases. [Behavior inventory](docs/tinygrad-inventory.md)
+The differential runner compares shared fixtures against tinygrad 0.14.0 on CPU. It checks the layer loss and gradients and the Muon and AdamW training checkpoints and final parameters on each requested Mojo backend. The CPU replay also covers SGD, storage views, movement and aliasing, and the concrete dtype matrix. It also checks pointwise values, axis reductions, scans, ordering, indexed reads and writes, FP32 gradients through broadcasting and movement, vector and batched products, einsum, QR and SVD invariants, seeded sampling and initialization, and dropout in train and eval modes. The offline classifier fixture compares two updates and an eval pass against tinygrad. Negative controls cover axis, tie order, dtype, gradients, signed zero, infinity, NaN, RNG advancement, distribution bias, and running normalization variance. Omit `--gpu` for a CPU-only comparison. The inventory documents fixture inputs, tolerances, and open cases. [Behavior inventory](docs/tinygrad-inventory.md)
 
 ## Roadmap
 

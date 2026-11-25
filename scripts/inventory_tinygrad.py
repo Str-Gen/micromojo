@@ -114,6 +114,12 @@ BASELINE_ENTRY_POINTS = {
     "__mul__": "Tensor.__mul__", "__matmul__": "Tensor.__matmul__", "add": "Tensor.__add__",
     "sub": "Tensor.__sub__", "mul": "Tensor.__mul__", "dot": "Tensor.dot", "matmul": "Tensor.matmul",
     "einsum": "Tensor.einsum", "qr": "Tensor.qr", "svd": "Tensor.svd",
+    "linear": "linear (out-by-in weight)", "layernorm": "layer_norm",
+    "sigmoid": "Tensor.sigmoid", "tanh": "Tensor.tanh",
+    "scaled_dot_product_attention": "scaled_dot_product_attention",
+    "cross_entropy": "cross_entropy", "sparse_categorical_crossentropy": "sparse_categorical_crossentropy",
+    "binary_crossentropy": "binary_crossentropy", "binary_crossentropy_logits": "binary_crossentropy_logits",
+    "nll_loss": "nll_loss",
     "conv2d": "Tensor.conv2d", "conv_transpose2d": "Tensor.conv_transpose2d",
     "avg_pool2d": "Tensor.avg_pool2d", "max_pool2d": "Tensor.max_pool2d + Tensor.max_pool2d_with_indices",
     "max_unpool2d": "Tensor.max_unpool2d", "interpolate": "Tensor.interpolate",
@@ -135,6 +141,15 @@ BASELINE_ENTRY_POINTS = {
     "cast": "TypedTensor.cast", "bitcast": "TypedTensor.bitcast", "dtype": "TypedTensor.dtype",
     "arange": "TypedTensor.arange (integer)", "element_size": "TypedTensor.element_size",
 }
+NN_ENTRY_POINTS = {
+    f"nn.{name}": name for name in (
+        "BatchNorm", "Conv2d", "ConvTranspose2d", "Embedding", "GroupNorm", "InstanceNorm",
+        "LayerNorm", "LayerNorm2d", "Linear", "LSTMCell", "RMSNorm",
+    )
+} | {"nn.Conv1d": "Conv2d (single spatial dimension)",
+     "nn.ConvTranspose1d": "ConvTranspose2d (single spatial dimension)",
+     "nn.datasets.mnist": "mnist (local extracted IDX files)",
+     "nn.datasets.cifar": "cifar (local extracted binary batches)"}
 # Runtime capabilities are source classifications, independent of hardware access.
 RUNTIMES = {
     "AMD": ("AMD GPUs via HCQ, device queues and transfers", "device/test_amd_llvm::TestAMDLLVM.test_compiler"),
@@ -171,6 +186,34 @@ MODULES = {
 # Scoped contracts where a partial implementation or a gap is already known.
 # Named differential fixtures and native assertion-only coverage are identified below.
 BEHAVIORS = [
+    ("offline_classifier", 13, "nn.BatchNorm", "models/test_end2end::TestEnd2End.test_conv_mnist",
+     "Conv2d + BatchNorm + Linear + cross_entropy", "tests/run_fixtures.mojo:offline_classifier",
+     "oracle-pass", "blocked",
+     "fixed offline images and labels; two training steps with logits, losses, six parameter gradients, running mean and unbiased variance; final parameters and eval"),
+    ("normalization_layers", 13, "nn.LayerNorm", "backend/test_nn::TestNN.test_layernorm",
+     "LayerNorm + GroupNorm + RMSNorm + BatchNorm", "tests/run_fixtures.mojo:normalization_layers",
+     "oracle-pass", "blocked", "seeded input gradients, multi-axis normalization and eval without running state"),
+    ("spatial_layers", 13, "nn.ConvTranspose2d", "backend/test_nn::TestNN.test_conv_transpose2d",
+     "Conv2d + ConvTranspose2d + LayerNorm2d + InstanceNorm", "tests/run_fixtures.mojo:spatial_layers",
+     "oracle-pass", "blocked", "seeded grouped kernels, same padding with anisotropic dilation, output padding, and weight and input gradients"),
+    ("embedding_lookup", 13, "nn.Embedding", "backend/test_nn::TestNN.test_embedding",
+     "Embedding", "tests/run_fixtures.mojo:sequence_layers", "oracle-pass", "blocked",
+     "seeded weight, two-dimensional integer indices, repeated gradient accumulation and zero for out-of-range indices"),
+    ("recurrent_cell", 13, "nn.LSTMCell", "backend/test_nn::TestNN.test_lstm_cell",
+     "LSTMCell", "tests/run_fixtures.mojo:sequence_layers", "oracle-pass", "blocked",
+     "two recurrent steps, implicit zero state and explicit recurrent state, seeded parameters and all parameter gradients"),
+    ("attention_layer", 13, "Tensor.scaled_dot_product_attention", "backend/test_ops::TestOps.test_scaled_dot_product_attention_gqa",
+     "scaled_dot_product_attention", "tests/run_fixtures.mojo:attention_layer", "oracle-pass", "blocked",
+     "rectangular grouped-query attention with causal, boolean and additive masks, seeded dropout and gradients of query, key and value"),
+    ("categorical_losses", 13, "Tensor.cross_entropy", "backend/test_ops::TestOps.test_cross_entropy_smoothing",
+     "cross_entropy + sparse_categorical_crossentropy + nll_loss", "tests/run_fixtures.mojo:categorical_losses",
+     "oracle-pass", "blocked", "smoothed integer and differentiable dense targets, large logits, ignored labels and weighted NLL"),
+    ("binary_losses", 13, "Tensor.binary_crossentropy_logits", "backend/test_ops::TestOps.test_binary_crossentropy_logits_pos_weights",
+     "binary_crossentropy + binary_crossentropy_logits", "tests/run_fixtures.mojo:categorical_losses",
+     "oracle-pass", "blocked", "probability BCE, positive weights, large finite logits and input gradients"),
+    ("offline_records", 13, "nn.datasets.cifar", "null/test_real_world::TestRealWorld.test_forward_cifar",
+     "decode_cifar + decode_idx", "tests/run_fixtures.mojo:offline_records", "oracle-pass", "blocked",
+     "planar CIFAR image bytes and labels compared with the packaged parser; native rejection of truncated CIFAR and IDX records"),
     ("spatial_convolution", 12, "Tensor.conv2d", "backend/test_ops::TestOps.test_grouped_conv2d",
      "Tensor.conv2d", "tests/run_fixtures.mojo:spatial_convolution", "oracle-pass", "blocked",
      "grouped and dilated correlation of a reversed view, asymmetric pad and crop, input/weight/bias adjoints and group error"),
@@ -296,6 +339,11 @@ BEHAVIORS = [
      "native-pass", "blocked", "broadcast and reduce gradients, including repeated backward"),
 ]
 BEHAVIOR_DTYPES = {
+    "offline_classifier": "float32 model, uint8 images and labels, int64 count",
+    "embedding_lookup": "float32 weights, int32 indices",
+    "attention_layer": "float32 tensors, bool mask",
+    "categorical_losses": "float32 logits and weights, float32 or int32 targets",
+    "offline_records": "uint8",
     "spatial_pooling": "float32 values, int32 indices",
     "spatial_unpool": "float32 values, int32 indices",
     "random_streams": "float16, bfloat16, float32, float64",
@@ -481,7 +529,7 @@ def inventory(upstream):
             if identifier == "uop.ops" and name == "UOp.variable":
                 api = "Variable"
             mojo = {"nn.optim.SGD": "Tensor.sgd", "nn.optim.AdamW": "AdamW",
-                    "nn.optim.Muon": "Muon", "Buffer": "_Buffer"}.get(api, "-")
+                    "nn.optim.Muon": "Muon", "Buffer": "_Buffer"}.get(api, NN_ENTRY_POINTS.get(api, "-"))
             yield (api, "api", target, source_location(path, name, definitions_by_name[name]),
                    find_test(upstream, api, target), "per operation", "per backend", mojo, "-", "open", "open", "-")
 

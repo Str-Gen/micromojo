@@ -5,6 +5,29 @@ from std.math import inf, isnan, nan
 from std.testing import assert_equal, assert_raises
 
 from mojograd import AdamW, GPU, Muon, RNG, Slice, Tensor, TypedTensor
+from mojograd import (
+    BatchNorm,
+    Conv2d,
+    Embedding,
+    GroupNorm,
+    LayerNorm,
+    Linear,
+    LSTMCell,
+    RMSNorm,
+)
+from mojograd import ConvTranspose2d, InstanceNorm, LayerNorm2d
+from mojograd import (
+    binary_crossentropy,
+    binary_crossentropy_logits,
+    cross_entropy,
+    decode_cifar,
+    decode_idx,
+    nll_loss,
+)
+from mojograd import (
+    scaled_dot_product_attention,
+    sparse_categorical_crossentropy,
+)
 
 
 @fieldwise_init
@@ -1109,6 +1132,288 @@ def spatial_interpolation(fixture: Fixture) raises:
     fixture.emit_string("bad_align", "error")
 
 
+def offline_classifier(fixture: Fixture) raises:
+    var rng = RNG(349)
+    var conv = Conv2d(rng, 1, 2, [2, 2], device=fixture.device)
+    var norm = BatchNorm(2, momentum=0.3, device=fixture.device)
+    var head = Linear(rng, 2, 3, device=fixture.device)
+    var images: List[UInt8] = [0, 0, 8, 3, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 4]
+    for pixel in fixture.tensor("pixels").values():
+        images.append(UInt8(pixel))
+    var labels: List[UInt8] = [0, 0, 8, 1, 0, 0, 0, 3]
+    for label in fixture.tensor("labels").values():
+        labels.append(UInt8(label))
+    var batch = decode_idx(images, labels, device=fixture.device)
+    var x = Tensor.from_typed(batch[0].cast[.float32]())._scaled(1.0 / 16)
+    fixture.emit("images", batch[0])
+    fixture.emit("labels", batch[1])
+    var parameters: List[Tensor] = [conv.weight.copy(), head.weight.copy()]
+    if case .Some(bias) = conv.bias:
+        parameters.append(bias.copy())
+    if case .Some(weight) = norm.weight:
+        parameters.append(weight.copy())
+    if case .Some(bias) = norm.bias:
+        parameters.append(bias.copy())
+    if case .Some(bias) = head.bias:
+        parameters.append(bias.copy())
+    var names = [
+        "conv_weight",
+        "head_weight",
+        "conv_bias",
+        "norm_weight",
+        "norm_bias",
+        "head_bias",
+    ]
+    var stored_mean = norm.running_mean()
+    var stored_var = norm.running_var()
+    for step in range(2):
+        var suffix = "_" + String(step)
+        var features = norm(conv(x), training=True).relu().avg_pool2d([3, 3])
+        var logits = head(features.reshape([3, 2]))
+        var loss = cross_entropy(logits, batch[1])
+        loss.backward()
+        fixture.emit("logits" + suffix, logits)
+        fixture.emit("loss" + suffix, loss)
+        if case .Some(mean) = stored_mean:
+            fixture.emit("running_mean" + suffix, mean)
+        if case .Some(variance) = stored_var:
+            fixture.emit("running_var" + suffix, variance)
+        for i in range(len(parameters)):
+            ref parameter = parameters[i]
+            fixture.emit_gradient("d_" + names[i] + suffix, parameter)
+            parameter.assign(parameter.sgd(0.125))
+            parameter.zero_grad()
+    for i in range(len(parameters)):
+        fixture.emit("final_" + names[i], parameters[i])
+    var features = norm(conv(x)).relu().avg_pool2d([3, 3])
+    var logits = head(features.reshape([3, 2]))
+    fixture.emit("eval_logits", logits)
+    fixture.emit("eval_loss", cross_entropy(logits, batch[1]))
+    if case .Some(mean) = stored_mean:
+        fixture.emit("eval_running_mean", mean)
+    if case .Some(variance) = stored_var:
+        fixture.emit("eval_running_var", variance)
+    fixture.emit(
+        "batches",
+        TypedTensor[.int64].scalar(
+            Int64(norm.num_batches_tracked), device=fixture.device
+        ),
+    )
+
+
+def normalization_layers(fixture: Fixture) raises:
+    var x = fixture.tensor("x", tracked=True)
+    var seed = fixture.tensor("seed")
+    var layer = LayerNorm([2, 3], device=fixture.device)
+    var group = GroupNorm(2, 2, device=fixture.device)
+    var rms = RMSNorm(3, device=fixture.device)
+    var batch = BatchNorm(
+        2, affine=False, track_running_stats=False, device=fixture.device
+    )
+    var outputs: List[Tensor] = [layer(x), group(x), rms(x), batch(x)]
+    var names = ["layer", "group", "rms", "batch"]
+    for i in range(len(outputs)):
+        fixture.emit(names[i], outputs[i])
+        fixture.emit("d_" + names[i], outputs[i].gradient([x.copy()], seed)[0])
+    with assert_raises():
+        _ = LayerNorm([3, 2], device=fixture.device)(x)
+    fixture.emit_string("bad_shape", "error")
+
+
+def spatial_layers(fixture: Fixture) raises:
+    var rng = RNG(341)
+    var x = fixture.tensor("x", tracked=True)
+    var forward = Conv2d(
+        rng,
+        2,
+        4,
+        [2, 2],
+        dilation=[1, 2],
+        groups=2,
+        same_padding=True,
+        bias=False,
+        device=fixture.device,
+    )
+    var transpose = ConvTranspose2d(
+        rng,
+        4,
+        2,
+        [2, 2],
+        stride=[2, 1],
+        groups=2,
+        output_padding=[1, 0],
+        device=fixture.device,
+    )
+    var latent = forward(x)
+    var upsampled = transpose(latent)
+    var layers = LayerNorm2d([2], device=fixture.device)
+    var instance = InstanceNorm(2, affine=False, device=fixture.device)
+    var output = layers(upsampled) + instance(upsampled)
+    var grads = (
+        (output * fixture.tensor("seed"))
+        .sum()
+        .gradient([x.copy(), forward.weight.copy(), transpose.weight.copy()])
+    )
+    fixture.emit("latent", latent)
+    fixture.emit("upsampled", upsampled)
+    fixture.emit("output", output)
+    fixture.emit("dx", grads[0])
+    fixture.emit("d_forward", grads[1])
+    fixture.emit("d_transpose", grads[2])
+    with assert_raises():
+        _ = Conv2d(
+            rng,
+            2,
+            4,
+            [2, 2],
+            same_padding=True,
+            stride=[2],
+            device=fixture.device,
+        )
+    fixture.emit_string("bad_stride", "error")
+
+
+def sequence_layers(fixture: Fixture) raises:
+    var rng = RNG(117)
+    var embed = Embedding(rng, 4, 3, device=fixture.device)
+    var cell = LSTMCell(rng, 3, 2, device=fixture.device)
+    var lookup = embed(fixture.tensor("indices").as_typed().cast[.int32]())
+    var state = cell(lookup.select(1, 0))
+    var final_state = cell(
+        lookup.select(1, 1), (state[0].copy(), state[1].copy())
+    )
+    var loss = (final_state[0] * fixture.tensor("seed")).sum() + final_state[
+        1
+    ].sum()
+    loss.backward()
+    fixture.emit("embedding", lookup)
+    fixture.emit("initial_hidden", state[0])
+    fixture.emit("hidden", final_state[0])
+    fixture.emit("cell", final_state[1])
+    fixture.emit_gradient("d_embedding", embed.weight)
+    fixture.emit_gradient("d_weight_ih", cell.weight_ih)
+    fixture.emit_gradient("d_weight_hh", cell.weight_hh)
+    if case .Some(bias) = cell.bias_ih:
+        fixture.emit_gradient("d_bias_ih", bias)
+    if case .Some(bias) = cell.bias_hh:
+        fixture.emit_gradient("d_bias_hh", bias)
+
+
+def attention_layer(fixture: Fixture) raises:
+    var rng = RNG(913)
+    var q = fixture.tensor("q", tracked=True)
+    var k = fixture.tensor("k", tracked=True)
+    var v = fixture.tensor("v", tracked=True)
+    var mask = fixture.tensor("mask").as_typed().cast[.bool]()
+    var causal = scaled_dot_product_attention(
+        q, k, v, rng, is_causal=True, enable_gqa=True
+    )
+    var masked = scaled_dot_product_attention(
+        q,
+        k,
+        v,
+        rng,
+        mask,
+        enable_gqa=True,
+        training=True,
+        dropout_p=0.25,
+    )
+    var additive = scaled_dot_product_attention(
+        q,
+        k,
+        v,
+        rng,
+        attn_mask=fixture.tensor("additive"),
+        enable_gqa=True,
+    )
+    fixture.emit("causal", causal)
+    fixture.emit("masked", masked)
+    fixture.emit("additive", additive)
+    var gradients = (causal + masked + additive).gradient(
+        [q.copy(), k.copy(), v.copy()], fixture.tensor("seed")
+    )
+    fixture.emit("dq", gradients[0])
+    fixture.emit("dk", gradients[1])
+    fixture.emit("dv", gradients[2])
+    with assert_raises():
+        _ = scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            rng,
+            attn_mask=fixture.tensor("additive"),
+            is_causal=True,
+            enable_gqa=True,
+        )
+    fixture.emit_string("two_masks", "error")
+
+
+def categorical_losses(fixture: Fixture) raises:
+    var x = fixture.tensor("logits", tracked=True)
+    var labels = fixture.tensor("labels").as_typed().cast[.int32]()
+    var dense = fixture.tensor("dense", tracked=True)
+    var integer = cross_entropy(
+        x, labels, reduction="none", label_smoothing=0.2
+    )
+    var soft = cross_entropy(x, dense, reduction="sum", label_smoothing=0.1)
+    var sparse = sparse_categorical_crossentropy(
+        x.permute([0, 2, 1]),
+        labels,
+        label_smoothing=0.25,
+        ignore_index=2,
+    )
+    var loss = integer.mean() + soft + sparse
+    loss.backward()
+    fixture.emit("integer", integer)
+    fixture.emit("dense", soft)
+    fixture.emit("sparse", sparse)
+    fixture.emit_gradient("dx", x)
+    fixture.emit_gradient("dtarget", dense)
+    var probabilities = fixture.tensor("probabilities", tracked=True)
+    var binary = binary_crossentropy(probabilities, fixture.tensor("binary"))
+    binary.backward()
+    fixture.emit("binary", binary)
+    fixture.emit_gradient("d_binary", probabilities)
+    var raw_logits = fixture.tensor("binary_logits", tracked=True)
+    var weighted = binary_crossentropy_logits(
+        raw_logits,
+        fixture.tensor("binary"),
+        pos_weight=fixture.tensor("positive_weight"),
+    )
+    weighted.backward()
+    fixture.emit("weighted_binary", weighted)
+    fixture.emit_gradient("d_weighted_binary", raw_logits)
+    var weights = fixture.tensor("class_weight", tracked=True)
+    var nll = nll_loss(
+        x.log_softmax(1), labels, weight=weights.copy(), ignore_index=2
+    )
+    var gradients = nll.gradient([x.copy(), weights.copy()])
+    fixture.emit("nll", nll)
+    fixture.emit("d_nll", gradients[0])
+    fixture.emit("d_class_weight", gradients[1])
+    with assert_raises():
+        _ = cross_entropy(x, labels, label_smoothing=1.5)
+    fixture.emit_string("bad_smoothing", "error")
+
+
+def offline_records(fixture: Fixture) raises:
+    var data = List[UInt8](capacity=2 * 3073)
+    for record in range(2):
+        data.append(UInt8(8 - record))
+        for i in range(3072):
+            data.append(UInt8((i + 11 * record + (i // 1024) * 3) % 256))
+    var batch = decode_cifar(data, device=fixture.device)
+    fixture.emit("cifar_images", batch[0])
+    fixture.emit("cifar_labels", batch[1])
+    data.append(0)
+    with assert_raises():
+        _ = decode_cifar(data, device=fixture.device)
+    fixture.emit_string("truncated_cifar", "error")
+    with assert_raises():
+        _ = decode_idx([0, 0, 8, 3], [0, 0, 8, 1], device=fixture.device)
+    fixture.emit_string("truncated_idx", "error")
+
+
 def main() raises:
     var args = argv()
     if len(args) < 4:
@@ -1125,6 +1430,20 @@ def main() raises:
     for index in range(3, len(args)):
         fixture.name = String(args[index])
         match fixture.name:
+            case "offline_classifier":
+                offline_classifier(fixture)
+            case "normalization_layers":
+                normalization_layers(fixture)
+            case "spatial_layers":
+                spatial_layers(fixture)
+            case "sequence_layers":
+                sequence_layers(fixture)
+            case "attention_layer":
+                attention_layer(fixture)
+            case "categorical_losses":
+                categorical_losses(fixture)
+            case "offline_records":
+                offline_records(fixture)
             case "spatial_convolution":
                 spatial_convolution(fixture)
             case "spatial_transposed":

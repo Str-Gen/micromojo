@@ -14,6 +14,7 @@ from importlib.metadata import version
 from pathlib import Path
 from statistics import fmean, pvariance
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from tinygrad import Tensor, dtypes, nn
 from tinygrad.device import Device
@@ -800,7 +801,148 @@ def spatial_interpolation(tensor):
     return results | {"bad_mode": "error", "bad_align": "error"}
 
 
+def offline_classifier(tensor):
+    Tensor.manual_seed(349)
+    conv = nn.Conv2d(1, 2, 2)
+    norm = nn.BatchNorm(2, momentum=0.3)
+    head = nn.Linear(2, 3)
+    parameters = dict(conv_weight=conv.weight, head_weight=head.weight, conv_bias=conv.bias,
+                      norm_weight=norm.weight, norm_bias=norm.bias, head_bias=head.bias)
+    images = tensor("pixels").cast(dtypes.uint8)
+    labels = tensor("labels").cast(dtypes.uint8)
+    x = images.float() / 16
+    outputs = dict(images=images, labels=labels)
+
+    def classify():
+        return head(norm(conv(x)).relu().avg_pool2d((3, 3)).reshape(3, 2))
+
+    with Context(TRAINING=1):
+        optim = nn.optim.SGD(list(parameters.values()), lr=0.125)
+        for step in range(2):
+            optim.zero_grad()
+            logits = classify()
+            loss = logits.cross_entropy(labels)
+            loss.backward()
+            outputs[f"logits_{step}"] = logits.realize()
+            outputs[f"loss_{step}"] = loss.realize()
+            outputs[f"running_mean_{step}"] = norm.running_mean.clone().realize()
+            outputs[f"running_var_{step}"] = norm.running_var.clone().realize()
+            outputs.update({f"d_{name}_{step}": param.grad.realize() for name, param in parameters.items()})
+            optim.step()
+    outputs.update({f"final_{name}": param for name, param in parameters.items()})
+    with Context(TRAINING=0):
+        outputs["eval_logits"] = classify()
+        outputs["eval_loss"] = outputs["eval_logits"].cross_entropy(labels)
+        outputs["eval_running_mean"] = norm.running_mean
+        outputs["eval_running_var"] = norm.running_var
+        outputs["batches"] = norm.num_batches_tracked
+    return {name: typed_tensor_result(value) for name, value in outputs.items()}
+
+
+def normalization_layers(tensor):
+    x, seed = tensor("x"), tensor("seed")
+    layer, group, rms = nn.LayerNorm((2, 3)), nn.GroupNorm(2, 2), nn.RMSNorm(3)
+    batch = nn.BatchNorm(2, affine=False, track_running_stats=False)
+    outputs = {}
+    with Context(TRAINING=0):
+        for name, module in dict(layer=layer, group=group, rms=rms, batch=batch).items():
+            y = module(x)
+            outputs[name] = y
+            outputs[f"d_{name}"] = y.gradient(x, gradient=seed)[0]
+    expected_error(lambda: nn.LayerNorm((3, 2))(x), AssertionError)
+    return {name: typed_tensor_result(value) for name, value in outputs.items()} | {"bad_shape": "error"}
+
+
+def spatial_layers(tensor):
+    Tensor.manual_seed(341)
+    x = tensor("x")
+    forward = nn.Conv2d(2, 4, (2, 2), dilation=(1, 2), groups=2, padding="same", bias=False)
+    transpose = nn.ConvTranspose2d(4, 2, (2, 2), stride=(2, 1), groups=2, output_padding=(1, 0))
+    latent = forward(x)
+    upsampled = transpose(latent)
+    output = nn.LayerNorm2d(2)(upsampled) + nn.InstanceNorm(2, affine=False)(upsampled)
+    dx, dw, dt = (output * tensor("seed")).sum().gradient(x, forward.weight, transpose.weight)
+    expected_error(lambda: nn.Conv2d(2, 4, (2, 2), stride=2, padding="same"), ValueError)
+    return {name: typed_tensor_result(value) for name, value in
+            dict(latent=latent, upsampled=upsampled, output=output, dx=dx, d_forward=dw,
+                 d_transpose=dt).items()} | {"bad_stride": "error"}
+
+
+def sequence_layers(tensor):
+    Tensor.manual_seed(117)
+    embed, cell = nn.Embedding(4, 3), nn.LSTMCell(3, 2)
+    # The reference comparison uses its portable gather-by-mask lowering.
+    with Context(USE_ATOMICS=0):
+        lookup = embed(tensor("indices").cast(dtypes.int32))
+        initial_hidden, initial_cell = cell(lookup[:, 0])
+        h, c = cell(lookup[:, 1], (initial_hidden, initial_cell))
+        loss = (h * tensor("seed")).sum() + c.sum()
+        targets = dict(d_embedding=embed.weight, d_weight_ih=cell.weight_ih, d_weight_hh=cell.weight_hh,
+                       d_bias_ih=cell.bias_ih, d_bias_hh=cell.bias_hh)
+        outputs = dict(embedding=lookup, initial_hidden=initial_hidden, hidden=h, cell=c)
+        outputs.update(zip(targets, loss.gradient(*targets.values()), strict=True))
+        return {name: typed_tensor_result(value) for name, value in outputs.items()}
+
+
+def attention_layer(tensor):
+    Tensor.manual_seed(913)
+    q, k, v = (tensor(name) for name in ("q", "k", "v"))
+    causal = q.scaled_dot_product_attention(k, v, is_causal=True, enable_gqa=True)
+    with Context(TRAINING=1):
+        masked = q.scaled_dot_product_attention(k, v, tensor("mask").cast(dtypes.bool),
+                                                enable_gqa=True, dropout_p=0.25)
+    additive = q.scaled_dot_product_attention(k, v, tensor("additive"), enable_gqa=True)
+    dq, dk, dv = (causal + masked + additive).gradient(q, k, v, gradient=tensor("seed"))
+    expected_error(lambda: q.scaled_dot_product_attention(k, v, tensor("additive"),
+                                                           is_causal=True, enable_gqa=True), RuntimeError)
+    return {name: typed_tensor_result(value) for name, value in
+            dict(causal=causal, masked=masked, additive=additive, dq=dq, dk=dk, dv=dv).items()} | {"two_masks": "error"}
+
+
+def categorical_losses(tensor):
+    x, dense = tensor("logits"), tensor("dense")
+    labels = tensor("labels").cast(dtypes.int32)
+    integer = x.cross_entropy(labels, reduction="none", label_smoothing=0.2)
+    soft = x.cross_entropy(dense, reduction="sum", label_smoothing=0.1)
+    sparse = x.transpose(1, 2).sparse_categorical_crossentropy(labels, label_smoothing=0.25, ignore_index=2)
+    dx, dtarget = (integer.mean() + soft + sparse).gradient(x, dense)
+    probabilities = tensor("probabilities")
+    binary = probabilities.binary_crossentropy(tensor("binary"))
+    dbinary, = binary.gradient(probabilities)
+    raw_logits = tensor("binary_logits")
+    weighted = raw_logits.binary_crossentropy_logits(tensor("binary"), pos_weight=tensor("positive_weight"))
+    dweighted, = weighted.gradient(raw_logits)
+    weights = tensor("class_weight")
+    nll = x.log_softmax(1).nll_loss(labels, weight=weights, ignore_index=2)
+    dnll, dweights = nll.gradient(x, weights)
+    expected_error(lambda: x.cross_entropy(labels, label_smoothing=1.5), AssertionError)
+    return {name: typed_tensor_result(value) for name, value in
+            dict(integer=integer, dense=soft, sparse=sparse, dx=dx, dtarget=dtarget,
+                 binary=binary, d_binary=dbinary, weighted_binary=weighted, d_weighted_binary=dweighted,
+                 nll=nll, d_nll=dnll, d_class_weight=dweights).items()} | {"bad_smoothing": "error"}
+
+
+def offline_records(_):
+    # Exercise the packaged dataset slicing without fetching the archive.
+    records = Tensor([byte for record in range(2) for byte in
+                      [8 - record, *((i + 11 * record + (i // 1024) * 3) % 256 for i in range(3072))]],
+                     dtype=dtypes.uint8)
+    names = ["test_batch.bin", *(f"data_batch_{i}.bin" for i in range(1, 6))]
+    archive = {f"cifar-10-batches-bin/{name}": records for name in names}
+    with patch.object(Tensor, "from_url"), patch.object(nn.datasets, "tar_extract", return_value=archive):
+        _, _, images, labels = nn.datasets.cifar()
+    return dict(cifar_images=typed_tensor_result(images), cifar_labels=typed_tensor_result(labels),
+                truncated_cifar="error", truncated_idx="error")
+
+
 REFERENCE_CASES = {
+    "offline_classifier": offline_classifier,
+    "normalization_layers": normalization_layers,
+    "spatial_layers": spatial_layers,
+    "sequence_layers": sequence_layers,
+    "attention_layer": attention_layer,
+    "categorical_losses": categorical_losses,
+    "offline_records": offline_records,
     "spatial_convolution": spatial_convolution,
     "spatial_transposed": spatial_transposed,
     "spatial_rank": spatial_rank,
@@ -863,6 +1005,8 @@ RANDOM_CASES = ("random_streams", "random_initializers", "random_sampling", "ran
                 "random_distributions")
 SPATIAL_CASES = ("spatial_convolution", "spatial_transposed", "spatial_rank",
                  "spatial_pooling", "spatial_interpolation")
+NN_CASES = ("offline_classifier", "normalization_layers", "spatial_layers", "sequence_layers", "attention_layer",
+            "categorical_losses", "offline_records")
 OPEN_CASES = ()
 TENSOR_FIELDS = {"shape", "dtype", "device", "values"}
 
@@ -1166,6 +1310,12 @@ def compare_keys(actual, expected, path):
 def fp32_tolerance(case, field):
     # Preserve the training example tolerances. The other fixtures use simple
     # FP32 arithmetic and allow small differences in backend rounding.
+    if case == "spatial_layers" and field.startswith("d"):
+        # The channel-wise norm of two nearly equal values cancels terms in
+        # its FP32 adjoint before those terms reach the convolution weights.
+        return 1e-5, 4e-6
+    if case in NN_CASES:
+        return 3e-6, 8e-7
     if case in ("spatial_convolution", "spatial_transposed", "spatial_rank"):
         return 0, 0  # Small binary fractions and integers throughout.
     if case == "spatial_pooling":
@@ -1443,6 +1593,12 @@ def check_negative_controls(actual, expected, passed):
         require_rejection("biased uniform", "random_distributions.uniform.mean",
                           lambda: check_distribution("uniform", biased_uniform))
 
+    if "offline_classifier" in passed:
+        wrong_state = deepcopy(actual["offline_classifier"])
+        wrong_state["running_var_0"]["values"][0] = 1
+        require_rejection("running variance", "offline_classifier.running_var_0.values[0]",
+                          lambda: compare_case("offline_classifier", wrong_state,
+                                               expected["offline_classifier"], "CPU"))
     if "spatial_pooling" in passed:
         wrong_divisor = actual["spatial_pooling"] | {"exclude": actual["spatial_pooling"]["include"]}
         require_rejection("pooling divisor", "spatial_pooling.exclude.values[0]", lambda: compare_case(
@@ -1470,6 +1626,7 @@ def check_negative_controls(actual, expected, passed):
 def check_backend(inputs, backend, *, include_open):
     cases = (BASELINE[backend] + STORAGE_CASES + MOVEMENT_CASES + ("elementwise_backward",)
              + REDUCTION_CASES + INDEX_CASES + LINALG_CASES + AUTOGRAD_CASES + RANDOM_CASES + SPATIAL_CASES
+             + NN_CASES
              + (OPEN_CASES if include_open else ()))
     actual = run_mojo(backend, cases)
     expected = {name: reference_case(inputs, name) for name in cases}

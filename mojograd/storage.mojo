@@ -7,7 +7,7 @@ from std.memory import ArcPointer
 from std.sys import has_accelerator
 
 from .layout import _Layout, _layout_position
-from .pointwise import _float_unary, RECIPROCAL, LOG2
+from .pointwise import _float_unary, RECIPROCAL, LOG2, SIGMOID, TANH
 from .reduction import (
     _ADD_REDUCE,
     _AxisLines,
@@ -465,7 +465,7 @@ def _evaluate[
     elif op == RELU:
         var x = a[unsafe_offset=i]
         return x if x > 0 else 0
-    elif RECIPROCAL <= op <= LOG2:
+    elif RECIPROCAL <= op <= LOG2 or op == SIGMOID or op == TANH:
         return _float_unary[op](a[unsafe_offset=i])
     else:
         var x = a[unsafe_offset=i if n != 1 else 0]

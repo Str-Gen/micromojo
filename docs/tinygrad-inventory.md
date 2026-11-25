@@ -1,6 +1,6 @@
 # tinygrad 0.14.0 behavior inventory
 
-The [tracked report](tinygrad-inventory.tsv) has 479 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 77 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 63 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
+The [tracked report](tinygrad-inventory.tsv) has 488 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 77 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 72 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
 
 ## Reproduce
 
@@ -21,7 +21,7 @@ Use `--write` after editing the inventory rules. Omit both flags to emit TSV on 
 ## Read the report
 
 - `milestone` is the first release responsible for the surface or behavior. Each invariant with different dtype or device requirements should get its own behavior row as it is specified. The report already splits empty reshape from general reshape and axis sum from whole-tensor sum.
-- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 304 rows, including 297 with exact test IDs.
+- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 313 rows, including 306 with exact test IDs.
 - `dtype_scope` and `device_scope` describe scope at the granularity currently known. For runtime and Tensor surface rows, the per-renderer and per-operation entries need expansion. Upstream dynamically filters dtypes by renderer, architecture, and emulation flags. For example, WebGPU has a restricted WGSL dtype set, and the native NV runtime provides the HEVC execution path. CUDA and NV have separate upstream runtime rows even though they can target the same hardware. [Base renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/__init__.py#L82) · [WGSL renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/wgsl.py#L114) · [NV allocator](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/runtime/ops_nv.py#L349)
 - `mojo` records an existing entry point where one is known. `local_test` identifies native or oracle coverage. `open` means evidence or behavior is incomplete, `unrun` means there is no run for that backend, and `blocked` means GPU verification was attempted and stopped at device initialization. `native-pass` means the named Mojo assertion passed. `oracle-pass` means the differential comparison against the CPU oracle passed within its tolerances. `compile-pass` means the expected compiler outcome was observed without a runtime assertion. These statuses apply to the scoped local behavior only.
 
@@ -38,7 +38,7 @@ pixi run --locked mojo run -I . tests/run_fixtures.mojo tests/fixtures/tinygrad.
 
 Storage fixture values compare exactly. The layer and stored-parameter FP32 values allow an absolute tolerance of `1e-6` for backend rounding. SGD retains the original relative tolerance of `1e-5` and absolute tolerance of `1e-6`. Muon and AdamW retain absolute tolerances of `2e-6` for losses and `1e-5` for parameters. Discrete fields use exact comparison.
 
-The named CPU replay rejects eight negative controls at specific fields. The native runner reduces the axis fixture on both axes so the comparator can reject the alternate output shape. The other controls swap tied top-k indices, replace a softmax NaN with zero, undercount a repeated gather gradient, scale a QR factor, undercount a tied weight gradient, change a dtype label, and flip a gradient sign. Four pointwise controls exercise signs and nonfinite values.
+The named CPU replay rejects thirteen negative controls at specific fields. They exercise the reduction axis, tied top-k indices, a softmax NaN, repeated gather gradients, QR factor normalization, tied weight gradients, dtype, gradient sign, RNG advancement, uniform distribution bias, pooling divisors, transposed convolution gradients, and running variance. Four pointwise controls exercise signs and nonfinite values.
 
 ## Session 02 evidence
 
@@ -196,3 +196,18 @@ Each RNG instance owns its state. Tensor dropout uses an explicit training flag 
 The 43 observations compare shape, dtype, placement, and values or error outcomes. Convolution and nearest interpolation use exact comparison on the chosen values. Average pooling and bilinear interpolation allow small FP32 rounding differences from division and repeated gradient contributions. Two negative controls substitute the wrong pooling divisor and change a transposed convolution weight gradient.
 
 Convolution lowers window gathers to batched matrix products. Pooling and interpolation compose the same gather adjoint with reductions and pointwise arithmetic. The GPU path builds with `--target-accelerator sm_120`, and execution stops at NVML initialization with code 9. Window and adjoint metadata are prepared on the host. Unpooling also reads its indices on the host to prepare its scatter. FP32 spatial behavior has scoped CPU evidence. Typed and explicit-accumulation convolution, broader edge cases, and runtime GPU verification remain open. The v0.12 gate remains open.
+
+## Session 13 layer and offline training evidence
+
+The fixed classifier uses three UINT8 images and labels, convolution, BatchNorm, ReLU, average pooling, and a linear head. The oracle compares logits, cross entropy, six parameter gradients, and both running statistics after each of two SGD steps. It also compares all six final parameters, the eval logits and loss, the unchanged running state, and the batch counter. The Mojo fixture holds the running-state and parameter handles across updates. The comparator rejects a deliberately stale running variance.
+
+| Case | CPU contract |
+| --- | --- |
+| `normalization_layers` | Multi-axis LayerNorm, GroupNorm, RMSNorm, stateless BatchNorm in eval, and seeded input gradients. |
+| `spatial_layers` | Grouped forward and transposed layers, seeded initialization, output padding, LayerNorm2d, InstanceNorm, and three gradients. Same padding with anisotropic dilation follows the pinned axis ordering. |
+| `sequence_layers` | Repeated and out-of-range embeddings, two LSTM steps with implicit and explicit state, and all five parameter gradients. |
+| `attention_layer` | Rectangular grouped-query attention with causal, boolean and additive masks, training dropout, and query, key and value gradients. |
+| `categorical_losses` | Dense and integer cross entropy with label smoothing, sparse ignored labels, weighted NLL, probability BCE, and positive-weighted BCE with logits. |
+| `offline_records` | Exact CIFAR byte layout and labels against the pinned dataset parser with local records. Native assertions reject truncated IDX and CIFAR inputs. |
+
+The seven new cases passed 82 CPU observations. The fixture runner built for `sm_120` and stopped at NVML initialization with code 9. The layer graph uses FP32. Index and boolean mask preparation reads the corresponding buffers on the host. Dataset readers open local uncompressed files. Typed layer graphs, compressed downloads, and broader numeric and malformed-input coverage remain open.

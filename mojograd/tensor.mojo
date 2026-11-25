@@ -61,7 +61,18 @@ from .reduction import (
     _MIN_REDUCE,
     _MAX_REDUCE,
 )
-from .pointwise import RECIPROCAL, SQRT, SIN, COS, EXP, EXP2, LOG, LOG2
+from .pointwise import (
+    RECIPROCAL,
+    SQRT,
+    SIN,
+    COS,
+    EXP,
+    EXP2,
+    LOG,
+    LOG2,
+    SIGMOID,
+    TANH,
+)
 
 
 comptime _LEAF = 0
@@ -397,6 +408,12 @@ struct Tensor(Copyable):
 
     def log2(self) raises -> Self:
         return self._unary[LOG2]()
+
+    def tanh(self) raises -> Self:
+        return self._unary[TANH]()
+
+    def sigmoid(self) raises -> Self:
+        return self._unary[SIGMOID]()
 
     def rsqrt(self) raises -> Self:
         return self.sqrt().reciprocal()
@@ -1890,5 +1907,11 @@ def _unary_derivative(
             return saved._scaled(0.6931471805599453)
         case == EXP:
             return saved^
+        case == SIGMOID:
+            var one = node.data.filled(1, 1)
+            return saved * (Tensor(one^, [], False) - saved)
+        case == TANH:
+            var one = node.data.filled(1, 1)
+            return Tensor(one^, [], False) - saved.square()
         case _:
             raise Error("missing gradient rule")
