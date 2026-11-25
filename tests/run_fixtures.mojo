@@ -444,6 +444,128 @@ def scans_ordering(fixture: Fixture) raises:
     fixture.emit_string("unsorted", "unsupported")
 
 
+def indexed_reads(fixture: Fixture) raises:
+    var x = fixture.tensor("x", tracked=True)
+    var view = x.slice([Slice(), Slice(), Slice(step=-1)]).permute([1, 0, 2])
+    var rows = fixture.tensor("rows").as_typed().cast[.int32]()
+    var cols = fixture.tensor("cols").as_typed().cast[.int32]()
+    var output = view.index([0, -1], [rows.copy(), cols.copy()])
+    output.backward(fixture.tensor("seed"))
+    fixture.emit("separated", output)
+    fixture.emit_gradient("dx", x)
+    fixture.emit_gradient("dview", view)
+    fixture.emit("adjacent", view.index([1, -1], [rows.copy(), cols.copy()]))
+    fixture.emit(
+        "separated_after_prefix",
+        view.unsqueeze(0).index([1, -1], [rows.copy(), cols.copy()]),
+    )
+    var empty = rows.slice([Slice(0, 0)])
+    fixture.emit("empty", view.index([0], [empty^]))
+
+
+def gather_mask(fixture: Fixture) raises:
+    var x = fixture.tensor("x", tracked=True)
+    var view = x.slice([Slice(), Slice(step=-1)])
+    var index = fixture.tensor("index").as_typed().cast[.int64]()
+    var mask = fixture.tensor("mask").as_typed().cast[.bool]()
+    var gather = view.gather(-1, index)
+    gather.backward(fixture.tensor("seed"))
+    fixture.emit("gather", gather)
+    fixture.emit_gradient("dgather", x)
+    x.zero_grad()
+    var masked = view.masked_select(mask, 6, -9)
+    var seed = fixture.tensor("seed").reshape([8]).slice([Slice(0, 6)])
+    masked.backward(seed)
+    fixture.emit("masked_fixed", masked)
+    fixture.emit_gradient("dmask", x)
+    fixture.emit("masked", view.masked_select(mask))
+    fixture.emit("masked_truncated", view.masked_select(mask, 2))
+    fixture.emit("masked_zero_length", view.masked_select(mask, 0))
+    fixture.emit(
+        "masked_none_true",
+        view.masked_select(mask.logical_not().bitwise_and(mask)),
+    )
+
+    with assert_raises(contains="integer dtype"):
+        _ = view.gather(-1, fixture.tensor("index").as_typed())
+    fixture.emit_string("invalid_index_dtype", "non_integer_index")
+    with assert_raises(contains="bool mask"):
+        _ = view.masked_select(index)
+    fixture.emit_string("invalid_mask_dtype", "non_bool_mask")
+
+
+def indexed_writes(fixture: Fixture) raises:
+    var x = fixture.tensor("x")
+    var snapshot = x.index(
+        [0],
+        [
+            fixture.tensor("index").as_typed().cast[.int32](),
+        ],
+    )
+    x.slice([Slice(), Slice(1)]).assign(x.slice([Slice(), Slice(0, -1)]))
+    fixture.emit("after_overlap", x)
+    var alias = x.permute([1, 0])
+    var indices = fixture.tensor("index").as_typed().cast[.int32]()
+    alias.set_index([-1], [indices^], fixture.tensor("values"))
+    fixture.emit("after_duplicates", x)
+    fixture.emit("view_after_duplicates", alias)
+    fixture.emit("read_snapshot", snapshot)
+    with assert_raises(contains="expand"):
+        x.assign(fixture.tensor("values").reshape([4, 1]))
+    fixture.emit_string("invalid_write", "incompatible_shape")
+    fixture.emit("after_invalid", x)
+
+
+def scatter_updates(fixture: Fixture) raises:
+    var base = fixture.tensor("base", tracked=True)
+    var source = fixture.tensor("source", tracked=True)
+    var index = fixture.tensor("index").as_typed().cast[.int32]()
+    var seed = fixture.tensor("seed")
+    var overwrite = base.scatter(-1, index, source)
+    overwrite.backward(seed)
+    fixture.emit("overwrite", overwrite)
+    fixture.emit_gradient("dbase_overwrite", base)
+    fixture.emit_gradient("dsource_overwrite", source)
+    base.zero_grad()
+    source.zero_grad()
+    var sum = base.scatter_sum(-1, index, source, include_self=False)
+    sum.backward(seed)
+    fixture.emit("sum", sum)
+    fixture.emit_gradient("dbase_sum", base)
+    fixture.emit_gradient("dsource_sum", source)
+    fixture.emit("sum_with_base", base.scatter_sum(-1, index, source))
+    var ints = fixture.tensor("base").as_typed().cast[.int8]()
+    var narrowed = fixture.tensor("source").as_typed().cast[.int8]()
+    var scaled = narrowed * TypedTensor[.int8].scalar(
+        10, device=fixture.device.copy()
+    )
+    fixture.emit("typed_sum", ints.scatter_sum(-1, index, scaled.cast[.int8]()))
+
+
+def concat_split(fixture: Fixture) raises:
+    var left = fixture.tensor("left", tracked=True)
+    var right = fixture.tensor("right", tracked=True)
+    var reversed_left = left.slice([Slice(), Slice(step=-1)])
+    var output = reversed_left.cat(right, -1)
+    var sizes: List[Int] = [2, 0, 3]
+    var parts = output.split(sizes, -1)
+    var joined = parts[2].cat(parts[0], -1)
+    joined.backward(fixture.tensor("seed"))
+    fixture.emit("cat", output)
+    fixture.emit("empty", parts[1])
+    fixture.emit("rejoined", joined)
+    fixture.emit_gradient("dleft", left)
+    fixture.emit_gradient("dright", right)
+    var alias = fixture.tensor("left").as_typed().cast[.int32]()
+    var typed = alias.cat(fixture.tensor("right").as_typed().cast[.int16](), -1)
+    var slices = typed.split(2, -1)
+    fixture.emit("typed_cat", typed)
+    fixture.emit("remainder", slices[2])
+    slices[0].set_element(0, 31)
+    fixture.emit("after_view_write", typed)
+    fixture.emit("cat_source_after", alias)
+
+
 def stored_parameter(fixture: Fixture) raises:
     var stored = fixture.tensor("weight", tracked=True)
     var optimizer = AdamW(stored, lr=0.02)
@@ -505,6 +627,16 @@ def main() raises:
                 movement_padding(fixture)
             case "elementwise_backward":
                 elementwise_backward(fixture)
+            case "indexed_reads":
+                indexed_reads(fixture)
+            case "gather_mask":
+                gather_mask(fixture)
+            case "indexed_writes":
+                indexed_writes(fixture)
+            case "scatter_updates":
+                scatter_updates(fixture)
+            case "concat_split":
+                concat_split(fixture)
             case "stored_parameter":
                 stored_parameter(fixture)
             case _:

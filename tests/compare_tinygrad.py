@@ -352,7 +352,97 @@ def train_muon_adamw(tensor):
     return results | {"weight": tensor_result(weight), "bias": tensor_result(bias)}
 
 
+def indexed_reads(tensor):
+    x = tensor("x")
+    view = x[:, :, ::-1].permute(1, 0, 2)
+    rows, cols = tensor("rows").cast(dtypes.int32), tensor("cols").cast(dtypes.int32)
+    output = view[rows, :, cols]
+    dx, dview = output.gradient(x, view, gradient=tensor("seed"))
+    observed = {"separated": output, "dx": dx, "dview": dview,
+                "adjacent": view[:, rows, cols],
+                "separated_after_prefix": view.unsqueeze(0)[:, rows, :, cols],
+                "empty": view[rows[:0]]}
+    return {name: tensor_result(value) for name, value in observed.items()}
+
+
+def gather_mask(tensor):
+    x = tensor("x")
+    view = x[:, ::-1]
+    index = tensor("index").cast(dtypes.int64)
+    mask = tensor("mask").cast(dtypes.bool)
+    gather = view.gather(-1, index)
+    dgather, = gather.gradient(x, gradient=tensor("seed"))
+    masked = view.masked_select(mask, size=6, fill_value=-9)
+    dmask, = masked.gradient(x, gradient=tensor("seed").flatten()[:6])
+    expected_error(lambda: view.gather(-1, tensor("index")), RuntimeError)
+    expected_error(lambda: view.masked_select(index), RuntimeError)
+    observed = {"gather": gather, "dgather": dgather, "masked_fixed": masked,
+                "dmask": dmask, "masked": view.masked_select(mask),
+                "masked_truncated": view.masked_select(mask, size=2),
+                "masked_zero_length": view.masked_select(mask, size=0),
+                "masked_none_true": view.masked_select(mask.logical_not() & mask)}
+    return {name: tensor_result(value) for name, value in observed.items()} | {
+        "invalid_index_dtype": "non_integer_index", "invalid_mask_dtype": "non_bool_mask"}
+
+
+def indexed_writes(tensor):
+    x = tensor("x").realize()
+    index = tensor("index").cast(dtypes.int32)
+    snapshot = x[index].realize()
+    x[:, 1:] = x[:, :-1]
+    after_overlap = tensor_result(x)
+    alias = x.T
+    alias[:, index] = tensor("values")
+    after_duplicates = tensor_result(x)
+    alias_after = tensor_result(alias)
+    expected_error(lambda: x.__setitem__(slice(None), tensor("values").reshape(4, 1)), ValueError)
+    return {"after_overlap": after_overlap, "after_duplicates": after_duplicates,
+            "view_after_duplicates": alias_after, "read_snapshot": tensor_result(snapshot),
+            "invalid_write": "incompatible_shape", "after_invalid": tensor_result(x)}
+
+
+def scatter_updates(tensor):
+    base, source = tensor("base"), tensor("source")
+    index, seed = tensor("index").cast(dtypes.int32), tensor("seed")
+    overwrite = base.scatter(-1, index, source)
+    dbase_overwrite, dsource_overwrite = overwrite.gradient(base, source, gradient=seed)
+    summed = base.scatter_reduce(-1, index, source, "sum", include_self=False)
+    dbase_sum, dsource_sum = summed.gradient(base, source, gradient=seed)
+    typed_sum = base.cast(dtypes.int8).scatter_reduce(
+        -1, index, (source.cast(dtypes.int8) * 10).realize(), "sum")
+    observed = {"overwrite": overwrite, "dbase_overwrite": dbase_overwrite,
+                "dsource_overwrite": dsource_overwrite, "sum": summed,
+                "dbase_sum": dbase_sum, "dsource_sum": dsource_sum,
+                "sum_with_base": base.scatter_reduce(-1, index, source, "sum")}
+    return {name: tensor_result(value) for name, value in observed.items()} | {
+        "typed_sum": typed_tensor_result(typed_sum)}
+
+
+def concat_split(tensor):
+    left, right = tensor("left"), tensor("right")
+    output = left[:, ::-1].cat(right, dim=-1)
+    parts = output.split([2, 0, 3], dim=-1)
+    joined = parts[2].cat(parts[0], dim=-1)
+    dleft, dright = joined.gradient(left, right, gradient=tensor("seed"))
+    alias = tensor("left").cast(dtypes.int32).realize()
+    typed = alias.cat(tensor("right").cast(dtypes.int16), dim=-1).realize()
+    slices = typed.split(2, dim=-1)
+    result = {"cat": tensor_result(output), "empty": tensor_result(parts[1]),
+              "rejoined": tensor_result(joined), "dleft": tensor_result(dleft),
+              "dright": tensor_result(dright), "typed_cat": typed_tensor_result(typed),
+              "remainder": typed_tensor_result(slices[2])}
+    slices[0][0, 0] = 31
+    return result | {"after_view_write": typed_tensor_result(typed),
+                     "cat_source_after": typed_tensor_result(alias)}
+
+
 REFERENCE_CASES = {
+    "indexed_reads": indexed_reads,
+    "gather_mask": gather_mask,
+    "indexed_writes": indexed_writes,
+    "scatter_updates": scatter_updates,
+    "concat_split": concat_split,
+
     "layer_relu_backward": layer_relu_backward,
     "axis_sum": axis_sum,
     "axis_reductions": axis_reductions,
@@ -378,6 +468,7 @@ STORAGE_CASES = ("scalar_roundtrip", "empty_view", "transposed_offset_view")
 MOVEMENT_CASES = ("movement_chain", "movement_padding")
 REDUCTION_CASES = ("axis_sum", "axis_reductions", "reduction_backward", "stable_normalization",
                    "typed_reductions", "scans_ordering")
+INDEX_CASES = ("indexed_reads", "gather_mask", "indexed_writes", "scatter_updates", "concat_split")
 OPEN_CASES = ("stored_parameter",)
 TENSOR_FIELDS = {"shape", "dtype", "device", "values"}
 
@@ -681,7 +772,7 @@ def compare_keys(actual, expected, path):
 def fp32_tolerance(case, field):
     # Preserve the training example tolerances. The other fixtures use simple
     # FP32 arithmetic and allow small differences in backend rounding.
-    if case in STORAGE_CASES + MOVEMENT_CASES or case == "dtype_matrix":
+    if case in STORAGE_CASES + MOVEMENT_CASES + INDEX_CASES or case == "dtype_matrix":
         return 0, 0
     if case == "elementwise":
         if field in ("double_log", "float_pow"):
@@ -785,6 +876,12 @@ def check_negative_controls(actual, expected):
                       lambda: compare_case("stable_normalization", wrong_special,
                                            expected["stable_normalization"], "CPU"))
 
+    wrong_repeat = deepcopy(actual["gather_mask"])
+    wrong_repeat["dgather"]["values"][2] = 2.
+    require_rejection("repeated gather gradient", "gather_mask.dgather.values[2]",
+                      lambda: compare_case("gather_mask", wrong_repeat,
+                                           expected["gather_mask"], "CPU"))
+
     layer_actual, layer_expected = actual["layer_relu_backward"], expected["layer_relu_backward"]
     wrong_dtype = deepcopy(layer_actual)
     wrong_dtype["loss"]["dtype"] = "float64"
@@ -799,7 +896,7 @@ def check_negative_controls(actual, expected):
 
 def check_backend(inputs, backend, *, include_open):
     cases = (BASELINE[backend] + STORAGE_CASES + MOVEMENT_CASES + ("elementwise_backward",)
-             + REDUCTION_CASES + (OPEN_CASES if include_open else ()))
+             + REDUCTION_CASES + INDEX_CASES + (OPEN_CASES if include_open else ()))
     actual = run_mojo(backend, cases)
     expected = {name: reference_case(inputs, name) for name in cases}
     failed = False
@@ -813,7 +910,8 @@ def check_backend(inputs, backend, *, include_open):
         else:
             print(f"{backend.upper()} PASS {name}", flush=True)
             passed.add(name)
-    if backend == "cpu" and {"layer_relu_backward", "axis_sum", "scans_ordering", "stable_normalization"} <= passed:
+    if backend == "cpu" and ({"layer_relu_backward", "axis_sum", "scans_ordering", "stable_normalization", "gather_mask"}
+                             <= passed):
         check_negative_controls(actual, expected)
     return failed
 

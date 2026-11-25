@@ -118,3 +118,19 @@ Typed operators use existing host staging for GPU buffers. The FP32 graph uses n
 Shapes, dtypes, placements, discrete values, and nonfinite categories compare exactly. The mean, variance, standard deviation, and selected gradients allow relative tolerance `2e-6` and absolute tolerance `2e-7`. Stable-normalization values and gradients allow `5e-6` relative and `5e-7` absolute tolerance. The multi-axis logsumexp near 10,000 uses `2e-3` absolute tolerance, about two FP32 ULPs. Native assertions verify repeated seeded backward, seed shape validation, empty gradients, and saved reduction weights after writes through a typed alias.
 
 The FP32 graph reduces and scans on the selected device. Typed reductions, scans, and ordering stage through the host when the tensors use GPU storage. Broader dtype combinations, special-value ordering, scan rounding at long axis lengths, and graph support for cumulative product and extrema, typed ordering gradients, and additional statistical and normalization helpers remain open. The stored optimizer handle is still an open case. The v0.2 through v0.7 gates remain open, and the package version is 0.1.0.
+
+## Session 08 indexing evidence
+
+Five named fixtures compare 39 observations with the pinned CPU oracle. The values in these fixtures compare exactly.
+
+| Fixture | CPU coverage |
+| --- | --- |
+| `indexed_reads` | Broadcast integer tensors on adjacent and separated axes, negative and invalid entries, empty output, and seeded gradients through a reversed and permuted operand. |
+| `gather_mask` | Repeated gather indices, invalid-index zero fill, broadcast boolean masks, explicit padding and truncation, empty selections, and seeded gradients for both reads. |
+| `indexed_writes` | Overlapping slice assignment, last-write behavior through a transposed alias, indexed read snapshots, and shape validation before mutation. |
+| `scatter_updates` | Overwrite and sum scatter with repeated and invalid destinations, cropping a larger source, base and source gradients, and promoted INT8 accumulation. |
+| `concat_split` | Two-input concatenation, mixed typed integers, zero-length splits, remainders, FP32 gradients, and writes through returned slices. |
+
+Native assertions check that backward uses the original gather indices after mutation, even with an expanded input, and that invalid writes to virtual padding preserve the backing values. The comparator rejects an intentionally undercounted gradient at a repeated gather index.
+
+The new indexed operations stage work through the host on GPU storage. The named runner builds for `sm_120`. NVML initialization fails with code 9 before the GPU assertions run. Broader indexing syntax, heterogeneous index tensors in one advanced read, tracked indexed assignment, additional scatter reductions, variadic concatenation, and a wider dtype and numeric-edge matrix remain open. The package version stays at 0.1.0.

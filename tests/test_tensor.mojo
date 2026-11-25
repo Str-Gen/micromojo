@@ -1,6 +1,6 @@
 from std.math import inf, nan
 from std.testing import assert_almost_equal, assert_equal, assert_raises
-from mojograd import Slice, Tensor
+from mojograd import Slice, Tensor, TypedTensor
 
 
 def neural_loss(x: Tensor, w: Tensor, b: Tensor) raises -> Tensor:
@@ -114,6 +114,33 @@ def test_saved_reduction_weights() raises:
     assert_equal(x.grad(), [0, 0, 0.5, 0.5])
 
 
+def test_indexed_saved_positions() raises:
+    var x = Tensor([10, 20], [2], requires_grad=True)
+    var view = x.expand([2, 2])
+    var indices = TypedTensor[.uint64]([1, 3, 1, UInt64.MAX], [2, 2])
+    var result = view.gather(1, indices)
+    assert_equal(result.values(), [20, 0, 20, 0])
+    indices.set_element(0, 0)
+    result.backward(Tensor([2, 3, 5, 7], [2, 2]))
+    assert_equal(x.grad(), [0, 7])
+
+
+def test_indexed_write_validation() raises:
+    var x = Tensor([1, 2], [2])
+    var padded = x.pad([(0, 1)])
+    with assert_raises(contains="cannot write to padding"):
+        padded.assign(Tensor(9))
+    assert_equal(x.values(), [1, 2])
+    var index = TypedTensor[.int32]([0, 2], [2])
+    with assert_raises(contains="cannot write to padding"):
+        padded.set_index([0], [index.copy()], Tensor(8))
+    assert_equal(x.values(), [1, 2])
+    var tracked = Tensor([1, 2], [2], requires_grad=True)
+    with assert_raises(contains="untracked"):
+        tracked.set_index([0], [index.copy()], Tensor(8))
+    assert_equal(tracked.values(), [1, 2])
+
+
 def test_errors() raises:
     with assert_raises(contains="data length"):
         _ = Tensor([1, 2], [1])
@@ -146,5 +173,7 @@ def main() raises:
     test_saved_unary_input()
     test_seeded_backward()
     test_saved_reduction_weights()
+    test_indexed_saved_positions()
+    test_indexed_write_validation()
     test_errors()
     print("All tensor tests passed.")

@@ -47,10 +47,23 @@ from .reduction import (
     _sort_line,
 )
 
+from .indexing import (
+    _Selection,
+    _gather_plan,
+    _advanced_axes,
+    _advanced_plan,
+    _mask_plan,
+    _check_scatter_source,
+    _prefix_slices,
+    _cat_shape,
+    _split_sizes,
+    _split_slices,
+)
 from .layout import (
     Slice,
     _Layout,
     _size,
+    _axis,
     _dense_strides,
     _slice,
     _select,
@@ -386,6 +399,253 @@ struct TypedTensor[element: DType = DType.float32](Copyable):
 
     def set_element(self, index: Int, value: Scalar[Self.element]) raises:
         self._buffer.write_view_element(self._layout, index, value)
+
+    def _index_values(self) raises -> List[Int]:
+        comptime if not Self.element.is_integral() or Self.element == .bool:
+            raise Error("index tensor must have an integer dtype")
+        else:
+            var values = self.values()
+            var indices = List[Int](capacity=len(values))
+            for value in values:
+                comptime if Self.element == .uint64:
+                    indices.append(
+                        Int(min(value.cast[.uint64](), UInt64(Int.MAX)))
+                    )
+                else:
+                    indices.append(Int(value))
+            return indices^
+
+    def _gather_selection[
+        idx: DType
+    ](self, axis: Int, index: TypedTensor[idx]) raises -> _Selection:
+        self._buffer.check_device(index._buffer)
+        return _gather_plan(
+            self._layout, axis, index._layout.shape, index._index_values()
+        )
+
+    def _advanced_selection[
+        idx: DType
+    ](
+        self, axes: List[Int], indices: List[TypedTensor[idx]]
+    ) raises -> _Selection:
+        if len(axes) != len(indices):
+            raise Error("expected one index tensor per indexed axis")
+        var dims = _advanced_axes(axes, len(self._layout.shape))
+        var shape = List[Int]()
+        for index in indices:
+            self._buffer.check_device(index._buffer)
+            shape = _broadcast_shape(shape, index._layout.shape)
+        var values = List[List[Int]](capacity=len(indices))
+        for index in indices:
+            values.append(index.expand(shape.copy())._index_values())
+        return _advanced_plan(self._layout, dims, shape, values)
+
+    def _mask_selection[
+        mask: DType
+    ](
+        self, condition: TypedTensor[mask], size: Optional[Int]
+    ) raises -> _Selection:
+        comptime if mask != .bool:
+            raise Error("masked selection requires a bool mask")
+        else:
+            self._buffer.check_device(condition._buffer)
+            return _mask_plan(
+                self._layout.shape,
+                condition._layout,
+                rebind[List[Scalar[.bool]]](condition._buffer.read()),
+                size,
+            )
+
+    def _take(
+        self, selection: _Selection, fill: Scalar[Self.element] = 0
+    ) raises -> Self:
+        var result = List[Scalar[Self.element]](
+            capacity=len(selection.positions)
+        )
+        if selection.positions:
+            var source = self.values()
+            for position in selection.positions:
+                result.append(fill if position < 0 else source[position])
+        return Self(
+            self._buffer.from_host(result^),
+            _Layout(selection.shape.copy(), len(selection.positions)),
+        )
+
+    def gather[
+        idx: DType
+    ](self, axis: Int, index: TypedTensor[idx]) raises -> Self:
+        """Gather per coordinate on one axis. Out-of-range indices read zero."""
+        return self._take(self._gather_selection(axis, index))
+
+    def index[
+        idx: DType
+    ](self, axes: List[Int], indices: List[TypedTensor[idx]]) raises -> Self:
+        """Read broadcast integer indices on the given axes. Negative indices wrap once.
+        """
+        return self._take(self._advanced_selection(axes, indices))
+
+    def masked_select[
+        mask: DType
+    ](
+        self,
+        condition: TypedTensor[mask],
+        size: Optional[Int] = None,
+        fill_value: Scalar[Self.element] = 0,
+    ) raises -> Self:
+        """Read true positions in logical order, with an optional fixed output size.
+        """
+        return self._take(self._mask_selection(condition, size), fill_value)
+
+    def _scatter(self, selection: _Selection, source: Self) raises -> Self:
+        var output = self.values()
+        var values = source.values()
+        for i in range(len(selection.positions)):
+            var position = selection.positions[i]
+            if position >= 0:
+                output[position] = values[i]
+        return Self(
+            self._buffer.from_host(output^),
+            _Layout(self.shape(), self._layout.size),
+        )
+
+    def scatter[
+        idx: DType
+    ](self, axis: Int, index: TypedTensor[idx], source: Self) raises -> Self:
+        """Replace indexed elements with the last source value at each destination.
+        """
+        self._buffer.check_device(source._buffer)
+        var selection = self._gather_selection(axis, index)
+        _check_scatter_source(source._layout.shape, selection.shape)
+        return self._scatter(
+            selection, source.slice(_prefix_slices(selection.shape))
+        )
+
+    def _scatter_sum(
+        self, selection: _Selection, source: Self, include_self: Bool
+    ) raises -> TypedTensor[_sum_dtype[Self.element]()]:
+        comptime result_dtype = _sum_dtype[Self.element]()
+        comptime acc_dtype = _sum_acc_dtype[Self.element]()
+        var base = self.values()
+        var values = source.values()
+        var sums = List[Scalar[acc_dtype]](length=len(base), fill=0)
+        var touched = List[Bool](length=len(base), fill=False)
+        for i in range(len(selection.positions)):
+            var position = selection.positions[i]
+            if position >= 0:
+                sums[position] += _cast_value[acc_dtype](values[i])
+                touched[position] = True
+        var result = List[Scalar[result_dtype]](capacity=len(base))
+        for i in range(len(base)):
+            var original = _cast_value[result_dtype](
+                base[i]
+            ) if include_self or not touched[i] else Scalar[result_dtype](0)
+            result.append(_cast_value[result_dtype](sums[i]) + original)
+        return TypedTensor[result_dtype](
+            result^, self.shape(), device=self._buffer.device.copy()
+        )
+
+    def scatter_sum[
+        idx: DType
+    ](
+        self,
+        axis: Int,
+        index: TypedTensor[idx],
+        source: Self,
+        *,
+        include_self: Bool = True,
+    ) raises -> TypedTensor[_sum_dtype[Self.element]()]:
+        """Sum repeated updates, optionally excluding the original at written positions.
+        """
+        self._buffer.check_device(source._buffer)
+        var selection = self._gather_selection(axis, index)
+        _check_scatter_source(source._layout.shape, selection.shape)
+        return self._scatter_sum(
+            selection,
+            source.slice(_prefix_slices(selection.shape)),
+            include_self,
+        )
+
+    def _assign(self, selection: _Selection, source: Self) raises:
+        self._buffer.check_device(source._buffer)
+        if len(source._layout.shape) > len(selection.shape):
+            raise Error(
+                "assignment source cannot broadcast to the indexed shape"
+            )
+        var expanded = source.expand(selection.shape.copy())
+        var physical = List[Int](capacity=len(selection.positions))
+        for position in selection.positions:
+            if position < 0:
+                physical.append(-1)
+                continue
+            var address = self._layout.position(position)
+            if address < 0:
+                raise Error("cannot write to padding")
+            physical.append(address)
+        if physical:
+            self._buffer.write_positions(physical, expanded.values())
+
+    def assign(self, source: Self) raises:
+        """Write broadcast values through this view after snapshotting the source.
+        """
+        var positions = List[Int](capacity=self._layout.size)
+        for i in range(self._layout.size):
+            positions.append(i)
+        self._assign(_Selection(self.shape(), positions^), source)
+
+    def set_index[
+        idx: DType
+    ](
+        self, axes: List[Int], indices: List[TypedTensor[idx]], source: Self
+    ) raises:
+        """Apply advanced indexed assignment to the shared backing storage."""
+        self._assign(self._advanced_selection(axes, indices), source)
+
+    def cat[
+        other: DType
+    ](self, right: TypedTensor[other], axis: Int = 0) raises -> TypedTensor[
+        promote_dtype[Self.element, other]()
+    ]:
+        """Concatenate two tensors along an existing axis."""
+        self._buffer.check_device(right._buffer)
+        var dim = _axis(axis, len(self._layout.shape))
+        var shape = _cat_shape(self._layout.shape, right._layout.shape, dim)
+        var size = _size(shape)
+        comptime result_dtype = promote_dtype[Self.element, other]()
+        var output = List[Scalar[result_dtype]](capacity=size)
+        if size > 0:
+            var left_values = self.values()
+            var right_values = right.values()
+            var strides = _dense_strides(shape, size)
+            var left_width = self._layout.shape[dim] * strides[dim]
+            var right_width = right._layout.shape[dim] * strides[dim]
+            for row in range(size // (left_width + right_width)):
+                for i in range(left_width):
+                    output.append(
+                        _cast_value[result_dtype](
+                            left_values[row * left_width + i]
+                        )
+                    )
+                for i in range(right_width):
+                    output.append(
+                        _cast_value[result_dtype](
+                            right_values[row * right_width + i]
+                        )
+                    )
+        return TypedTensor[result_dtype](
+            output^, shape^, device=self._buffer.device.copy()
+        )
+
+    def split(self, sizes: List[Int], axis: Int = 0) raises -> List[Self]:
+        """Return storage-sharing slices of the given sizes."""
+        var dim = _axis(axis, len(self._layout.shape))
+        var parts = List[Self](capacity=len(sizes))
+        for slices in _split_slices(self._layout.shape, sizes, dim):
+            parts.append(self.slice(slices))
+        return parts^
+
+    def split(self, size: Int, axis: Int = 0) raises -> List[Self]:
+        var dim = _axis(axis, len(self._layout.shape))
+        return self.split(_split_sizes(self._layout.shape[dim], size), dim)
 
     def cast[to: DType](self) raises -> TypedTensor[to]:
         comptime assert _supported(to), "unsupported tensor dtype"

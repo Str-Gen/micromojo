@@ -17,11 +17,20 @@ from .storage import (
     RELU,
     RELU_BACK,
 )
+from .indexing import (
+    _Selection,
+    _last_writes,
+    _check_scatter_source,
+    _prefix_slices,
+    _split_sizes,
+    _split_slices,
+)
 from .layout import (
     Slice,
     _Layout,
     _Movement,
     _size,
+    _axis,
     _slice,
     _select,
     _unsqueeze,
@@ -51,6 +60,11 @@ comptime _MOVE = 9
 comptime _EXPAND = 10
 comptime _PRODUCT = 28
 comptime _CUMSUM = 29
+comptime _TAKE = 30
+comptime _SCATTER = 31
+comptime _SCATTER_SUM = 32
+comptime _SCATTER_SUM_WITH_BASE = 33
+comptime _CAT = 34
 
 
 struct _Node:
@@ -62,7 +76,8 @@ struct _Node:
     var parents: List[ArcPointer[Self]]
     var inverse: Optional[_Layout]
     var saved: List[_Array]
-    var scan_axis: Int
+    var axis: Int
+    var positions: List[Int]
 
     def __init__(
         out self, var data: _Array, var layout: _Layout, tracked: Bool
@@ -75,7 +90,8 @@ struct _Node:
         self.parents = []
         self.inverse = None
         self.saved = []
-        self.scan_axis = 0
+        self.axis = 0
+        self.positions = []
 
     def accumulate(mut self, update: _Array) raises:
         self.grad = self.gradient().binary[ADD](update)
@@ -139,8 +155,11 @@ struct Tensor(Copyable):
         ref node = self._node[]
         if node.tracked:
             raise Error("as_typed requires an untracked tensor")
+        return self._typed_view()
+
+    def _typed_view(self) -> TypedTensor[.float32]:
         return TypedTensor[.float32](
-            node.data.buffer.copy(), node.layout.copy()
+            self._node[].data.buffer.copy(), self._node[].layout.copy()
         )
 
     @staticmethod
@@ -418,6 +437,147 @@ struct Tensor(Copyable):
             raise Error("set_element requires an untracked tensor")
         node.data.write_element(node.layout, index, value)
 
+    def _indexed_result(
+        self,
+        output: TypedTensor[.float32],
+        op: Int,
+        var parents: List[ArcPointer[_Node]],
+    ) raises -> Self:
+        return self._result(
+            _Array(output._buffer.copy()), output._layout.copy(), op, parents^
+        )
+
+    def _take(self, selection: _Selection, fill: Float32 = 0) raises -> Self:
+        var result = self._indexed_result(
+            self._typed_view()._take(selection, fill),
+            _TAKE,
+            [self._node.copy()],
+        )
+        if result._node[].tracked:
+            result._node[].positions = selection.positions.copy()
+        return result^
+
+    def gather[
+        idx: DType
+    ](self, axis: Int, index: TypedTensor[idx]) raises -> Self:
+        """Gather per coordinate on one axis with additive backward for repeats.
+        """
+        return self._take(self._typed_view()._gather_selection(axis, index))
+
+    def index[
+        idx: DType
+    ](self, axes: List[Int], indices: List[TypedTensor[idx]]) raises -> Self:
+        """Read broadcast integer indices on the given axes."""
+        return self._take(self._typed_view()._advanced_selection(axes, indices))
+
+    def masked_select[
+        mask: DType
+    ](
+        self,
+        condition: TypedTensor[mask],
+        size: Optional[Int] = None,
+        fill_value: Float32 = 0,
+    ) raises -> Self:
+        """Read true positions in logical order, with an optional fixed output size.
+        """
+        return self._take(
+            self._typed_view()._mask_selection(condition, size),
+            fill_value,
+        )
+
+    def _scatter[
+        sum_updates: Bool, idx: DType
+    ](
+        self,
+        axis: Int,
+        index: TypedTensor[idx],
+        source: Self,
+        include_self: Bool,
+    ) raises -> Self:
+        self._node[].data.check_device(source._node[].data)
+        var base = self._typed_view()
+        var selection = base._gather_selection(axis, index)
+        _check_scatter_source(source._node[].layout.shape, selection.shape)
+        var update = source.slice(_prefix_slices(selection.shape))
+        var output: TypedTensor[.float32]
+        var op: Int
+        comptime if sum_updates:
+            output = base._scatter_sum(
+                selection, update._typed_view(), include_self
+            ).cast[.float32]()
+            op = _SCATTER_SUM_WITH_BASE if include_self else _SCATTER_SUM
+        else:
+            output = base._scatter(selection, update._typed_view())
+            op = _SCATTER
+
+        var result = self._indexed_result(
+            output, op, [self._node.copy(), update._node.copy()]
+        )
+        if result._node[].tracked:
+            comptime if not sum_updates:
+                _last_writes(selection.positions, self._node[].layout.size)
+            result._node[].positions = selection.positions.copy()
+        return result^
+
+    def scatter[
+        idx: DType
+    ](self, axis: Int, index: TypedTensor[idx], source: Self) raises -> Self:
+        """Replace indexed elements with the last source value at each destination.
+        """
+        return self._scatter[False, idx](axis, index, source, False)
+
+    def scatter_sum[
+        idx: DType
+    ](
+        self,
+        axis: Int,
+        index: TypedTensor[idx],
+        source: Self,
+        *,
+        include_self: Bool = True,
+    ) raises -> Self:
+        """Sum repeated updates, optionally excluding the original at written positions.
+        """
+        return self._scatter[True, idx](axis, index, source, include_self)
+
+    def assign(self, source: Self) raises:
+        """Write broadcast values through this untracked view."""
+        self.as_typed().assign(source._typed_view())
+
+    def set_index[
+        idx: DType
+    ](
+        self, axes: List[Int], indices: List[TypedTensor[idx]], source: Self
+    ) raises:
+        """Apply advanced indexed assignment to this untracked view."""
+        self.as_typed().set_index(axes, indices, source._typed_view())
+
+    def cat(self, right: Self, axis: Int = 0) raises -> Self:
+        """Concatenate two tensors along an existing axis."""
+        var dim = _axis(axis, len(self._node[].layout.shape))
+        var output = self._typed_view().cat(right._typed_view(), dim)
+        var result = self._indexed_result(
+            output.cast[.float32](),
+            _CAT,
+            [self._node.copy(), right._node.copy()],
+        )
+        result._node[].axis = dim
+        return result^
+
+    def split(self, sizes: List[Int], axis: Int = 0) raises -> List[Self]:
+        """Return storage-sharing slices of the given sizes."""
+        ref shape = self._node[].layout.shape
+        var dim = _axis(axis, len(shape))
+        var parts = List[Self](capacity=len(sizes))
+        for slices in _split_slices(shape, sizes, dim):
+            parts.append(self.slice(slices))
+        return parts^
+
+    def split(self, size: Int, axis: Int = 0) raises -> List[Self]:
+        ref shape = self._node[].layout.shape
+        var dim = _axis(axis, len(shape))
+        return self.split(_split_sizes(shape[dim], size), dim)
+
     def relu(self) raises -> Self:
         var x = self._node[].dense()
         var data = x.binary[RELU](x)
@@ -504,7 +664,7 @@ struct Tensor(Copyable):
             [self._node.copy()],
         )
         if result._node[].tracked:
-            result._node[].scan_axis = lines.axis
+            result._node[].axis = lines.axis
         return result^
 
     def mean(self, *, keepdim: Bool = False) raises -> Self:
@@ -720,6 +880,49 @@ def _product_weights(
     return zero_weights.binary[ADD](zeros.binary[MASK_EQUAL](quotient, s=0))
 
 
+def _propagate_take(node: _Node, grad: _Array) raises:
+    ref parent = node.parents[0][]
+    var update = List[Float32](length=parent.layout.size, fill=0)
+    var incoming = grad.read()
+    for i in range(len(incoming)):
+        var position = node.positions[i]
+        if position >= 0:
+            update[position] += incoming[i]
+    parent.accumulate(_Array(grad.buffer.from_host(update^)))
+
+
+def _propagate_scatter(node: _Node, grad: _Array) raises:
+    ref base = node.parents[0][]
+    ref source = node.parents[1][]
+    if base.tracked and node.op == _SCATTER_SUM_WITH_BASE:
+        base.accumulate(grad)
+    if source.tracked or (base.tracked and node.op != _SCATTER_SUM_WITH_BASE):
+        var incoming = grad.read()
+        if source.tracked:
+            var updates = List[Float32](capacity=len(node.positions))
+            for position in node.positions:
+                updates.append(0 if position < 0 else incoming[position])
+            source.accumulate(_Array(grad.buffer.from_host(updates^)))
+        if base.tracked and node.op != _SCATTER_SUM_WITH_BASE:
+            for position in node.positions:
+                if position >= 0:
+                    incoming[position] = 0
+            base.accumulate(_Array(grad.buffer.from_host(incoming^)))
+
+
+def _propagate_cat(node: _Node, grad: _Array) raises:
+    ref left = node.parents[0][]
+    ref right = node.parents[1][]
+    var axis = node.axis
+    var sizes: List[Int] = [left.layout.shape[axis], right.layout.shape[axis]]
+    var parts = _split_slices(node.layout.shape, sizes, axis)
+    var layout = _Layout(node.layout.shape.copy(), node.layout.size)
+    for i in range(2):
+        ref parent = node.parents[i][]
+        if parent.tracked:
+            parent.accumulate(grad.dense(_slice(layout, parts[i]).forward))
+
+
 def _propagate(node: _Node) raises:
     if node.op == _LEAF:
         return
@@ -734,6 +937,12 @@ def _propagate(node: _Node) raises:
             a.accumulate(grad.matmul[MAT_BT](node.saved[1], m, n, k))
         if b.tracked:
             b.accumulate(node.saved[0].matmul[MAT_AT](grad, k, m, n))
+    elif node.op == _TAKE:
+        _propagate_take(node, grad)
+    elif _SCATTER <= node.op <= _SCATTER_SUM_WITH_BASE:
+        _propagate_scatter(node, grad)
+    elif node.op == _CAT:
+        _propagate_cat(node, grad)
     elif len(node.parents) == 2:
         for side in range(2):
             ref parent = node.parents[side][]
@@ -750,7 +959,7 @@ def _propagate(node: _Node) raises:
                 )
             )
     elif node.op == _CUMSUM:
-        var lines = _AxisLines(a.layout.shape, node.scan_axis, a.layout.size)
+        var lines = _AxisLines(a.layout.shape, node.axis, a.layout.size)
         a.accumulate(grad.scan_sum[True](lines))
     elif node.op == _SUM or node.op == _EXTREME or node.op == _PRODUCT:
         if node.op == _EXTREME:

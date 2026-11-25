@@ -95,6 +95,32 @@ struct _Buffer[dtype: DType](Copyable):
             ctx.enqueue_copy(result.resident()[], staging)
         return result^
 
+    def from_host(self, var data: List[Scalar[Self.dtype]]) raises -> Self:
+        if case .Some(device) = self.device:
+            return Self.upload(device, data)
+        return Self(data^)
+
+    def write_positions(
+        self, positions: List[Int], values: List[Scalar[Self.dtype]]
+    ) raises:
+        # The caller snapshots the RHS and validates addresses before writing.
+        if case .Some(device) = self.device:
+            if self.size == 0:
+                return
+            var data = self.read()
+            for i in range(len(positions)):
+                if positions[i] >= 0:
+                    data[positions[i]] = values[i]
+            ref ctx = device._ctx[]
+            var staging = ctx.enqueue_create_host_buffer[Self.dtype](self.size)
+            for i in range(self.size):
+                staging[i] = data[i]
+            ctx.enqueue_copy(self.resident()[], staging)
+            return
+        for i in range(len(positions)):
+            if positions[i] >= 0:
+                self._allocation[].host[positions[i]] = values[i]
+
     def read(self) raises -> List[Scalar[Self.dtype]]:
         if self.size == 0:
             return []

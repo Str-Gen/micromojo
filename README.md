@@ -82,6 +82,24 @@ def main() raises:
 
 Movement views retain their allocation through `realize()`. `contiguous()` gathers mapped layouts into row-major storage and can share storage for an existing contiguous range. Zero padding is a masked view. A nonzero fill materializes the padded result. `set_element()` writes one flat logical index through an untracked view and rejects writes to virtual padding. FP32 movement participates in backward, including summing the gradient contributions of repeated elements.
 
+## Indexed operations
+
+Use `gather(axis, indices)` for per-coordinate reads and `index(axes, indices)` for broadcast integer indexing. Advanced indexing wraps negative indices once. Out-of-range reads return zero. `masked_select(mask)` reads true entries in logical row-major order. Pass a size to truncate the result or pad it with a fill value.
+
+```mojo
+from mojograd import Tensor, TypedTensor
+
+def main() raises:
+    var x = Tensor([10, 20, 30], [3], requires_grad=True)
+    var indices = TypedTensor[.int32]([2, 0, 2], [3])
+    var selected = x.gather(0, indices)
+    selected.sum().backward()
+    print(selected.values())  # [30.0, 10.0, 30.0]
+    print(x.grad())           # [1.0, 0.0, 2.0]
+```
+
+`scatter` returns an updated tensor using the last source value for each repeated destination. `scatter_sum` adds repeated updates and takes an optional `include_self` flag. For in-place writes, call `assign` on an untracked view or use `set_index` with advanced indices. Both read the source before writing to shared storage. Use `cat` to join two tensors, and `split` with explicit lengths or a fixed part size to obtain storage-sharing slices.
+
 ## Concrete dtypes
 
 `TypedTensor[dtype]` supports bool, signed and unsigned integers from 8 to 64 bits, FP16, BF16, FP32, and FP64. Construct it from a flat list and shape, or use `scalar`, `full`, `zeros`, `ones`, or integer `arange`.
@@ -128,7 +146,7 @@ pixi run test-gpu
 uv run --script tests/compare_tinygrad.py --gpu
 ```
 
-The differential runner compares shared fixtures against tinygrad 0.14.0 on CPU. It checks the layer loss and gradients and the Muon and AdamW training checkpoints and final parameters on each requested Mojo backend. The CPU replay also covers SGD, storage views, movement and aliasing, and the concrete dtype matrix. It also checks pointwise values, axis reductions, scans, ordering, and FP32 gradients through broadcasting and movement. Negative controls cover axis, tie order, dtype, gradients, signed zero, infinity, and NaN. Omit `--gpu` for a CPU-only comparison. The inventory documents fixture inputs, tolerances, and open cases. [Behavior inventory](docs/tinygrad-inventory.md)
+The differential runner compares shared fixtures against tinygrad 0.14.0 on CPU. It checks the layer loss and gradients and the Muon and AdamW training checkpoints and final parameters on each requested Mojo backend. The CPU replay also covers SGD, storage views, movement and aliasing, and the concrete dtype matrix. It also checks pointwise values, axis reductions, scans, ordering, indexed reads and writes, and FP32 gradients through broadcasting and movement. Negative controls cover axis, tie order, dtype, gradients, signed zero, infinity, and NaN. Omit `--gpu` for a CPU-only comparison. The inventory documents fixture inputs, tolerances, and open cases. [Behavior inventory](docs/tinygrad-inventory.md)
 
 ## Roadmap
 
