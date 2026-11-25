@@ -322,19 +322,19 @@ nn.Embedding	api	13	tinygrad/nn/__init__.py:377::Embedding	test/backend/test_nn.
 nn.LSTMCell	api	13	tinygrad/nn/__init__.py:398::LSTMCell	-	per operation	per backend	LSTMCell	-	open	open	-
 nn.datasets.mnist	api	13	tinygrad/nn/datasets.py:4::mnist	-	per operation	per backend	mnist (local extracted IDX files)	-	open	open	-
 nn.datasets.cifar	api	13	tinygrad/nn/datasets.py:10::cifar	-	per operation	per backend	cifar (local extracted binary batches)	-	open	open	-
-nn.optim.Optimizer	api	14	tinygrad/nn/optim.py:7::Optimizer	test/backend/test_optim.py::TestOptim.test_duped_weights	per operation	per backend	-	-	open	open	-
-nn.optim.Optimizer.zero_grad	api	14	tinygrad/nn/optim.py:29::Optimizer.zero_grad	-	per operation	per backend	-	-	open	open	-
-nn.optim.Optimizer.step	api	14	tinygrad/nn/optim.py:35::Optimizer.step	-	per operation	per backend	-	-	open	open	-
+nn.optim.Optimizer	api	14	tinygrad/nn/optim.py:7::Optimizer	test/backend/test_optim.py::TestOptim.test_duped_weights	per operation	per backend	Optimizer	-	open	open	-
+nn.optim.Optimizer.zero_grad	api	14	tinygrad/nn/optim.py:29::Optimizer.zero_grad	-	per operation	per backend	Optimizer.zero_grad	-	open	open	-
+nn.optim.Optimizer.step	api	14	tinygrad/nn/optim.py:35::Optimizer.step	-	per operation	per backend	Optimizer.step	-	open	open	-
 nn.optim.Optimizer.schedule_step	api	14	tinygrad/nn/optim.py:41::Optimizer.schedule_step	-	per operation	per backend	-	-	open	open	-
-nn.optim.OptimizerGroup	api	14	tinygrad/nn/optim.py:62::OptimizerGroup	-	per operation	per backend	-	-	open	open	-
-nn.optim.OptimizerGroup.zero_grad	api	14	tinygrad/nn/optim.py:70::OptimizerGroup.zero_grad	-	per operation	per backend	-	-	open	open	-
+nn.optim.OptimizerGroup	api	14	tinygrad/nn/optim.py:62::OptimizerGroup	-	per operation	per backend	OptimizerGroup	-	open	open	-
+nn.optim.OptimizerGroup.zero_grad	api	14	tinygrad/nn/optim.py:70::OptimizerGroup.zero_grad	-	per operation	per backend	OptimizerGroup.zero_grad	-	open	open	-
 nn.optim.OptimizerGroup.schedule_step	api	14	tinygrad/nn/optim.py:71::OptimizerGroup.schedule_step	-	per operation	per backend	-	-	open	open	-
-nn.optim.SGD	api	14	tinygrad/nn/optim.py:74::SGD	test/backend/test_optim.py::TestOptim.test_multistep_sgd	per operation	per backend	Tensor.sgd	-	open	open	-
+nn.optim.SGD	api	14	tinygrad/nn/optim.py:74::SGD	test/backend/test_optim.py::TestOptim.test_multistep_sgd	per operation	per backend	SGD	-	open	open	-
 nn.optim.Muon	api	14	tinygrad/nn/optim.py:83::Muon	test/backend/test_optim.py::TestOptim.test_multistep_muon_momentum_wd	per operation	per backend	Muon	-	open	open	-
-nn.optim.LARS	api	14	tinygrad/nn/optim.py:95::LARS	-	per operation	per backend	-	-	open	open	-
+nn.optim.LARS	api	14	tinygrad/nn/optim.py:95::LARS	-	per operation	per backend	LARS	-	open	open	-
 nn.optim.AdamW	api	14	tinygrad/nn/optim.py:132::AdamW	test/backend/test_optim.py::TestOptim.test_multistep_adamw	per operation	per backend	AdamW	-	open	open	-
-nn.optim.Adam	api	14	tinygrad/nn/optim.py:139::Adam	test/backend/test_optim.py::TestOptim.test_adam	per operation	per backend	-	-	open	open	-
-nn.optim.LAMB	api	14	tinygrad/nn/optim.py:147::LAMB	-	per operation	per backend	-	-	open	open	-
+nn.optim.Adam	api	14	tinygrad/nn/optim.py:139::Adam	test/backend/test_optim.py::TestOptim.test_multistep_adam	per operation	per backend	Adam	-	open	open	-
+nn.optim.LAMB	api	14	tinygrad/nn/optim.py:147::LAMB	-	per operation	per backend	LAMB	-	open	open	-
 nn.state.TensorIO	api	15	tinygrad/nn/state.py:8::TensorIO	-	per operation	per backend	-	-	open	open	-
 nn.state.safe_dtypes	api	15	tinygrad/nn/state.py:33::safe_dtypes	-	per operation	per backend	-	-	open	open	-
 nn.state.inverse_safe_dtypes	api	15	tinygrad/nn/state.py:36::inverse_safe_dtypes	-	per operation	per backend	-	-	open	open	-
@@ -459,9 +459,12 @@ gradient_higher	behavior	10	Tensor.gradient	test/backend/test_tensor.py::TestTin
 detach_assign	behavior	10	Tensor.detach	test/unit/test_gradient.py::TestTensorGradient.test_gradient_through_clone_from_detached_src	float32	CPU, RTX	Tensor.detach + Tensor.clone + Tensor.assign	tests/run_fixtures.mojo:detach_assign	oracle-pass	blocked	detach cuts the gradient edge and shares writes; clone retains the gradient edge and owns storage
 tied_parameter	behavior	10	nn.optim.AdamW	test/backend/test_optim.py::TestOptim.test_multistep_adamw	float32	CPU, RTX	AdamW.step + Tensor.is_same	tests/run_fixtures.mojo:tied_parameter	oracle-pass	blocked	tied weights over three steps; saved forwards and repeated input and weight gradients after updates
 train_sgd	behavior	14	nn.optim.SGD	test/backend/test_optim.py::TestOptim.test_multistep_sgd	float32	CPU, RTX	Tensor.sgd	tests/run_fixtures.mojo:train_sgd	oracle-pass	unrun	five losses and two final scalar parameters; manual SGD update on each side
-train_muon_adamw	behavior	14	nn.optim.Muon	test/backend/test_optim.py::TestOptim.test_multistep_muon_momentum_wd	float32	CPU, RTX	Muon.step + AdamW.step	tests/run_fixtures.mojo:train_muon_adamw	oracle-pass	blocked	six losses and six final parameter values; fetched parameter each step
+train_muon_adamw	behavior	14	nn.optim.Muon	test/backend/test_optim.py::TestOptim.test_multistep_muon_momentum_wd	float32	CPU, RTX	Muon.step + AdamW.step	tests/run_fixtures.mojo:train_muon_adamw	oracle-pass	blocked	six losses and six final parameter values through the original handles in an optimizer group
 optim_adamw_state	behavior	14	nn.optim.AdamW	test/backend/test_optim.py::TestOptim.test_multistep_adamw	float32	CPU, RTX	AdamW.step	tests/test_training.mojo:check_optimizers	native-pass	blocked	three updates including zero gradient; final bias values indirectly check state
 optim_muon_shapes	behavior	14	nn.optim.Muon	test/backend/test_optim.py::TestOptim.test_muon	float32	CPU, RTX	Muon.step	tests/test_training.mojo:check_optimizers	native-pass	blocked	wide and tall matrices; three updates including zero gradient; final values
+optimizer_groups	behavior	14	nn.optim.OptimizerGroup	test/backend/test_optim.py::TestOptim.test_duped_weights	float32	CPU, RTX	OptimizerGroup + SGD + Adam + AdamW + LARS + LAMB	tests/run_fixtures.mojo:optimizer_groups	oracle-pass	blocked	ordered groups, shared parameters across groups, deduplication within groups, buffers, gradients, LR change and state
+optimizer_muon	behavior	14	nn.optim.Muon	test/backend/test_optim.py::TestOptim.test_muon_ns_coefficients	float32	CPU, RTX	Muon + Optimizer.momentum_buffers	tests/run_fixtures.mojo:optimizer_muon	oracle-pass	blocked	vector, spatial weight and empty tail; custom polynomial, zero steps, optional momentum and fused rejection
+optimizer_fused	behavior	14	nn.optim.Optimizer.schedule_step	-	float32	CPU, RTX	LARS + LAMB + Optimizer.step	tests/run_fixtures.mojo:optimizer_fused	oracle-pass	blocked	packed momentum and adaptive state with a trust ratio shared by differently shaped parameters
 broadcast_backward	behavior	6	Tensor.__mul__	test/unit/test_gradient.py::TestTensorGradient.test_implicit_broadcast_alu_gradient	float32	CPU, RTX	Tensor.__mul__ + Tensor.reshape + Tensor.backward	tests/test_training.mojo:test_broadcast	native-pass	blocked	broadcast and reduce gradients, including repeated backward
 typed_movement	behavior	5	Tensor.permute	test/backend/test_ops.py::TestOps.test_permute	int32, bool, float32 bridge	CPU, RTX	TypedTensor; Tensor.as_typed; Tensor.from_typed	tests/test_training.mojo:test_movement_edges	native-pass	blocked	logical values, integer precision, writes through aliases, and saved forward values across the FP32 bridge
 dtype_creation	behavior	4	Tensor.full	test/backend/test_ops.py::TestOps.test_full	13 bool, integer and floating types	CPU, RTX	TypedTensor; TypedTensor.full; TypedTensor.zeros; TypedTensor.ones	tests/run_dtype_matrix.mojo	oracle-pass	blocked	construction and filled, scalar and empty tensors

@@ -4,7 +4,8 @@ from std.sys import argv
 from std.math import inf, isnan, nan
 from std.testing import assert_equal, assert_raises
 
-from mojograd import AdamW, GPU, Muon, RNG, Slice, Tensor, TypedTensor
+from mojograd import Adam, AdamW, GPU, LAMB, LARS, Muon, OptimizerGroup, RNG
+from mojograd import SGD, Slice, Tensor, TypedTensor
 from mojograd import (
     BatchNorm,
     Conv2d,
@@ -176,24 +177,257 @@ def train_sgd(fixture: Fixture) raises:
 def train_muon_adamw(fixture: Fixture) raises:
     var x = fixture.tensor("x")
     var target = fixture.tensor("target")
-    var weights = Muon(
-        fixture.tensor("weight", tracked=True), lr=0.04, weight_decay=0.01
+    var weight = fixture.tensor("weight", tracked=True)
+    var bias = fixture.tensor("bias", tracked=True)
+    var weights = Muon(weight, lr=0.04, weight_decay=0.01)
+    var biases = AdamW(bias, lr=0.02)
+    var optimizer = OptimizerGroup(
+        [
+            weights.optimizer.copy(),
+            biases.optimizer.copy(),
+        ]
     )
-    var biases = AdamW(fixture.tensor("bias", tracked=True), lr=0.02)
     for epoch in range(51):
-        var error = (
-            x @ weights.parameter() + biases.parameter()
-        ).relu() - target
+        var error = (x @ weight + bias).relu() - target
         var loss = (error * error).mean()
         if epoch % 10 == 0:
             fixture.emit(String(t"loss_{epoch}"), loss)
         loss.backward()
-        weights.step()
-        biases.step()
+        optimizer.step()
+        optimizer.zero_grad()
+    fixture.emit("weight", weight)
+    fixture.emit("bias", bias)
+
+
+def optimizer_groups(fixture: Fixture) raises:
+    var names = ["classic", "popular", "lars", "lamb", "adam", "adamw"]
+    var params = List[Tensor]()
+    for _ in range(len(names)):
+        params.append(fixture.tensor("initial", tracked=True))
+    var other = fixture.tensor("auxiliary", tracked=True)
+    var buffer = fixture.tensor("initial")
+    var adamw = AdamW(
+        [
+            params[5].copy(),
+            other.copy(),
+            buffer.copy(),
+            params[5].copy(),
+            buffer.copy(),
+        ],
+        lr=0.125,
+        b1=0.5,
+        b2=0.75,
+        weight_decay=0.2,
+    )
+    var optimizer = OptimizerGroup(
+        [
+            SGD(
+                [params[0].copy(), other.copy()],
+                lr=0.125,
+                momentum=0.5,
+                weight_decay=0.2,
+                nesterov=True,
+                classic=True,
+            ),
+            SGD(
+                [params[1].copy()],
+                lr=0.125,
+                momentum=0.5,
+                weight_decay=0.2,
+                nesterov=True,
+            ),
+            LARS(
+                [params[2].copy()],
+                lr=0.125,
+                momentum=0.5,
+                weight_decay=0.2,
+                tcoef=0.4,
+            ),
+            LAMB(
+                [params[3].copy()], lr=0.125, b1=0.5, b2=0.75, weight_decay=0.2
+            ),
+            Adam([params[4].copy()], lr=0.125, b1=0.5, b2=0.75),
+            adamw.optimizer.copy(),
+        ]
+    )
+    var registered = optimizer.parameters()
+    fixture.emit_bool(
+        "membership",
+        len(registered) == 8
+        and registered[0].is_same(params[0])
+        and registered[1].is_same(other)
+        and registered[2].is_same(params[1])
+        and registered[3].is_same(params[2])
+        and registered[4].is_same(params[3])
+        and registered[5].is_same(params[4])
+        and registered[6].is_same(params[5])
+        and registered[7].is_same(other),
+    )
+    var buffers = optimizer.buffers()
+    fixture.emit_bool(
+        "buffer_membership", len(buffers) == 1 and buffers[0].is_same(buffer)
+    )
+    # Populate only the first leaf in a multi-parameter optimizer.
+    params[0].sum().backward()
+    with assert_raises(contains="before backward"):
+        optimizer.step()
+    fixture.emit_string("missing_gradient", "missing_gradient")
+    fixture.emit("after_missing_parameter", params[0])
+    fixture.emit("after_missing_velocity", optimizer[0].momentum_buffers()[0])
+    var first_moment = optimizer[5].first_moments()[0].copy()
+    for step in range(3):
+        optimizer.zero_grad()
+        with assert_raises(contains="after zero_grad"):
+            _ = params[0].grad_tensor()
+        if step == 2:
+            optimizer[0].set_learning_rate(0.25)
+            optimizer[1].set_learning_rate(0.25)
+        var seed = fixture.tensor("grad" + String(step))
+        for p in params:
+            (p * seed).sum().backward()
+        var auxiliary_grad: Float32 = 0 if step == 1 else -0.5
+        other._scaled(auxiliary_grad).sum().backward()
+        if step == 0:
+            with assert_raises(contains="training must be enabled"):
+                optimizer.step(training=False)
+            fixture.emit_string("eval_step", "training_required")
+        optimizer.step()
+        var suffix = "_" + String(step)
+        for i in range(len(names)):
+            var name = names[i] + suffix
+            fixture.emit(name, params[i])
+            if i < 3:
+                fixture.emit(
+                    "velocity_" + name, optimizer[i].momentum_buffers()[0]
+                )
+            else:
+                fixture.emit("first_" + name, optimizer[i].first_moments()[0])
+                fixture.emit("second_" + name, optimizer[i].second_moments()[0])
+        fixture.emit("auxiliary" + suffix, other)
+        fixture.emit(
+            "auxiliary_velocity" + suffix, optimizer[0].momentum_buffers()[1]
+        )
+        fixture.emit(
+            "auxiliary_first" + suffix, optimizer[5].first_moments()[1]
+        )
+        fixture.emit(
+            "auxiliary_second" + suffix, optimizer[5].second_moments()[1]
+        )
+        fixture.emit_gradient("retained_gradient" + suffix, params[0])
+        var powers = optimizer[5].beta_powers()
+        fixture.emit("beta1" + suffix, powers[0])
+        fixture.emit("beta2" + suffix, powers[1])
+    fixture.emit_bool(
+        "stable_state_handle",
+        first_moment.is_same(optimizer[5].first_moments()[0]),
+    )
+    fixture.emit("buffer", buffer)
+
+
+def optimizer_fused(fixture: Fixture) raises:
+    var a = fixture.tensor("a", tracked=True)
+    var b = fixture.tensor("b", tracked=True)
+    var c = fixture.tensor("a", tracked=True)
+    var d = fixture.tensor("b", tracked=True)
+    var lars = LARS(
+        [a.copy(), b.copy()],
+        lr=0.125,
+        momentum=0.5,
+        classic=False,
+        weight_decay=0.25,
+        tcoef=0.5,
+        fused=True,
+    )
+    var lamb = LAMB(
+        [c.copy(), d.copy()],
+        lr=0.125,
+        b1=0.5,
+        b2=0.75,
+        weight_decay=0.25,
+        fused=True,
+    )
+    var optimizer = OptimizerGroup([lars.copy(), lamb.copy()])
+    for step in range(3):
+        optimizer.zero_grad()
+        var seed = fixture.tensor("grad" + String(step))
+        ((a * seed.sum()).sum() + (b * seed).sum()).backward()
+        ((c * seed.sum()).sum() + (d * seed).sum()).backward()
+        optimizer.step()
+        var suffix = "_" + String(step)
+        fixture.emit("lars_a" + suffix, a)
+        fixture.emit("lars_b" + suffix, b)
+        fixture.emit("lamb_a" + suffix, c)
+        fixture.emit("lamb_b" + suffix, d)
+        fixture.emit("velocity" + suffix, lars.momentum_buffers()[0])
+        fixture.emit("first" + suffix, lamb.first_moments()[0])
+        fixture.emit("second" + suffix, lamb.second_moments()[0])
+    fixture.emit_bool(
+        "one_buffer_per_state",
+        len(lars.momentum_buffers()) == 1
+        and len(lamb.first_moments()) == 1
+        and len(lamb.second_moments()) == 1,
+    )
+    fixture.emit_bool(
+        "original_params",
+        lars.parameter(0).is_same(a) and lars.parameter(1).is_same(b),
+    )
+
+
+def optimizer_muon(fixture: Fixture) raises:
+    var vector = fixture.tensor("vector", tracked=True)
+    var kernel = fixture.tensor("kernel", tracked=True)
+    var empty = fixture.tensor("empty", tracked=True)
+    var scalar = fixture.tensor("scalar", tracked=True)
+    var unprojected = fixture.tensor("unprojected", tracked=True)
+    var zero_steps_weight = fixture.tensor("kernel", tracked=True)
+    var weights = Muon(
+        [vector.copy(), kernel.copy(), empty.copy()],
+        lr=0.125,
+        weight_decay=0.2,
+        momentum=0.5,
+        ns_steps=2,
+        nesterov=False,
+        ns_coefficients=[1.75, -1.25, 0.75, -0.25],
+    )
+    var no_orthogonalization = Muon(
+        unprojected, lr=0.125, weight_decay=0.2, momentum=0, ns_coefficients=[]
+    )
+    var zero_steps = Muon(
+        zero_steps_weight, lr=0.125, weight_decay=0, momentum=0, ns_steps=0
+    )
+    with assert_raises(contains="nonempty first axis"):
+        _ = Muon(scalar)
+    fixture.emit_string("scalar_with_polynomial", "invalid_shape")
+    with assert_raises(contains="does not support fused"):
+        _ = Muon(vector, fused=True)
+    fixture.emit_string("fused_muon", "fused_unsupported")
+    for step in range(3):
         weights.zero_grad()
-        biases.zero_grad()
-    fixture.emit("weight", weights.parameter())
-    fixture.emit("bias", biases.parameter())
+        no_orthogonalization.zero_grad()
+        zero_steps.zero_grad()
+        var seed = fixture.tensor("grad" + String(step))
+        (vector * seed.reshape([6])).sum().backward()
+        (kernel * seed).sum().backward()
+        empty.sum().backward()
+        unprojected._scaled(-0.25).sum().backward()
+        (zero_steps_weight * seed).sum().backward()
+        weights.step()
+        no_orthogonalization.step()
+        zero_steps.step()
+        var suffix = "_" + String(step)
+        fixture.emit("vector" + suffix, vector)
+        fixture.emit("kernel" + suffix, kernel)
+        fixture.emit("empty" + suffix, empty)
+        fixture.emit("unprojected" + suffix, unprojected)
+        fixture.emit("zero_steps" + suffix, zero_steps_weight)
+        var velocity = weights.optimizer.momentum_buffers()
+        fixture.emit("vector_velocity" + suffix, velocity[0])
+        fixture.emit("kernel_velocity" + suffix, velocity[1])
+        fixture.emit("empty_velocity" + suffix, velocity[2])
+    fixture.emit_bool(
+        "momentum_disabled",
+        len(no_orthogonalization.optimizer.momentum_buffers()) == 0,
+    )
 
 
 def empty_view(fixture: Fixture) raises:
@@ -1164,6 +1398,7 @@ def offline_classifier(fixture: Fixture) raises:
         "norm_bias",
         "head_bias",
     ]
+    var optimizer = SGD(parameters, lr=0.125)
     var stored_mean = norm.running_mean()
     var stored_var = norm.running_var()
     for step in range(2):
@@ -1181,8 +1416,8 @@ def offline_classifier(fixture: Fixture) raises:
         for i in range(len(parameters)):
             ref parameter = parameters[i]
             fixture.emit_gradient("d_" + names[i] + suffix, parameter)
-            parameter.assign(parameter.sgd(0.125))
-            parameter.zero_grad()
+        optimizer.step()
+        optimizer.zero_grad()
     for i in range(len(parameters)):
         fixture.emit("final_" + names[i], parameters[i])
     var features = norm(conv(x)).relu().avg_pool2d([3, 3])
@@ -1430,6 +1665,12 @@ def main() raises:
     for index in range(3, len(args)):
         fixture.name = String(args[index])
         match fixture.name:
+            case "optimizer_fused":
+                optimizer_fused(fixture)
+            case "optimizer_groups":
+                optimizer_groups(fixture)
+            case "optimizer_muon":
+                optimizer_muon(fixture)
             case "offline_classifier":
                 offline_classifier(fixture)
             case "normalization_layers":

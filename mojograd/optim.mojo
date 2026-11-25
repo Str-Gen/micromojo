@@ -1,30 +1,503 @@
-"""Stateful optimizers with shared parameter handles and private update history."""
+"""Eager FP32 optimizers that update registered tensor handles in place."""
 
 from std.math import isfinite
-from .storage import _Array, MUL, AXPBY, DIV_SQRT, INV_NORM, MAT, MAT_AT, MAT_BT
+from std.memory import ArcPointer
+from .storage import (
+    _Array,
+    SUB,
+    MUL,
+    AXPBY,
+    DIV_SQRT,
+    INV_NORM,
+    LARS_RATIO,
+    LAMB_RATIO,
+    MAT,
+    MAT_AT,
+    MAT_BT,
+)
+from .layout import _size
+from .pointwise import RECIPROCAL
 from .tensor import Tensor, _LEAF
 
 
-def _validate(p: Tensor, lr: Float32, wd: Float32) raises:
-    if p._node[].op != _LEAF or not p._node[].tracked:
-        raise Error("optimizer requires a tracked leaf parameter")
-    if not isfinite(lr) or not isfinite(wd) or lr < 0 or wd < 0:
-        raise Error(
-            "learning rate and weight decay must be finite and nonnegative"
+@fieldwise_init
+struct _Momentum:
+    var coefficient: Float32
+    var nesterov: Bool
+    var classic: Bool
+    var pre_decay: Bool
+    var trust_coefficient: Float32
+    var ns_steps: Int
+    var ns_coefficients: List[Float32]
+
+
+@fieldwise_init
+struct _Adaptive:
+    var b1: Float32
+    var b2: Float32
+    var eps: Float32
+    var trust_ratio: Bool
+
+
+def _squared_norm(data: _Array) raises -> _Array:
+    return data.binary[MUL](data).total()
+
+
+def _orthogonalize(
+    var x: _Array, rows: Int, cols: Int, steps: Int, coefficients: List[Float32]
+) raises -> _Array:
+    var norm = _squared_norm(x)
+    x = x.binary[MUL](norm.binary[INV_NORM](norm, 1e-7))
+    for _ in range(steps):
+        var term = x.copy()
+        var result = term.scale(coefficients[0])
+        if len(coefficients) > 1:
+            # Apply successive powers of the smaller Gram matrix.
+            if rows <= cols:
+                var gram = x.matmul[MAT_BT](x, rows, cols, rows)
+                for i in range(1, len(coefficients)):
+                    term = gram.matmul[MAT](term, rows, rows, cols)
+                    result = result.binary[AXPBY](term, 1, coefficients[i])
+            else:
+                var gram = x.matmul[MAT_AT](x, cols, rows, cols)
+                for i in range(1, len(coefficients)):
+                    term = term.matmul[MAT](gram, rows, cols, cols)
+                    result = result.binary[AXPBY](term, 1, coefficients[i])
+        x = result^
+    return x^
+
+
+@fieldwise_init
+struct _OptimizerState:
+    var params: List[Tensor]
+    var buffers: List[Tensor]
+    var first: List[Tensor]
+    var second: List[Tensor]
+    var powers: List[Tensor]
+    var packed_sizes: List[Int]
+    var momentum: Optional[_Momentum]
+    var adaptive: Optional[_Adaptive]
+    var weight_decay: Float32
+    var lr: Float32
+
+
+struct Optimizer(Copyable):
+    """An eager optimizer over ordered FP32 leaves on one device.
+
+    Copies share the optimizer state and parameter handles.
+    """
+
+    var _state: ArcPointer[_OptimizerState]
+
+    def __init__(
+        out self,
+        params: List[Tensor],
+        lr: Float32,
+        weight_decay: Float32,
+        var momentum: Optional[_Momentum],
+        var adaptive: Optional[_Adaptive],
+        fused: Bool,
+    ) raises:
+        if not isfinite(weight_decay) or weight_decay < 0:
+            raise Error("weight decay must be finite and nonnegative")
+        self._state = ArcPointer(
+            _OptimizerState(
+                [],
+                [],
+                [],
+                [],
+                [],
+                [],
+                momentum^,
+                adaptive^,
+                weight_decay,
+                0,
+            )
         )
+        self.set_learning_rate(lr)
+        ref state = self._state[]
+        for p in params:
+            ref node = p._node[]
+            if not node.tracked:
+                if not _contains(state.buffers, p):
+                    state.buffers.append(p.copy())
+                continue
+            if node.op != _LEAF:
+                raise Error("optimizer requires a tracked leaf parameter")
+            if _contains(state.params, p):
+                continue
+            if len(state.params) > 0:
+                state.params[0]._node[].data.check_device(node.data)
+            state.params.append(p.copy())
+        if len(state.params) == 0:
+            raise Error(
+                "optimizer requires at least one tracked leaf parameter"
+            )
+        var shapes = List[List[Int]]()
+        if fused:
+            var packed_size = 0
+            for p in state.params:
+                var size = p._node[].layout.size
+                if size > Int.MAX - packed_size:
+                    raise Error("packed optimizer size exceeds Int")
+                packed_size += size
+                state.packed_sizes.append(size)
+            shapes.append([packed_size])
+        else:
+            for p in state.params:
+                shapes.append(p.shape())
+        ref anchor = state.params[0]._node[].data
+        if case .Some(options) = state.momentum:
+            for shape in shapes:
+                if len(options.ns_coefficients) > 0 and (
+                    len(shape) == 0 or shape[0] == 0
+                ):
+                    raise Error(
+                        "Muon orthogonalization requires a nonempty first axis"
+                    )
+                if options.coefficient != 0:
+                    state.first.append(_filled(anchor, shape, 0))
+        if state.adaptive:
+            for shape in shapes:
+                state.first.append(_filled(anchor, shape, 0))
+                state.second.append(_filled(anchor, shape, 0))
+            state.powers = [_filled(anchor, [1], 1), _filled(anchor, [1], 1)]
+
+    def parameter(self, index: Int = 0) -> Tensor:
+        return self._state[].params[index].copy()
+
+    def parameters(self) -> List[Tensor]:
+        return self._state[].params.copy()
+
+    def buffers(self) -> List[Tensor]:
+        """Return registered untracked buffers in registration order."""
+        return self._state[].buffers.copy()
+
+    def momentum_buffers(self) -> List[Tensor]:
+        if self._state[].momentum:
+            return self._state[].first.copy()
+        return []
+
+    def first_moments(self) -> List[Tensor]:
+        if self._state[].adaptive:
+            return self._state[].first.copy()
+        return []
+
+    def second_moments(self) -> List[Tensor]:
+        return self._state[].second.copy()
+
+    def beta_powers(self) -> List[Tensor]:
+        return self._state[].powers.copy()
+
+    def learning_rate(self) -> Float32:
+        return self._state[].lr
+
+    def set_learning_rate(self, lr: Float32) raises:
+        if not isfinite(lr) or lr < 0:
+            raise Error("learning rate must be finite and nonnegative")
+        self._state[].lr = lr
+
+    def zero_grad(self):
+        for p in self._state[].params:
+            p.zero_grad()
+
+    def _check_gradients(self) raises:
+        for p in self._state[].params:
+            _ = p.grad_tensor()
+
+    def step(self, *, training: Bool = True) raises:
+        _check_training(training)
+        self._check_gradients()
+        self._step()
+
+    def _step(self) raises:
+        ref state = self._state[]
+        var weights = state.params.copy()
+        var gradients = List[Tensor](capacity=len(weights))
+        for p in weights:
+            gradients.append(p.grad_tensor())
+        if len(state.packed_sizes) > 0:
+            weights = [_pack(weights)]
+            gradients = [_pack(gradients)]
+
+        var next_params = List[Tensor](capacity=len(weights))
+        var next_first = List[Tensor](capacity=len(state.first))
+        var next_second = List[Tensor](capacity=len(state.second))
+        var next_powers = List[Tensor](capacity=len(state.powers))
+        if case .Some(options) = state.adaptive:
+            var bp1 = state.powers[0]._scaled(options.b1)
+            var bp2 = state.powers[1]._scaled(options.b2)
+            var one = _filled(bp1._node[].data, [1], 1)
+            var correction1 = (one - bp1)._node[].data.unary[RECIPROCAL]()
+            var correction2 = (one - bp2)._node[].data.unary[RECIPROCAL]()
+            for i in range(len(weights)):
+                var weight = weights[i]._node[].dense()
+                var grad = gradients[i]._node[].dense()
+                var shape = weights[i].shape()
+                var m = (
+                    state.first[i]
+                    ._node[]
+                    .data.binary[AXPBY](grad, options.b1, 1 - options.b1)
+                )
+                var v = (
+                    state.second[i]
+                    ._node[]
+                    .data.binary[AXPBY](
+                        grad.binary[MUL](grad), options.b2, 1 - options.b2
+                    )
+                )
+                var direction = m.binary[MUL](correction1).binary[DIV_SQRT](
+                    v.binary[MUL](correction2), options.eps
+                )
+                direction = direction.binary[AXPBY](
+                    weight, 1, state.weight_decay
+                )
+                if options.trust_ratio:
+                    var ratio = _squared_norm(weight).binary[LAMB_RATIO](
+                        _squared_norm(direction)
+                    )
+                    direction = direction.binary[MUL](ratio)
+                var updated = weight.binary[AXPBY](direction, 1, -state.lr)
+                next_params.append(Tensor(updated^, shape.copy(), False))
+                next_first.append(Tensor(m^, shape.copy(), False))
+                next_second.append(Tensor(v^, shape^, False))
+            next_powers = [bp1^, bp2^]
+        elif case .Some(options) = state.momentum:
+            for i in range(len(weights)):
+                var weight = weights[i]._node[].dense()
+                var grad = gradients[i]._node[].dense()
+                var shape = weights[i].shape()
+                var ratio: Optional[_Array] = None
+                if options.trust_coefficient != 0:
+                    ratio = _squared_norm(weight).binary[LARS_RATIO](
+                        _squared_norm(grad),
+                        options.trust_coefficient,
+                        state.weight_decay,
+                    )
+                if options.pre_decay and state.weight_decay > 0:
+                    grad = grad.binary[AXPBY](weight, 1, state.weight_decay)
+                if options.classic:
+                    grad = _scale_update(grad^, ratio, state.lr)
+                if options.coefficient != 0:
+                    var velocity = (
+                        state.first[i]
+                        ._node[]
+                        .data.binary[AXPBY](grad, options.coefficient, 1)
+                    )
+                    if options.nesterov:
+                        grad = grad.binary[AXPBY](
+                            velocity, 1, options.coefficient
+                        )
+                    else:
+                        grad = velocity.copy()
+                    next_first.append(Tensor(velocity^, shape.copy(), False))
+                if len(options.ns_coefficients) > 0:
+                    var rows = shape[0]
+                    var cols = grad.size() // rows
+                    grad = _orthogonalize(
+                        grad^,
+                        rows,
+                        cols,
+                        options.ns_steps,
+                        options.ns_coefficients,
+                    )
+                if not options.classic:
+                    grad = _scale_update(grad^, ratio, state.lr)
+                if not options.pre_decay and state.weight_decay > 0:
+                    grad = grad.binary[AXPBY](
+                        weight, 1, state.weight_decay * state.lr
+                    )
+                next_params.append(
+                    Tensor(weight.binary[SUB](grad), shape^, False)
+                )
+
+        if len(state.packed_sizes) > 0:
+            var parts = next_params[0].split(state.packed_sizes)
+            for i in range(len(parts)):
+                parts[i] = parts[i].reshape(state.params[i].shape())
+            next_params = parts^
+        # Compute all updates from the old values before writing any aliases.
+        _assign_all(state.params, next_params)
+        _assign_all(state.first, next_first)
+        _assign_all(state.second, next_second)
+        _assign_all(state.powers, next_powers)
 
 
-struct AdamW:
-    var _p: Tensor
-    var _m: _Array
-    var _v: _Array
-    var _lr: Float32
-    var _wd: Float32
-    var _b1: Float32
-    var _b2: Float32
-    var _eps: Float32
-    var _b1_power: Float32
-    var _b2_power: Float32
+def _check_training(training: Bool) raises:
+    if not training:
+        raise Error("training must be enabled to step an optimizer")
+
+
+def _assign_all(destinations: List[Tensor], sources: List[Tensor]) raises:
+    for i in range(len(destinations)):
+        destinations[i].assign(sources[i])
+
+
+def _pack(tensors: List[Tensor]) raises -> Tensor:
+    if len(tensors) == 1:
+        return tensors[0].detach().reshape([-1])
+    var values = List[Float32]()
+    for tensor in tensors:
+        values.extend(tensor.values())
+    var shape: List[Int] = [len(values)]
+    var data = _Array(tensors[0]._node[].data.buffer.from_host(values^))
+    return Tensor(data^, shape^, False)
+
+
+def _scale_update(
+    var update: _Array, ratio: Optional[_Array], lr: Float32
+) raises -> _Array:
+    if case .Some(scale) = ratio:
+        update = update.binary[MUL](scale)
+    return update.scale(lr)
+
+
+def _contains(params: List[Tensor], candidate: Tensor) -> Bool:
+    for p in params:
+        if p.is_same(candidate):
+            return True
+    return False
+
+
+def _filled(anchor: _Array, shape: List[Int], value: Float32) raises -> Tensor:
+    return Tensor(anchor.filled(_size(shape), value), shape.copy(), False)
+
+
+struct OptimizerGroup(Movable):
+    """Run optimizers in order with independently configured hyperparameters."""
+
+    var _optimizers: List[Optimizer]
+
+    def __init__(out self, var optimizers: List[Optimizer]):
+        self._optimizers = optimizers^
+
+    def __getitem__(self, index: Int) -> Optimizer:
+        return self._optimizers[index].copy()
+
+    def __len__(self) -> Int:
+        return len(self._optimizers)
+
+    def parameters(self) -> List[Tensor]:
+        var params = List[Tensor]()
+        for optimizer in self._optimizers:
+            for p in optimizer._state[].params:
+                params.append(p.copy())
+        return params^
+
+    def buffers(self) -> List[Tensor]:
+        var buffers = List[Tensor]()
+        for optimizer in self._optimizers:
+            for p in optimizer._state[].buffers:
+                buffers.append(p.copy())
+        return buffers^
+
+    def zero_grad(self):
+        for optimizer in self._optimizers:
+            optimizer.zero_grad()
+
+    def step(self, *, training: Bool = True) raises:
+        _check_training(training)
+        for optimizer in self._optimizers:
+            optimizer._check_gradients()
+        for optimizer in self._optimizers:
+            optimizer._step()
+
+
+def LARS(
+    params: List[Tensor],
+    *,
+    lr: Float32 = 0.001,
+    momentum: Float32 = 0.9,
+    weight_decay: Float32 = 1e-4,
+    ns_steps: Int = 0,
+    var ns_coefficients: List[Float32] = [],
+    nesterov: Bool = False,
+    classic: Bool = True,
+    pre_wd: Bool = True,
+    tcoef: Float32 = 0.001,
+    fused: Bool = False,
+) raises -> Optimizer:
+    if not isfinite(momentum) or momentum < 0:
+        raise Error("momentum must be finite and nonnegative")
+    if ns_steps < 0:
+        raise Error("Newton–Schulz steps must be nonnegative")
+    return Optimizer(
+        params,
+        lr,
+        weight_decay,
+        _Momentum(
+            momentum,
+            nesterov,
+            classic,
+            pre_wd,
+            tcoef,
+            ns_steps,
+            ns_coefficients^,
+        ),
+        None,
+        fused,
+    )
+
+
+def SGD(
+    params: List[Tensor],
+    *,
+    lr: Float32 = 0.001,
+    momentum: Float32 = 0,
+    weight_decay: Float32 = 0,
+    nesterov: Bool = False,
+    classic: Bool = False,
+    fused: Bool = False,
+) raises -> Optimizer:
+    return LARS(
+        params,
+        lr=lr,
+        momentum=momentum,
+        weight_decay=weight_decay,
+        nesterov=nesterov,
+        classic=classic,
+        tcoef=0,
+        fused=fused,
+    )
+
+
+def LAMB(
+    params: List[Tensor],
+    *,
+    lr: Float32 = 0.001,
+    b1: Float32 = 0.9,
+    b2: Float32 = 0.999,
+    eps: Float32 = 1e-6,
+    weight_decay: Float32 = 0,
+    adam: Bool = False,
+    fused: Bool = False,
+) raises -> Optimizer:
+    if not (
+        b1 >= 0 and b1 < 1 and b2 >= 0 and b2 < 1 and eps > 0 and isfinite(eps)
+    ):
+        raise Error(
+            "adaptive optimizer requires betas in [0, 1) and finite positive"
+            " epsilon"
+        )
+    return Optimizer(
+        params, lr, weight_decay, None, _Adaptive(b1, b2, eps, not adam), fused
+    )
+
+
+def Adam(
+    params: List[Tensor],
+    *,
+    lr: Float32 = 0.001,
+    b1: Float32 = 0.9,
+    b2: Float32 = 0.999,
+    eps: Float32 = 1e-8,
+    fused: Bool = False,
+) raises -> Optimizer:
+    return LAMB(params, lr=lr, b1=b1, b2=b2, eps=eps, adam=True, fused=fused)
+
+
+struct AdamW(Movable):
+    var optimizer: Optimizer
 
     def __init__(
         out self,
@@ -35,87 +508,52 @@ struct AdamW:
         b1: Float32 = 0.9,
         b2: Float32 = 0.999,
         eps: Float32 = 1e-8,
+        fused: Bool = False,
     ) raises:
-        _validate(p, lr, weight_decay)
-        if not (
-            b1 >= 0
-            and b1 < 1
-            and b2 >= 0
-            and b2 < 1
-            and eps > 0
-            and isfinite(eps)
-        ):
-            raise Error(
-                "AdamW requires betas in [0, 1) and finite positive epsilon"
-            )
-        self._p = p.copy()
-        ref node = p._node[]
-        self._m = node.data.filled(node.layout.size, 0)
-        self._v = self._m.copy()
-        self._lr = lr
-        self._wd = weight_decay
-        self._b1 = b1
-        self._b2 = b2
-        self._eps = eps
-        self._b1_power = 1
-        self._b2_power = 1
+        self = Self(
+            [p.copy()],
+            lr=lr,
+            weight_decay=weight_decay,
+            b1=b1,
+            b2=b2,
+            eps=eps,
+            fused=fused,
+        )
 
-    def parameter(self) -> Tensor:
-        return self._p.copy()
+    def __init__(
+        out self,
+        params: List[Tensor],
+        *,
+        lr: Float32 = 0.001,
+        weight_decay: Float32 = 0.01,
+        b1: Float32 = 0.9,
+        b2: Float32 = 0.999,
+        eps: Float32 = 1e-8,
+        fused: Bool = False,
+    ) raises:
+        self.optimizer = LAMB(
+            params,
+            lr=lr,
+            b1=b1,
+            b2=b2,
+            eps=eps,
+            weight_decay=weight_decay,
+            adam=True,
+            fused=fused,
+        )
+
+    def parameter(self, index: Int = 0) -> Tensor:
+        return self.optimizer.parameter(index)
 
     def zero_grad(self):
-        self._p.zero_grad()
+        self.optimizer.zero_grad()
 
-    def step(mut self) raises:
-        ref p = self._p._node[]
-        var g = p.gradient()
-        var bp1 = self._b1_power * self._b1
-        var bp2 = self._b2_power * self._b2
-        var m = self._m.binary[AXPBY](g, self._b1, 1 - self._b1)
-        var v = self._v.binary[AXPBY](g.binary[MUL](g), self._b2, 1 - self._b2)
-        var direction = m.scale(1 / (1 - bp1)).binary[DIV_SQRT](
-            v.scale(1 / (1 - bp2)), self._eps
-        )
-        var next = p.dense().binary[AXPBY](
-            direction, 1 - self._lr * self._wd, -self._lr
-        )
-        self._p.assign(Tensor(next^, self._p.shape(), False))
-        self._m = m^
-        self._v = v^
-        self._b1_power = bp1
-        self._b2_power = bp2
+    def step(self, *, training: Bool = True) raises:
+        self.optimizer.step(training=training)
 
 
-def _orthogonalize(
-    var x: _Array, rows: Int, cols: Int, steps: Int
-) raises -> _Array:
-    # Evaluate the quintic on the smaller Gram matrix for rectangular weights.
-    var norm_inv = x.binary[MUL](x).total()
-    norm_inv = norm_inv.binary[INV_NORM](norm_inv, 1e-7)
-    x = x.binary[MUL](norm_inv)
-    for _ in range(steps):
-        var ax: _Array
-        var aax: _Array
-        if rows <= cols:
-            var gram = x.matmul[MAT_BT](x, rows, cols, rows)
-            ax = gram.matmul[MAT](x, rows, rows, cols)
-            aax = gram.matmul[MAT](ax, rows, rows, cols)
-        else:
-            var gram = x.matmul[MAT_AT](x, cols, rows, cols)
-            ax = x.matmul[MAT](gram, rows, cols, cols)
-            aax = ax.matmul[MAT](gram, rows, cols, cols)
-        x = x.binary[AXPBY](ax, 3.4445, -4.775).binary[AXPBY](aax, 1, 2.0315)
-    return x^
-
-
-struct Muon:
-    var _p: Tensor
-    var _velocity: _Array
-    var _lr: Float32
-    var _wd: Float32
-    var _momentum: Float32
-    var _steps: Int
-    var _nesterov: Bool
+struct Muon(Movable):
+    var optimizer: Optimizer
 
     def __init__(
         out self,
@@ -125,42 +563,53 @@ struct Muon:
         weight_decay: Float32 = 0.1,
         momentum: Float32 = 0.95,
         ns_steps: Int = 5,
+        var ns_coefficients: List[Float32] = [3.4445, -4.775, 2.0315],
         nesterov: Bool = True,
+        fused: Bool = False,
     ) raises:
-        _validate(p, lr, weight_decay)
-        if len(p._node[].layout.shape) != 2:
-            raise Error("Muon requires a matrix parameter")
-        if ns_steps < 0 or not (momentum >= 0 and momentum < 1):
-            raise Error(
-                "Muon requires nonnegative steps and momentum in [0, 1)"
-            )
-        self._p = p.copy()
-        ref node = p._node[]
-        self._velocity = node.data.filled(node.layout.size, 0)
-        self._lr = lr
-        self._wd = weight_decay
-        self._momentum = momentum
-        self._steps = ns_steps
-        self._nesterov = nesterov
+        self = Self(
+            [p.copy()],
+            lr=lr,
+            weight_decay=weight_decay,
+            momentum=momentum,
+            ns_steps=ns_steps,
+            ns_coefficients=ns_coefficients^,
+            nesterov=nesterov,
+            fused=fused,
+        )
 
-    def parameter(self) -> Tensor:
-        return self._p.copy()
+    def __init__(
+        out self,
+        params: List[Tensor],
+        *,
+        lr: Float32 = 0.001,
+        weight_decay: Float32 = 0.1,
+        momentum: Float32 = 0.95,
+        ns_steps: Int = 5,
+        var ns_coefficients: List[Float32] = [3.4445, -4.775, 2.0315],
+        nesterov: Bool = True,
+        fused: Bool = False,
+    ) raises:
+        if fused:
+            raise Error("Muon does not support fused optimizer state")
+        self.optimizer = LARS(
+            params,
+            lr=lr,
+            momentum=momentum,
+            weight_decay=weight_decay,
+            ns_steps=ns_steps,
+            ns_coefficients=ns_coefficients^,
+            nesterov=nesterov,
+            classic=False,
+            pre_wd=False,
+            tcoef=0,
+        )
+
+    def parameter(self, index: Int = 0) -> Tensor:
+        return self.optimizer.parameter(index)
 
     def zero_grad(self):
-        self._p.zero_grad()
+        self.optimizer.zero_grad()
 
-    def step(mut self) raises:
-        ref p = self._p._node[]
-        var grad = p.gradient()
-        var velocity = self._velocity.binary[AXPBY](grad, self._momentum, 1)
-        var update = velocity.copy()
-        if self._nesterov:
-            update = grad.binary[AXPBY](velocity, 1, self._momentum)
-        update = _orthogonalize(
-            update^, p.layout.shape[0], p.layout.shape[1], self._steps
-        )
-        var next = p.dense().binary[AXPBY](
-            update, 1 - self._lr * self._wd, -self._lr
-        )
-        self._p.assign(Tensor(next^, self._p.shape(), False))
-        self._velocity = velocity^
+    def step(self, *, training: Bool = True) raises:
+        self.optimizer.step(training=training)

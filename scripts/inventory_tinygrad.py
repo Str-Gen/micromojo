@@ -101,6 +101,7 @@ DIRECT_TESTS = {
     "nn.state.safe_save": ("unit/test_disk_tensor", "TestSafetensors.test_save_all_dtypes"),
     "nn.state.load_state_dict": ("backend/test_nn", "TestNN.test_load_state_dict"),
     "nn.optim.AdamW": ("backend/test_optim", "TestOptim.test_multistep_adamw"),
+    "nn.optim.Adam": ("backend/test_optim", "TestOptim.test_multistep_adam"),
     "nn.optim.Muon": ("backend/test_optim", "TestOptim.test_multistep_muon_momentum_wd"),
     "nn.optim.SGD": ("backend/test_optim", "TestOptim.test_multistep_sgd"),
     "nn.optim.Optimizer": ("backend/test_optim", "TestOptim.test_duped_weights"),
@@ -327,13 +328,23 @@ BEHAVIORS = [
      "five losses and two final scalar parameters; manual SGD update on each side"),
     ("train_muon_adamw", 14, "nn.optim.Muon", "backend/test_optim::TestOptim.test_multistep_muon_momentum_wd",
      "Muon.step + AdamW.step", "tests/run_fixtures.mojo:train_muon_adamw", "oracle-pass", "blocked",
-     "six losses and six final parameter values; fetched parameter each step"),
+     "six losses and six final parameter values through the original handles in an optimizer group"),
     ("optim_adamw_state", 14, "nn.optim.AdamW", "backend/test_optim::TestOptim.test_multistep_adamw",
      "AdamW.step", "tests/test_training.mojo:check_optimizers", "native-pass", "blocked",
      "three updates including zero gradient; final bias values indirectly check state"),
     ("optim_muon_shapes", 14, "nn.optim.Muon", "backend/test_optim::TestOptim.test_muon",
      "Muon.step", "tests/test_training.mojo:check_optimizers", "native-pass", "blocked",
      "wide and tall matrices; three updates including zero gradient; final values"),
+    ("optimizer_groups", 14, "nn.optim.OptimizerGroup", "backend/test_optim::TestOptim.test_duped_weights",
+     "OptimizerGroup + SGD + Adam + AdamW + LARS + LAMB", "tests/run_fixtures.mojo:optimizer_groups",
+     "oracle-pass", "blocked",
+     "ordered groups, shared parameters across groups, deduplication within groups, buffers, gradients, LR change and state"),
+    ("optimizer_muon", 14, "nn.optim.Muon", "backend/test_optim::TestOptim.test_muon_ns_coefficients",
+     "Muon + Optimizer.momentum_buffers", "tests/run_fixtures.mojo:optimizer_muon", "oracle-pass", "blocked",
+     "vector, spatial weight and empty tail; custom polynomial, zero steps, optional momentum and fused rejection"),
+    ("optimizer_fused", 14, "nn.optim.Optimizer.schedule_step", "-",
+     "LARS + LAMB + Optimizer.step", "tests/run_fixtures.mojo:optimizer_fused", "oracle-pass", "blocked",
+     "packed momentum and adaptive state with a trust ratio shared by differently shaped parameters"),
     ("broadcast_backward", 6, "Tensor.__mul__", "unit/test_gradient::TestTensorGradient.test_implicit_broadcast_alu_gradient",
      "Tensor.__mul__ + Tensor.reshape + Tensor.backward", "tests/test_training.mojo:test_broadcast",
      "native-pass", "blocked", "broadcast and reduce gradients, including repeated backward"),
@@ -528,8 +539,15 @@ def inventory(upstream):
                 api = "TinyJit.reset"
             if identifier == "uop.ops" and name == "UOp.variable":
                 api = "Variable"
-            mojo = {"nn.optim.SGD": "Tensor.sgd", "nn.optim.AdamW": "AdamW",
-                    "nn.optim.Muon": "Muon", "Buffer": "_Buffer"}.get(api, NN_ENTRY_POINTS.get(api, "-"))
+            mojo = {
+                "nn.optim.SGD": "SGD", "nn.optim.Adam": "Adam", "nn.optim.AdamW": "AdamW",
+                "nn.optim.Muon": "Muon", "nn.optim.LARS": "LARS", "nn.optim.LAMB": "LAMB",
+                "nn.optim.Optimizer": "Optimizer", "nn.optim.Optimizer.step": "Optimizer.step",
+                "nn.optim.Optimizer.zero_grad": "Optimizer.zero_grad",
+                "nn.optim.OptimizerGroup": "OptimizerGroup",
+                "nn.optim.OptimizerGroup.zero_grad": "OptimizerGroup.zero_grad",
+                "Buffer": "_Buffer",
+            }.get(api, NN_ENTRY_POINTS.get(api, "-"))
             yield (api, "api", target, source_location(path, name, definitions_by_name[name]),
                    find_test(upstream, api, target), "per operation", "per backend", mojo, "-", "open", "open", "-")
 
@@ -566,7 +584,8 @@ def inventory(upstream):
 
     for case, target, symbol, test, mojo, local, cpu, rtx, contract in BEHAVIORS:
         scope = BEHAVIOR_DTYPES.get(case, "float32")
-        yield (case, "behavior", target, symbol, test_ids(upstream, test), scope, "CPU, RTX", mojo, local, cpu, rtx, contract)
+        upstream_test = test_ids(upstream, test) if test != "-" else "-"
+        yield (case, "behavior", target, symbol, upstream_test, scope, "CPU, RTX", mojo, local, cpu, rtx, contract)
 
     yield ("typed_movement", "behavior", 5, "Tensor.permute", test_ids(upstream, "backend/test_ops::TestOps.test_permute"),
            "int32, bool, float32 bridge", "CPU, RTX", "TypedTensor; Tensor.as_typed; Tensor.from_typed",

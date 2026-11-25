@@ -32,6 +32,8 @@ comptime MAT_BT = 12  # A times B transpose
 comptime SCALE = 13
 comptime EQUAL = 26
 comptime MASK_EQUAL = 27
+comptime LARS_RATIO = 40
+comptime LAMB_RATIO = 41
 comptime _BLOCK = 128
 
 
@@ -482,6 +484,15 @@ def _evaluate[
             return y if x == s else 0
         elif op == AXPBY:
             return s * x + t * y
+        elif op == LARS_RATIO or op == LAMB_RATIO:
+            var weight_norm = sqrt(x)
+            var update_norm = sqrt(y)
+            if weight_norm > 0 and update_norm > 0:
+                comptime if op == LARS_RATIO:
+                    return s * weight_norm / (update_norm + t * weight_norm)
+                else:
+                    return weight_norm / update_norm
+            return 1
         elif op == DIV_SQRT:
             return x / (sqrt(y) + s)
         else:

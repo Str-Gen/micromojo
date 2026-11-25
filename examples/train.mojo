@@ -1,10 +1,13 @@
 from std.sys import argv
-from mojograd import AdamW, GPU, Muon, Tensor
+from mojograd import AdamW, GPU, Muon, OptimizerGroup, Tensor
 
 
 def train(x: Tensor, target: Tensor, weight: Tensor, bias: Tensor) raises:
     var weights = Muon(weight, lr=0.04, weight_decay=0.01)
     var biases = AdamW(bias, lr=0.02)
+    var optimizer = OptimizerGroup(
+        [weights.optimizer.copy(), biases.optimizer.copy()]
+    )
     for epoch in range(51):
         var prediction = (x @ weight + bias).relu()
         var error = prediction - target
@@ -12,10 +15,8 @@ def train(x: Tensor, target: Tensor, weight: Tensor, bias: Tensor) raises:
         if epoch % 10 == 0:
             print("epoch", epoch, "loss", loss.item())
         loss.backward()
-        weights.step()
-        biases.step()
-        weights.zero_grad()
-        biases.zero_grad()
+        optimizer.step()
+        optimizer.zero_grad()
     print("weight", weight.values())
     print("bias", bias.values())
 

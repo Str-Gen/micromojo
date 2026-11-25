@@ -1,7 +1,7 @@
 from std.math import isnan
 from std.sys import argv
 from std.testing import assert_almost_equal, assert_equal, assert_raises
-from mojograd import AdamW, GPU, Muon, Slice, Tensor, TypedTensor
+from mojograd import AdamW, GPU, Muon, SGD, Slice, Tensor, TypedTensor
 from mojograd.storage import _Buffer
 
 
@@ -60,6 +60,42 @@ def check_optimizers(
         assert_almost_equal(bias[i], expected_bias[i], atol=2e-6)
 
 
+def test_optimizer_edges(factory: Factory) raises:
+    var scalar = factory.tensor([2], [], tracked=True)
+    var empty = factory.tensor([], [0], tracked=True)
+    var weight = factory.tensor([1, 2], [2], tracked=True)
+    var adam = AdamW([weight.copy(), scalar.copy()], lr=0.25, weight_decay=0.5)
+    var powers = adam.optimizer.beta_powers()
+    weight.sum().backward()
+    with assert_raises(contains="before backward"):
+        adam.step()
+    assert_equal(weight.values(), [1, 2])
+    assert_equal(adam.optimizer.first_moments()[0].values(), [0, 0])
+    assert_equal(powers[0].item(), Float32(1))
+    assert_equal(powers[1].item(), Float32(1))
+
+    # Scalar AdamW was supported before the multi-parameter interface.
+    scalar._scaled(0).backward()
+    adam.step()
+    assert_equal(scalar.shape(), [])
+    assert_equal(scalar.item(), Float32(1.75))
+    assert_equal(powers[0].item(), Float32(0.9))
+
+    var packed = SGD([empty.copy()], momentum=0.5, fused=True)
+    empty.sum().backward()
+    packed.step()
+    assert_equal(empty.shape(), [0])
+    assert_equal(packed.momentum_buffers()[0].shape(), [0])
+    assert_equal(packed.momentum_buffers()[0].values(), [])
+
+    with assert_raises(contains="nonempty first axis"):
+        _ = Muon(empty)
+    with assert_raises(contains="tracked leaf"):
+        _ = SGD([weight.sum()])
+    with assert_raises(contains="tracked leaf"):
+        _ = SGD([weight.detach()])
+
+
 def test_broadcast(factory: Factory) raises:
     var x = factory.tensor(
         List[Float32](length=257, fill=2), [257, 1], tracked=True
@@ -73,8 +109,6 @@ def test_broadcast(factory: Factory) raises:
     assert_equal(x.grad(), List[Float32](length=257, fill=20))
     loss.backward()
     assert_equal(b.grad(), [4112, 8224, 0])
-    with assert_raises(contains="matrix"):
-        _ = Muon(b)
 
 
 def test_matmul(factory: Factory) raises:
@@ -262,6 +296,7 @@ def main() raises:
     test_movement_edges(factory)
     test_matmul(factory)
     test_broadcast(factory)
+    test_optimizer_edges(factory)
     check_optimizers(
         factory,
         [2, 3],

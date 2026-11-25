@@ -1,6 +1,6 @@
 # tinygrad 0.14.0 behavior inventory
 
-The [tracked report](tinygrad-inventory.tsv) has 488 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 77 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 72 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
+The [tracked report](tinygrad-inventory.tsv) has 491 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 77 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 75 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
 
 ## Reproduce
 
@@ -211,3 +211,18 @@ The fixed classifier uses three UINT8 images and labels, convolution, BatchNorm,
 | `offline_records` | Exact CIFAR byte layout and labels against the pinned dataset parser with local records. Native assertions reject truncated IDX and CIFAR inputs. |
 
 The seven new cases passed 82 CPU observations. The fixture runner built for `sm_120` and stopped at NVML initialization with code 9. The layer graph uses FP32. Index and boolean mask preparation reads the corresponding buffers on the host. Dataset readers open local uncompressed files. Typed layer graphs, compressed downloads, and broader numeric and malformed-input coverage remain open.
+
+## v0.14 optimizer evidence
+
+| Fixture | CPU coverage against tinygrad 0.14.0 |
+| --- | --- |
+| `optimizer_groups` | Three steps of classic and popular Nesterov SGD, LARS, LAMB, Adam and AdamW. Compares parameter updates, velocities, moments, beta powers, deduplicated member order, a parameter shared across groups and an unchanged untracked buffer. Covers a learning-rate change, explicit zero gradients, missing-gradient rejection, an eval-mode step error and gradient retention and clearing. |
+| `optimizer_muon` | Three updates of a vector, spatial weight and empty tail dimensions with a four-term polynomial and Nesterov disabled. Covers normalization with zero iterations, disabled orthogonalization and momentum, scalar rejection when orthogonalizing, and rejection of packed mode. The native training test also checks rectangular matrices with default Muon options. |
+| `optimizer_fused` | Three updates of differently shaped parameters with packed LARS and LAMB. Checks a shared trust ratio, parameter identity and the single packed state buffer for each state kind. |
+| `train_muon_adamw` and `offline_classifier` | The ReLU example steps grouped Muon and AdamW through the original parameter handles. The offline classifier steps SGD through its stored convolution, normalization and linear parameters, retaining the prior logits, gradients, and running-statistics checks. |
+
+Optimizer tensor observations use relative tolerance `3e-6` and absolute tolerance `8e-7` for FP32 operations such as norm reductions and bias correction. Shape, dtype, placement, group membership, and error outcomes are exact. A negative control replays a stale AdamW first moment. The native suite separately checks scalar AdamW and all-empty packed SGD.
+
+The three new cases passed 124 CPU observations. The named fixture runner built for `sm_120`. NVML initialization failed with code 9 before the GPU assertions ran.
+
+The eager optimizer API uses FP32 trainable leaves on one device per optimizer. Mojo checks missing gradients for the whole group before applying any member update. Shape validation for Muon happens at registration. Multi-tensor packing stages values through the host for GPU inputs. Typed and offloaded optimizer state, deferred scheduling, and broader option and numeric-edge cases remain open. The v0.2 through v0.14 gates remain open and the package version stays at 0.1.0.

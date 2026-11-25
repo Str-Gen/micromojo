@@ -32,11 +32,17 @@ def main() raises:
     print(loss.item())
 ```
 
-Each optimizer updates its registered leaf in place. Store the parameter in a layer or retrieve its handle with `parameter()`. Both handles see the same update. Call `zero_grad()` on the optimizer or parameter before the next independent training step. A step retains the accumulated gradient.
+A layer can keep its original parameter handles across updates. Retrieve the same handle from an optimizer with `parameter()`.
 
-- **Muon** accepts rank-two weights. Defaults match tinygrad 0.14.0 for learning rate (0.001), momentum (0.95), Nesterov momentum (enabled), weight decay (0.1), and Newton–Schulz iterations (5). Tall and wide weights both use the smaller Gram matrix.
-- **AdamW** accepts any supported shape, including scalar and vector parameters. Defaults are learning rate 0.001, betas 0.9 and 0.999, epsilon 1e-8, and decoupled weight decay 0.01.
-- Plain SGD is available through `parameter = parameter.sgd(lr)`. Run the original example with `pixi run train-sgd`.
+- **Muon** flattens each weight to `[shape[0], -1]` for Newton–Schulz iteration, so vectors and higher-rank weights work. It supports custom polynomial coefficients, iteration count, momentum, Nesterov updates and decoupled weight decay. An empty coefficient list bypasses orthogonalization. Zero iterations with nonempty coefficients still normalize the update.
+- **AdamW** accepts scalar and tensor parameters. Its defaults are learning rate 0.001, betas 0.9 and 0.999, epsilon 1e-8 and decoupled weight decay 0.01. `Adam` uses the same update with zero weight decay.
+- **SGD** supports momentum, Nesterov updates, weight decay and classic momentum, which applies the learning rate before accumulating velocity. **LARS** and **LAMB** scale updates by layer-wise trust ratios.
+
+Pass a list of tracked leaves to an optimizer. `AdamW` and `Muon` also take a single tensor. Optimizer registration preserves order, deduplicates repeated handles within each optimizer and retains untracked tensors as buffers. Use an `OptimizerGroup` to step several optimizers with their own settings. The group takes common `Optimizer` handles, exposed as `optimizer` on `AdamW` and `Muon`. Group indexing returns a handle to the same optimizer state.
+
+`step()` updates the original leaves in place and retains their gradients. `zero_grad()` clears them. A missing gradient raises before any group is stepped, while a computed zero gradient still allows momentum and weight decay to apply. Passing `training=False` to `step()` raises before updating state. The common optimizer handle exposes `momentum_buffers()`, `first_moments()`, `second_moments()` and `beta_powers()` for state inspection. For SGD, LARS, Adam, AdamW and LAMB, `fused=True` packs parameters into one update and one buffer per state kind. Packed concatenation uses the host when the inputs are on GPU.
+
+The original stateless SGD example remains available with `pixi run train-sgd`.
 
 ## Tensor operations
 

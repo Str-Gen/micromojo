@@ -453,6 +453,123 @@ def train_muon_adamw(tensor):
     return results | {"weight": tensor_result(weight), "bias": tensor_result(bias)}
 
 
+def optimizer_groups(tensor):
+    names = ("classic", "popular", "lars", "lamb", "adam", "adamw")
+    params = [tensor("initial").contiguous().realize() for _ in names]
+    other = tensor("auxiliary").contiguous().realize()
+    buffer = tensor("initial").contiguous().realize().is_param_(False)
+    opt = nn.optim
+    adaptive = dict(lr=0.125, b1=0.5, b2=0.75)
+    group = opt.OptimizerGroup(
+        opt.SGD([params[0], other], lr=0.125, momentum=0.5, weight_decay=0.2,
+                nesterov=True, classic=True),
+        opt.SGD([params[1]], lr=0.125, momentum=0.5, weight_decay=0.2, nesterov=True),
+        opt.LARS([params[2]], lr=0.125, momentum=0.5, weight_decay=0.2, tcoef=0.4),
+        opt.LAMB([params[3]], weight_decay=0.2, **adaptive),
+        opt.Adam([params[4]], **adaptive),
+        opt.AdamW([params[5], other, buffer, params[5], buffer], weight_decay=0.2, **adaptive),
+    )
+    order = [params[0], other, *params[1:], other]
+    result = {
+        "membership": len(group.params) == len(order) and all(
+            a is b for a, b in zip(group.params, order, strict=True)),
+        "buffer_membership": len(group.buffers) == 1 and group.buffers[0] is buffer,
+    }
+    first_moment = group[5].m[0]
+    with Context(TRAINING=1):
+        params[0].sum().backward()
+        expected_error(group.step, AssertionError)
+        result["missing_gradient"] = "missing_gradient"
+        result["after_missing_parameter"] = typed_tensor_result(params[0])
+        result["after_missing_velocity"] = typed_tensor_result(group[0].b[0])
+        for step in range(3):
+            group.zero_grad()
+            assert all(param.grad is None for param in order)
+            if step == 2:
+                for index in (0, 1):
+                    group[index].lr.assign(Tensor([0.25], device="CPU"))
+            seed = tensor(f"grad{step}")
+            for param in params:
+                (param * seed).sum().backward()
+            (other * (0 if step == 1 else -0.5)).sum().backward()
+            if step == 0:
+                with Context(TRAINING=0):
+                    expected_error(group.step, RuntimeError)
+                result["eval_step"] = "training_required"
+            group.step()
+            for i, (name, param) in enumerate(zip(names, params, strict=True)):
+                result[f"{name}_{step}"] = typed_tensor_result(param)
+                if i < 3:
+                    result[f"velocity_{name}_{step}"] = typed_tensor_result(group[i].b[0])
+                else:
+                    result[f"first_{name}_{step}"] = typed_tensor_result(group[i].m[0])
+                    result[f"second_{name}_{step}"] = typed_tensor_result(group[i].v[0])
+            state = dict(auxiliary=other, auxiliary_velocity=group[0].b[1],
+                         auxiliary_first=group[5].m[1], auxiliary_second=group[5].v[1],
+                         retained_gradient=params[0].grad,
+                         beta1=group[5].b1_t, beta2=group[5].b2_t)
+            result.update({f"{key}_{step}": typed_tensor_result(value) for key, value in state.items()})
+    result["stable_state_handle"] = first_moment is group[5].m[0]
+    result["buffer"] = typed_tensor_result(buffer)
+    return result
+
+
+def optimizer_fused(tensor):
+    a, b, c, d = (tensor(name).contiguous().realize() for name in ("a", "b", "a", "b"))
+    lars = nn.optim.LARS([a, b], lr=0.125, momentum=0.5, classic=False,
+                        weight_decay=0.25, tcoef=0.5, fused=True)
+    lamb = nn.optim.LAMB([c, d], lr=0.125, b1=0.5, b2=0.75, weight_decay=0.25, fused=True)
+    group = nn.optim.OptimizerGroup(lars, lamb)
+    result = {}
+    with Context(TRAINING=1):
+        for step in range(3):
+            group.zero_grad()
+            seed = tensor(f"grad{step}")
+            ((a * seed.sum()).sum() + (b * seed).sum()).backward()
+            ((c * seed.sum()).sum() + (d * seed).sum()).backward()
+            group.step()
+            state = dict(lars_a=a, lars_b=b, lamb_a=c, lamb_b=d,
+                         velocity=lars.b[0], first=lamb.m[0], second=lamb.v[0])
+            result.update({f"{key}_{step}": typed_tensor_result(value) for key, value in state.items()})
+    result["one_buffer_per_state"] = len(lars.b) == len(lamb.m) == len(lamb.v) == 1
+    result["original_params"] = lars.params[0] is a and lars.params[1] is b
+    return result
+
+
+def optimizer_muon(tensor):
+    vector, kernel, empty, scalar, unprojected, zero_steps_weight = (
+        tensor(name).contiguous().realize() for name in ("vector", "kernel", "empty", "scalar", "unprojected", "kernel"))
+    opt = nn.optim.Muon
+    weights = opt([vector, kernel, empty], lr=0.125, weight_decay=0.2, momentum=0.5,
+                  ns_steps=2, nesterov=False, ns_coefficients=(1.75, -1.25, 0.75, -0.25))
+    no_orthogonalization = opt([unprojected], lr=0.125, weight_decay=0.2, momentum=0, ns_coefficients=())
+    zero_steps = opt([zero_steps_weight], lr=0.125, weight_decay=0, momentum=0, ns_steps=0)
+    result = {}
+    with Context(TRAINING=1):
+        invalid = opt([scalar])
+        scalar.sum().backward()
+        expected_error(invalid.step, IndexError)
+        result["scalar_with_polynomial"] = "invalid_shape"
+        expected_error(lambda: opt([vector], fused=True), AssertionError)
+        result["fused_muon"] = "fused_unsupported"
+        for step in range(3):
+            for optimizer in (weights, no_orthogonalization, zero_steps):
+                optimizer.zero_grad()
+            seed = tensor(f"grad{step}")
+            (vector * seed.reshape(6)).sum().backward()
+            (kernel * seed).sum().backward()
+            empty.sum().backward()
+            (unprojected * -0.25).sum().backward()
+            (zero_steps_weight * seed).sum().backward()
+            for optimizer in (weights, no_orthogonalization, zero_steps):
+                optimizer.step()
+            state = dict(vector=vector, kernel=kernel, empty=empty, unprojected=unprojected, zero_steps=zero_steps_weight,
+                         vector_velocity=weights.b[0], kernel_velocity=weights.b[1], empty_velocity=weights.b[2])
+            result.update({f"{key}_{step}": typed_tensor_result(value) for key, value in state.items()})
+    result["momentum_disabled"] = not no_orthogonalization.b
+    return result
+
+
 def indexed_reads(tensor):
     x = tensor("x")
     view = x[:, :, ::-1].permute(1, 0, 2)
@@ -936,6 +1053,9 @@ def offline_records(_):
 
 
 REFERENCE_CASES = {
+    "optimizer_groups": optimizer_groups,
+    "optimizer_fused": optimizer_fused,
+    "optimizer_muon": optimizer_muon,
     "offline_classifier": offline_classifier,
     "normalization_layers": normalization_layers,
     "spatial_layers": spatial_layers,
@@ -1007,6 +1127,7 @@ SPATIAL_CASES = ("spatial_convolution", "spatial_transposed", "spatial_rank",
                  "spatial_pooling", "spatial_interpolation")
 NN_CASES = ("offline_classifier", "normalization_layers", "spatial_layers", "sequence_layers", "attention_layer",
             "categorical_losses", "offline_records")
+OPTIMIZER_CASES = ("optimizer_groups", "optimizer_muon", "optimizer_fused")
 OPEN_CASES = ()
 TENSOR_FIELDS = {"shape", "dtype", "device", "values"}
 
@@ -1314,6 +1435,9 @@ def fp32_tolerance(case, field):
         # The channel-wise norm of two nearly equal values cancels terms in
         # its FP32 adjoint before those terms reach the convolution weights.
         return 1e-5, 4e-6
+    if case in OPTIMIZER_CASES:
+        # FP32 norm reductions, momentum and bias correction round at different points.
+        return 3e-6, 8e-7
     if case in NN_CASES:
         return 3e-6, 8e-7
     if case in ("spatial_convolution", "spatial_transposed", "spatial_rank"):
@@ -1593,6 +1717,13 @@ def check_negative_controls(actual, expected, passed):
         require_rejection("biased uniform", "random_distributions.uniform.mean",
                           lambda: check_distribution("uniform", biased_uniform))
 
+    if "optimizer_groups" in passed:
+        stale_moment = deepcopy(actual["optimizer_groups"])
+        stale_moment["first_adamw_1"] = stale_moment["first_adamw_0"]
+        require_rejection("stale optimizer moment", "optimizer_groups.first_adamw_1.values[0]",
+                          lambda: compare_case("optimizer_groups", stale_moment,
+                                               expected["optimizer_groups"], "CPU"))
+
     if "offline_classifier" in passed:
         wrong_state = deepcopy(actual["offline_classifier"])
         wrong_state["running_var_0"]["values"][0] = 1
@@ -1626,7 +1757,7 @@ def check_negative_controls(actual, expected, passed):
 def check_backend(inputs, backend, *, include_open):
     cases = (BASELINE[backend] + STORAGE_CASES + MOVEMENT_CASES + ("elementwise_backward",)
              + REDUCTION_CASES + INDEX_CASES + LINALG_CASES + AUTOGRAD_CASES + RANDOM_CASES + SPATIAL_CASES
-             + NN_CASES
+             + NN_CASES + OPTIMIZER_CASES
              + (OPEN_CASES if include_open else ()))
     actual = run_mojo(backend, cases)
     expected = {name: reference_case(inputs, name) for name in cases}

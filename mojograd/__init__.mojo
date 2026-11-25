@@ -1,4 +1,4 @@
-from .optim import AdamW, Muon
+from .optim import Adam, AdamW, LAMB, LARS, Muon, Optimizer, OptimizerGroup, SGD
 from .storage import GPU
 from .tensor import Tensor
 from .dtype import promote_dtype
