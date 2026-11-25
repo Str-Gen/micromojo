@@ -49,6 +49,15 @@ struct GPU(Copyable):
             raise Error("Mojo could not detect a GPU")
 
 
+def _check_device(left: Optional[GPU], right: Optional[GPU]) raises:
+    if Bool(left) != Bool(right):
+        raise Error("tensors must use the same device")
+    if case .Some(device) = left:
+        if case .Some(other) = right:
+            if Pointer(to=device._ctx[]) != Pointer(to=other._ctx[]):
+                raise Error("tensors must use the same GPU context")
+
+
 @fieldwise_init
 struct _Allocation[dtype: DType]:
     var host: List[Scalar[Self.dtype]]
@@ -272,12 +281,7 @@ struct _Buffer[dtype: DType](Copyable):
     def check_device[
         other_dtype: DType
     ](self, other: _Buffer[other_dtype]) raises:
-        if Bool(self.device) != Bool(other.device):
-            raise Error("tensors must use the same device")
-        if case .Some(device) = self.device:
-            if case .Some(other_device) = other.device:
-                if Pointer(to=device._ctx[]) != Pointer(to=other_device._ctx[]):
-                    raise Error("tensors must use the same GPU context")
+        _check_device(self.device, other.device)
 
     def shares_storage(self, other: Self) -> Bool:
         return Pointer(to=self._allocation[]) == Pointer(to=other._allocation[])

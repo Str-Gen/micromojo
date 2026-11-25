@@ -2,10 +2,10 @@
 
 from std.sys import argv
 from std.math import inf, isnan, nan
-from std.testing import assert_equal, assert_raises
+from std.testing import assert_equal, assert_false, assert_raises, assert_true
 
 from mojograd import Adam, AdamW, GPU, LAMB, LARS, Muon, OptimizerGroup, RNG
-from mojograd import SGD, Slice, Tensor, TypedTensor
+from mojograd import DeferredTensor, SGD, Slice, Tensor, TypedTensor
 from mojograd import (
     BatchNorm,
     Conv2d,
@@ -1649,6 +1649,152 @@ def offline_records(fixture: Fixture) raises:
     fixture.emit_string("truncated_idx", "error")
 
 
+def deferred_branches(
+    fixture: Fixture,
+) raises -> Tuple[DeferredTensor, DeferredTensor, DeferredTensor, Tensor]:
+    var x = fixture.tensor("x")
+    var weight = fixture.tensor("weight")
+    var bias = fixture.tensor("bias")
+    var reverse: List[Slice] = [Slice(), Slice(step=-1)]
+    var eager = ((x.slice(reverse) @ weight) + bias).relu()
+    var input = DeferredTensor(x)
+    var shared = (
+        (input.slice(reverse) @ DeferredTensor(weight)) + DeferredTensor(bias)
+    ).relu()
+    x.assign(bias.slice([Slice(0, 1)]))
+    return (
+        shared.copy(),
+        (shared + shared).sum(axis=-1),
+        (shared * shared).sum(axes=[0], keepdim=True),
+        eager^,
+    )
+
+
+def deferred_realization(fixture: Fixture) raises:
+    var branches = deferred_branches(fixture)
+    ref shared = branches[0]
+    ref left = branches[1]
+    ref right = branches[2]
+    ref eager = branches[3]
+    assert_equal(shared.shape(), [2, 2])
+    assert_equal(shared.dtype(), DType.float32)
+    assert_equal(shared.is_gpu(), Bool(fixture.device))
+    assert_equal(left.shape(), [2])
+    assert_equal(right.shape(), [1, 2])
+    assert_false(shared.is_realized())
+    assert_false(left.is_realized())
+    assert_false(right.is_realized())
+
+    var left_result = left.realize()
+    assert_true(shared.is_realized())
+    assert_true(left_result.is_realized())
+    assert_false(right.is_realized())
+    var cached = shared._binding[].current[].value.value().copy()
+    assert_equal(len(shared._binding[].current[].inputs), 0)
+    assert_equal(left_result.values(), (eager + eager).sum(axis=-1).values())
+    assert_equal(
+        right.values(), (eager * eager).sum(axes=[0], keepdim=True).values()
+    )
+    _ = shared.realize()
+    assert_true(cached.is_same(shared._binding[].current[].value.value()))
+
+    var exported = shared.to_tensor()
+    assert_equal(exported.values(), eager.values())
+    exported.set_element(0, -100)
+    assert_equal(shared.values(), eager.values())
+
+    fixture.emit("left", left.to_tensor())
+    fixture.emit("right", right.to_tensor())
+    fixture.emit("shared", shared.to_tensor())
+    fixture.emit("repeated", shared.realize().to_tensor())
+    var divided = shared / (shared - shared + DeferredTensor(eager.sum()))
+    assert_equal(divided.values(), (eager / eager.sum()).values())
+
+    with assert_raises():
+        _ = shared.matmul(left.reshape([1, 2]))
+    with assert_raises():
+        _ = shared + left.reshape([2, 1, 1]).expand([2, 3, 1])
+    with assert_raises():
+        _ = shared.sum(axis=2)
+    with assert_raises():
+        _ = shared.item()
+
+
+def deferred_assignment(fixture: Fixture) raises:
+    var x = DeferredTensor(fixture.tensor("x"))
+    var y = DeferredTensor(fixture.tensor("y"))
+    var one = DeferredTensor(fixture.tensor("one"))
+    var two = DeferredTensor(fixture.tensor("two"))
+    var alias = x.copy()
+    var before = x + one
+    x.assign(x * two)
+    var intermediate = alias + one
+    x.assign(alias + two)
+    assert_false(x.is_realized())
+    assert_false(before.is_realized())
+    assert_false(intermediate.is_realized())
+    alias.assign(x)
+    with assert_raises():
+        x.assign(y.reshape([1, 3]))
+    assert_false(x.is_realized())
+
+    # Realize the newest version first, then read the older versions.
+    assert_equal(alias.values(), [4.0, 6.0, 8.0])
+    assert_equal(before.values(), [2.0, 3.0, 4.0])
+    assert_equal(intermediate.values(), [3.0, 5.0, 7.0])
+    fixture.emit("after", x.to_tensor())
+    fixture.emit("before", before.to_tensor())
+    fixture.emit("intermediate", intermediate.to_tensor())
+
+    var a_new = x + y
+    var b_new = x * y
+    x.assign(a_new)
+    y.assign(b_new)
+    assert_equal(y.values(), [16.0, 30.0, 48.0])
+    assert_equal(x.values(), [8.0, 11.0, 14.0])
+    fixture.emit("cross_y", y.to_tensor())
+    fixture.emit("cross_x", x.to_tensor())
+    fixture.emit("repeat_x", x.realize().to_tensor())
+
+
+def deferred_views(fixture: Fixture) raises:
+    var eager = fixture.tensor("x")
+    var update = fixture.tensor("update")
+    var x = DeferredTensor(eager)
+    var target_slices: List[Slice] = [Slice(), Slice(1, 3)]
+    var source_slices: List[Slice] = [Slice(), Slice(2, 4)]
+    var target = x.slice(target_slices).permute([1, 0])
+    var source = x.slice(source_slices).permute([1, 0])
+    var old_target = target.contiguous()
+    var cloned = target.clone()
+    target.assign(source)
+    assert_false(x.is_realized())
+    eager.slice(target_slices).permute([1, 0]).assign(
+        eager.slice(source_slices).permute([1, 0])
+    )
+    assert_equal(x.values(), eager.values())
+    fixture.emit("overlap", x.to_tensor())
+    assert_equal(cloned.values(), old_target.values())
+    fixture.emit("old_view", old_target.to_tensor())
+
+    var column = x.slice([Slice(), Slice(0, 1)])
+    column.assign(DeferredTensor(update).reshape([2, 1]))
+    eager.slice([Slice(), Slice(0, 1)]).assign(update.reshape([2, 1]))
+    assert_equal(column.values(), [10.0, 20.0])
+    assert_equal(x.values(), eager.values())
+    fixture.emit("base", x.to_tensor())
+    fixture.emit("view", target.to_tensor())
+    fixture.emit("expanded", column.expand([2, 3]).to_tensor())
+
+    var difference = x - x
+    var empty = difference.slice([Slice(0, 0)])
+    var scalar = empty.sum()
+    assert_false(scalar.is_realized())
+    assert_equal(scalar.item(), 0.0)
+    fixture.emit("empty", empty.to_tensor())
+    fixture.emit("scalar", scalar.to_tensor())
+
+
 def main() raises:
     var args = argv()
     if len(args) < 4:
@@ -1665,6 +1811,12 @@ def main() raises:
     for index in range(3, len(args)):
         fixture.name = String(args[index])
         match fixture.name:
+            case "deferred_realization":
+                deferred_realization(fixture)
+            case "deferred_assignment":
+                deferred_assignment(fixture)
+            case "deferred_views":
+                deferred_views(fixture)
             case "optimizer_fused":
                 optimizer_fused(fixture)
             case "optimizer_groups":

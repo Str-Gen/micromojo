@@ -135,7 +135,7 @@ BASELINE_ENTRY_POINTS = {
     "permute": "Tensor.permute; TypedTensor.permute", "shrink": "Tensor.shrink; TypedTensor.shrink",
     "expand": "Tensor.expand; TypedTensor.expand", "pad": "Tensor.pad; TypedTensor.pad (constant)",
     "contiguous": "Tensor.contiguous; TypedTensor.contiguous",
-    "unsqueeze": "Tensor.unsqueeze; TypedTensor.unsqueeze", "realize": "Tensor.realize (eager views)",
+    "unsqueeze": "Tensor.unsqueeze; TypedTensor.unsqueeze", "realize": "DeferredTensor.realize; Tensor.realize (eager views)",
     "gradient": "Tensor.gradient", "grad": "Tensor.grad; Tensor.grad_tensor",
     "assign": "Tensor.assign; TypedTensor.assign", "detach": "Tensor.detach", "clone": "Tensor.clone",
     "full": "TypedTensor.full", "zeros": "TypedTensor.zeros", "ones": "TypedTensor.ones",
@@ -187,6 +187,15 @@ MODULES = {
 # Scoped contracts where a partial implementation or a gap is already known.
 # Named differential fixtures and native assertion-only coverage are identified below.
 BEHAVIORS = [
+    ("deferred_realization", 16, "Tensor.realize", "unit/test_realize_is_realize::TestRealizeIsRealized.test_contiguous",
+     "DeferredTensor.realize + DeferredTensor.to_tensor", "tests/run_fixtures.mojo:deferred_realization",
+     "oracle-pass", "blocked", "shared FP32 matmul and pointwise graph, lazy metadata, retained inputs, cached reuse and isolated eager export"),
+    ("deferred_assignment", 16, "Tensor.assign", "unit/test_assign::TestAssign.test_pending_assign_chain_preserves_intermediate_reads",
+     "DeferredTensor.assign + DeferredTensor.realize", "tests/run_fixtures.mojo:deferred_assignment",
+     "oracle-pass", "blocked", "read versions across two lazy writes, reversed realization order, self-assignment and two-buffer cross-assignment"),
+    ("deferred_views", 16, "Tensor.assign", "unit/test_assign::TestAssign.test_overlapping_shrink_assignment_forward",
+     "DeferredTensor.slice + DeferredTensor.permute + DeferredTensor.assign", "tests/run_fixtures.mojo:deferred_views",
+     "oracle-pass", "blocked", "overlapping transposed writes, view visibility, a cloned prior view, expansion and empty reduction"),
     ("safetensors_exchange", 15, "nn.state.safe_load", "unit/test_disk_tensor::TestSafetensors.test_save_all_dtypes",
      "SafeArchive + SafeWriter", "tests/compare_checkpoint.py",
      "oracle-pass", "blocked", "two-way exact bytes, shapes, dtypes, Unicode metadata, scalar, empty and logical views"),

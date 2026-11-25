@@ -1,6 +1,6 @@
 # tinygrad 0.14.0 behavior inventory
 
-The [tracked report](tinygrad-inventory.tsv) has 495 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 77 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 79 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
+The [tracked report](tinygrad-inventory.tsv) has 498 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 77 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 82 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
 
 ## Reproduce
 
@@ -21,7 +21,7 @@ Use `--write` after editing the inventory rules. Omit both flags to emit TSV on 
 ## Read the report
 
 - `milestone` is the first release responsible for the surface or behavior. Each invariant with different dtype or device requirements should get its own behavior row as it is specified. The report already splits empty reshape from general reshape and axis sum from whole-tensor sum.
-- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 318 rows, including 311 with exact test IDs.
+- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 321 rows, including 314 with exact test IDs.
 - `dtype_scope` and `device_scope` describe scope at the granularity currently known. For runtime and Tensor surface rows, the per-renderer and per-operation entries need expansion. Upstream dynamically filters dtypes by renderer, architecture, and emulation flags. For example, WebGPU has a restricted WGSL dtype set, and the native NV runtime provides the HEVC execution path. CUDA and NV have separate upstream runtime rows even though they can target the same hardware. [Base renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/__init__.py#L82) · [WGSL renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/wgsl.py#L114) · [NV allocator](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/runtime/ops_nv.py#L349)
 - `mojo` records an existing entry point where one is known. `local_test` identifies native or oracle coverage. `open` means evidence or behavior is incomplete, `unrun` means there is no run for that backend, and `blocked` means GPU verification was attempted and stopped at device initialization. `native-pass` means the named Mojo assertion passed. `oracle-pass` means the differential comparison against the CPU oracle passed within its tolerances. `compile-pass` means the expected compiler outcome was observed without a runtime assertion. These statuses apply to the scoped local behavior only.
 
@@ -243,3 +243,22 @@ The cross-runtime training comparison uses relative tolerance `3e-5` and absolut
 State discovery is explicit in Mojo and parameter discovery selects tracked FP32 leaves. Checkpoint restore uses the caller's model, optimizer configuration and data position. Raw file regions are read only. GPU archives stage bytes through host memory. Writable and mapped DISK storage, FP8 safetensors, broader state discovery, and other archive and array interchange formats remain open.
 
 The checkpoint runner compiled for `sm_120`. NVML initialization returned code 9 before the GPU assertions, so the RTX replay and the v0.15 gate remain open.
+
+## Session 16 deferred realization evidence
+
+| Fixture | CPU coverage against tinygrad 0.14.0 |
+| --- | --- |
+| `deferred_realization` | Two reductions share a matmul, broadcast and ReLU result built from a reversed input view. Native assertions check metadata before execution, input lifetime across scopes, cache identity, and isolation from mutations of an exported eager tensor. The outputs also match the eager Mojo path exactly. |
+| `deferred_assignment` | Read before and between two pending writes, realize the newest version first, and compare both earlier reads. Check two-buffer cross-assignment, repeated realization, and invalid assignment without changing the pending version. |
+| `deferred_views` | Overlapping writes through a transposed slice, an independent contiguous snapshot, assignment through a second view, expansion, and an empty view reduced to a scalar. |
+
+The three fixtures compare 17 FP32 observations exactly, including shape, dtype and placement. A negative control replaces an earlier read with the latest write. Run the focused native fixture with:
+
+```sh
+pixi run --locked mojo run -I . tests/run_fixtures.mojo tests/fixtures/tinygrad.tsv cpu \
+    deferred_realization deferred_assignment deferred_views
+```
+
+`DeferredTensor` owns a versioned forward graph and dispatches each node through the existing CPU or MAX tensor path. Assignment preserves handle and view visibility by replacing the current version with a new allocation. Expressions that captured earlier versions keep them alive until their consumers have run. Strided GPU writes use the existing host staging path. Deferred typed operations, backward, optimizer scheduling, fusion, and in-place physical buffer reuse for deferred writes remain open.
+
+The named runner built for `sm_120`. NVML initialization returned code 9 before any GPU assertion. The v0.16 gate remains open pending RTX runtime verification.

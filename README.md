@@ -1,6 +1,6 @@
 # mojograd
 
-An eager Mojo tensor library for FP32 training on CPU and GPU. Its tensor expressions and optimizer semantics follow [tinygrad](https://docs.tinygrad.org/tensor/).
+A Mojo tensor library for FP32 training and opt-in deferred forward expressions on CPU and GPU. Its tensor expressions and optimizer semantics follow [tinygrad](https://docs.tinygrad.org/tensor/).
 
 ## Train a layer
 
@@ -57,6 +57,26 @@ For a nonscalar result, pass a same-shape, same-device seed to `backward(seed)`.
 `detach()` returns an untracked alias of the same storage. `clone()` copies the values and preserves the gradient edge. `assign(source)` copies broadcast values into a leaf or an untracked view. Gradients through earlier expressions use the saved forward values.
 
 `Tensor.einsum(formula, operands)` accepts a list of FP32 tensors. It supports repeated labels for diagonals, ellipses for batch axes, and explicit or inferred output order. Matrix products and einsum support seeded backward through logical views. `qr()` returns full `(Q, R)`. `svd(full_matrices=False)` returns reduced `(U, S, Vt)`, and full factors are the default. QR and SVD require untracked finite FP32 input and compute on the host. GPU factors are copied back to the input device.
+
+## Deferred FP32 expressions
+
+Wrap an eager `Tensor` in `DeferredTensor` to take a device-local snapshot of its logical values. Arithmetic, ReLU, matmul and sum record expressions. Slice, permute, expand and reshape update the logical view. Shape and placement are available before execution.
+
+```mojo
+from mojograd import DeferredTensor, Tensor
+
+def main() raises:
+    var x = DeferredTensor(Tensor([1, 2, 3], [3]))
+    var one = DeferredTensor(Tensor(1.0))
+    var shared = x + one
+    var total = (shared * shared).sum()
+    x.assign(x + one)
+    print(x.values())                # [2.0, 3.0, 4.0]
+    print(total.realize().item())    # 29.0
+    print(shared.values())           # [2.0, 3.0, 4.0]
+```
+
+`realize()` caches the reachable graph on its originating device. `values()` and `item()` realize before reading, while `to_tensor()` exports an independent untracked eager copy. Copies and views of a deferred handle share pending writes. Each expression reads the versions visible when it was built, even if a later write is realized first. GPU execution uses the existing MAX kernels, and strided assignment uses the eager host-staging path. Deferred training and kernel fusion remain on the roadmap.
 
 ## Spatial operations
 

@@ -424,45 +424,23 @@ struct Tensor(Copyable):
     def matmul(self, other: Self) raises -> Self:
         """Multiply vectors or matrices with right-aligned batch broadcasting.
         """
-        var a_shape = self.shape()
-        var b_shape = other.shape()
-        var a_rank = len(a_shape)
-        var b_rank = len(b_shape)
-        if a_rank == 0 or b_rank == 0:
-            raise Error(
-                "matmul requires both operands to have at least one axis"
-            )
-        var m = a_shape[a_rank - 2] if a_rank > 1 else 1
-        var k = a_shape[a_rank - 1]
-        var n = b_shape[b_rank - 1] if b_rank > 1 else 1
-        if k != b_shape[max(0, b_rank - 2)]:
-            raise Error("matmul inner dimensions must match")
-
-        self._node[].data.check_device(other._node[].data)
-        var batch_shape = _broadcast_shape(
-            List[Int](a_shape[: max(0, a_rank - 2)]),
-            List[Int](b_shape[: max(0, b_rank - 2)]),
+        var plan = _MatmulShape(
+            self._node[].layout.shape, other._node[].layout.shape
         )
-        var matrix_shape = _matrix_shape(batch_shape, m, n)
-        var size = _size(matrix_shape)
-        var output_shape = batch_shape.copy()
-        if a_rank > 1:
-            output_shape.append(m)
-        if b_rank > 1:
-            output_shape.append(n)
-        if size == 0 or k == 0:
+        self._node[].data.check_device(other._node[].data)
+        if plan.size == 0 or plan.k == 0:
             return self._result(
-                self._node[].data.filled(size, 0),
-                _Layout(output_shape^, size),
+                self._node[].data.filled(plan.size, 0),
+                _Layout(plan.output.copy(), plan.size),
                 MAT,
                 [self._node.copy(), other._node.copy()],
             )
 
-        var batches = size // m // n
-        var a = self.unsqueeze(0) if a_rank == 1 else self.copy()
-        var b = other.unsqueeze(-1) if b_rank == 1 else other.copy()
-        var expanded_a = _matrix_shape(batch_shape, m, k)
-        var expanded_b = _matrix_shape(batch_shape, k, n)
+        var batches = plan.size // plan.m // plan.n
+        var a = self.unsqueeze(0) if plan.a_vector else self.copy()
+        var b = other.unsqueeze(-1) if plan.b_vector else other.copy()
+        var expanded_a = _matrix_shape(plan.batch, plan.m, plan.k)
+        var expanded_b = _matrix_shape(plan.batch, plan.k, plan.n)
         if a.shape() != expanded_a:
             a = a.expand(expanded_a^)
         if b.shape() != expanded_b:
@@ -470,10 +448,10 @@ struct Tensor(Copyable):
 
         var left = a._node[].dense()
         var right = b._node[].dense()
-        var data = left.matmul[MAT](right, m, k, n, batches)
+        var data = left.matmul[MAT](right, plan.m, plan.k, plan.n, batches)
         var result = self._result(
             data^,
-            _Layout(matrix_shape^, size),
+            _Layout(_matrix_shape(plan.batch, plan.m, plan.n), plan.size),
             MAT,
             [a._node.copy(), b._node.copy()],
         )
@@ -483,8 +461,8 @@ struct Tensor(Copyable):
             if a._node[].tracked:
                 right = right.saved_from(b._node[].data)
             result._node[].saved = [left^, right^]
-        if a_rank == 1 or b_rank == 1:
-            return result.reshape(output_shape^)
+        if plan.a_vector or plan.b_vector:
+            return result.reshape(plan.output.copy())
         return result^
 
     def conv2d(
@@ -1564,6 +1542,42 @@ struct Tensor(Copyable):
             self.shape(),
             True,
         )
+
+
+struct _MatmulShape:
+    var batch: List[Int]
+    var output: List[Int]
+    var size: Int
+    var m: Int
+    var k: Int
+    var n: Int
+    var a_vector: Bool
+    var b_vector: Bool
+
+    def __init__(out self, left: List[Int], right: List[Int]) raises:
+        var a_rank = len(left)
+        var b_rank = len(right)
+        if a_rank == 0 or b_rank == 0:
+            raise Error(
+                "matmul requires both operands to have at least one axis"
+            )
+        self.a_vector = a_rank == 1
+        self.b_vector = b_rank == 1
+        self.m = 1 if self.a_vector else left[a_rank - 2]
+        self.k = left[a_rank - 1]
+        self.n = 1 if self.b_vector else right[b_rank - 1]
+        if self.k != right[max(0, b_rank - 2)]:
+            raise Error("matmul inner dimensions must match")
+        self.batch = _broadcast_shape(
+            List[Int](left[: max(0, a_rank - 2)]),
+            List[Int](right[: max(0, b_rank - 2)]),
+        )
+        self.output = self.batch.copy()
+        if not self.a_vector:
+            self.output.append(self.m)
+        if not self.b_vector:
+            self.output.append(self.n)
+        self.size = _size(self.output)
 
 
 def _matrix_shape(batch: List[Int], rows: Int, cols: Int) -> List[Int]:

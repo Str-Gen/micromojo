@@ -1052,7 +1052,56 @@ def offline_records(_):
                 truncated_cifar="error", truncated_idx="error")
 
 
+def deferred_realization(tensor):
+    x, weight, bias = (tensor(name).realize() for name in ("x", "weight", "bias"))
+    shared = (x[:, ::-1] @ weight + bias).relu()
+    left = (shared + shared).sum(axis=-1)
+    right = (shared * shared).sum(axis=0, keepdim=True)
+    left.realize()
+    right.realize()
+    return {name: tensor_result(value) for name, value in
+            dict(left=left, right=right, shared=shared.realize(), repeated=shared.realize()).items()}
+
+
+def deferred_assignment(tensor):
+    x, y, one, two = (tensor(name).realize() for name in ("x", "y", "one", "two"))
+    before = x + one
+    x.assign(x * two)
+    intermediate = x + one
+    x.assign(x + two)
+    # Schedule the newest version first with both older reads still live.
+    Tensor.realize(x, intermediate, before)
+    after = tensor_result(x)
+    a_new = (x + y).contiguous()
+    b_new = (x * y).contiguous()
+    x.assign(a_new)
+    y.assign(b_new)
+    Tensor.realize(y, x)
+    return {name: tensor_result(value) for name, value in
+            dict(before=before, intermediate=intermediate, cross_x=x, cross_y=y,
+                 repeat_x=x.realize()).items()} | {"after": after}
+
+
+def deferred_views(tensor):
+    x, update = (tensor(name).realize() for name in ("x", "update"))
+    target, source = x[:, 1:3].T, x[:, 2:4].T
+    old_view = target.contiguous().realize()
+    target.assign(source)
+    overlap = tensor_result(x.realize())
+    column = x[:, :1]
+    column.assign(update.reshape(2, 1))
+    x.realize()
+    empty = (x - x)[:0]
+    return {name: typed_tensor_result(value) for name, value in
+            dict(old_view=old_view, base=x, view=target, expanded=column.expand(2, 3),
+                 empty=empty, scalar=empty.sum()).items()} | {"overlap": overlap}
+
+
 REFERENCE_CASES = {
+    "deferred_realization": deferred_realization,
+    "deferred_assignment": deferred_assignment,
+    "deferred_views": deferred_views,
+
     "optimizer_groups": optimizer_groups,
     "optimizer_fused": optimizer_fused,
     "optimizer_muon": optimizer_muon,
@@ -1128,6 +1177,7 @@ SPATIAL_CASES = ("spatial_convolution", "spatial_transposed", "spatial_rank",
 NN_CASES = ("offline_classifier", "normalization_layers", "spatial_layers", "sequence_layers", "attention_layer",
             "categorical_losses", "offline_records")
 OPTIMIZER_CASES = ("optimizer_groups", "optimizer_muon", "optimizer_fused")
+DEFERRED_CASES = ("deferred_realization", "deferred_assignment", "deferred_views")
 OPEN_CASES = ()
 TENSOR_FIELDS = {"shape", "dtype", "device", "values"}
 
@@ -1452,7 +1502,7 @@ def fp32_tolerance(case, field):
         return (0, 0) if field == "after" else (2e-6, 3e-7)
     if case == "random_dropout":
         return (0, 0) if field == "after" else (1e-7, 0)
-    if case in STORAGE_CASES + MOVEMENT_CASES + INDEX_CASES or case == "dtype_matrix":
+    if case in STORAGE_CASES + MOVEMENT_CASES + INDEX_CASES + DEFERRED_CASES or case == "dtype_matrix":
         return 0, 0
     if case == "elementwise":
         if field in ("double_log", "float_pow"):
@@ -1742,6 +1792,12 @@ def check_negative_controls(actual, expected, passed):
                           lambda: compare_case("spatial_transposed", wrong_weight_gradient,
                                                expected["spatial_transposed"], "CPU"))
 
+    if "deferred_assignment" in passed:
+        wrong_version = actual["deferred_assignment"] | {"before": actual["deferred_assignment"]["after"]}
+        require_rejection("deferred read version", "deferred_assignment.before.values[0]",
+                          lambda: compare_case("deferred_assignment", wrong_version,
+                                               expected["deferred_assignment"], "CPU"))
+
     layer_actual, layer_expected = actual["layer_relu_backward"], expected["layer_relu_backward"]
     wrong_dtype = deepcopy(layer_actual)
     wrong_dtype["loss"]["dtype"] = "float64"
@@ -1757,7 +1813,7 @@ def check_negative_controls(actual, expected, passed):
 def check_backend(inputs, backend, *, include_open):
     cases = (BASELINE[backend] + STORAGE_CASES + MOVEMENT_CASES + ("elementwise_backward",)
              + REDUCTION_CASES + INDEX_CASES + LINALG_CASES + AUTOGRAD_CASES + RANDOM_CASES + SPATIAL_CASES
-             + NN_CASES + OPTIMIZER_CASES
+             + NN_CASES + OPTIMIZER_CASES + DEFERRED_CASES
              + (OPEN_CASES if include_open else ()))
     actual = run_mojo(backend, cases)
     expected = {name: reference_case(inputs, name) for name in cases}
