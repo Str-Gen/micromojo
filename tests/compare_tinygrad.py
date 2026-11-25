@@ -4,8 +4,10 @@
 """Compare named native Mojo fixtures against the pinned tinygrad CPU oracle."""
 
 import argparse
+import hashlib
 import json
 import math
+import struct
 import subprocess
 import sys
 from collections import Counter
@@ -272,6 +274,50 @@ def tensor_creation(_):
     return {name: typed_tensor_result(x) for name, x in outputs.items()} | {
         "bad_steps": "error", "bad_dtype": "error", "bad_eye": "error",
     }
+
+
+def _tree_digest(data):
+    chunk_size = 1 << 20
+
+    def hash_chunk(chunk):
+        padded = chunk.ljust(chunk_size, b"\x00")
+        digests = b"".join(hashlib.shake_128(padded[i:i + 4096]).digest(16)
+                           for i in range(0, chunk_size, 4096))
+        return hashlib.shake_128(digests).digest(16)
+
+    while len(data) > chunk_size:
+        data = b"".join(hash_chunk(data[i:i + chunk_size])
+                        for i in range(0, len(data), chunk_size))
+    return hash_chunk(data)
+
+
+def tensor_hashing(_):
+    def record(values, *shape):
+        return {"shape": list(shape), "dtype": "uint8", "device": "CPU", "values": list(values)}
+
+    abc = Tensor(b"abc")
+    outputs = {
+        "abc": typed_tensor_result(abc.keccak()),
+        "custom": typed_tensor_result(abc.keccak((136, 1))),
+        "empty": record(hashlib.sha3_256(b"").digest() * 2, 2, 32),
+        "empty_batch": record([], 0, 32),
+        "tree_empty": record(_tree_digest(b""), 16),
+        "tree_words": record(_tree_digest(struct.pack("<ii", -1, 0x11223344)), 16),
+        "tree_two_chunks": record(_tree_digest(bytes(range(256)) * 4096 + bytes(range(17))), 16),
+    }
+    assert outputs["abc"]["values"] == list(hashlib.sha3_256(b"abc").digest())
+    for mode, rate in (("sha3_224", 144), ("sha3_256", 136), ("shake_128", 168)):
+        for width in (rate - 1, rate, rate + 1):
+            rows = [bytes((i * 13 + row) % 256 for i in range(row * width, (row + 1) * width))[::-1]
+                    for row in range(2)]
+            digests = [getattr(hashlib, mode)(row).digest(16) if mode == "shake_128"
+                       else getattr(hashlib, mode)(row).digest() for row in rows]
+            outputs[f"{mode}_{width}"] = record(b"".join(digests), 2, len(digests[0]))
+    expected_error(lambda: abc.keccak("unknown"), KeyError)
+    expected_error(lambda: abc.keccak((0, 6)), ZeroDivisionError)
+    expected_error(lambda: Tensor([1], dtype=dtypes.int32).keccak(), ValueError)
+    expected_error(lambda: Tensor(1, dtype=dtypes.uint8).keccak(), IndexError)
+    return outputs | {"bad_arguments": "error"}
 
 
 def transposed_offset_view(tensor):
@@ -1465,6 +1511,7 @@ REFERENCE_CASES = {
     "scalar_roundtrip": scalar_roundtrip,
     "tensor_metadata": tensor_metadata,
     "tensor_creation": tensor_creation,
+    "tensor_hashing": tensor_hashing,
     "transposed_offset_view": transposed_offset_view,
     "movement_chain": movement_chain,
     "movement_padding": movement_padding,
@@ -1477,7 +1524,8 @@ BASELINE = {
     "cpu": ("layer_relu_backward", "train_sgd", "train_muon_adamw"),
     "gpu": ("layer_relu_backward", "train_muon_adamw"),
 }
-STORAGE_CASES = ("scalar_roundtrip", "empty_view", "transposed_offset_view", "tensor_metadata", "tensor_creation")
+STORAGE_CASES = ("scalar_roundtrip", "empty_view", "transposed_offset_view", "tensor_metadata", "tensor_creation",
+                 "tensor_hashing")
 MOVEMENT_CASES = ("movement_chain", "movement_padding")
 REDUCTION_CASES = ("axis_sum", "axis_reductions", "reduction_backward", "stable_normalization",
                    "typed_reductions", "scans_ordering")

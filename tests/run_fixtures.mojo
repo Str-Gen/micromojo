@@ -543,6 +543,52 @@ def tensor_creation(fixture: Fixture) raises:
     fixture.emit_string("bad_eye", "error")
 
 
+def tensor_hashing(fixture: Fixture) raises:
+    ref device = fixture.device
+    var abc = TypedTensor[.uint8]([97, 98, 99], [3], device=device)
+    fixture.emit("abc", abc.keccak())
+    fixture.emit("custom", abc.keccak(136, 1))
+    for preset in [
+        (String("sha3_224"), 144),
+        (String("sha3_256"), 136),
+        (String("shake_128"), 168),
+    ]:
+        var mode = preset[0]
+        var rate = preset[1]
+        for width in [rate - 1, rate, rate + 1]:
+            var bytes = List[UInt8](capacity=2 * width)
+            for i in range(2 * width):
+                bytes.append(UInt8(i * 13 + i // width))
+            var rows = TypedTensor[.uint8](bytes^, [2, width], device=device)
+            var reversed = rows.slice([Slice(), Slice(step=-1)])
+            fixture.emit(String(t"{mode}_{width}"), reversed.keccak(mode))
+    var empty = TypedTensor[.uint8].zeros([2, 0], device=device)
+    fixture.emit("empty", empty.keccak())
+    fixture.emit(
+        "empty_batch", TypedTensor[.uint8].zeros([0, 3], device=device).keccak()
+    )
+    fixture.emit("tree_empty", empty.hash())
+    var words = TypedTensor[.int32]([0x11223344, -1], [2], device=device)
+    fixture.emit("tree_words", words.slice([Slice(step=-1)]).hash())
+    var size = (1 << 20) + 17
+    var pattern = List[UInt8](capacity=size)
+    for i in range(size):
+        pattern.append(UInt8(i))
+    fixture.emit(
+        "tree_two_chunks",
+        TypedTensor[.uint8](pattern^, [size], device=device).hash(),
+    )
+    with assert_raises():
+        _ = abc.keccak("unknown")
+    with assert_raises():
+        _ = abc.keccak(0, 6)
+    with assert_raises():
+        _ = words.keccak()
+    with assert_raises():
+        _ = abc.select(0, 0).keccak()
+    fixture.emit_string("bad_arguments", "error")
+
+
 def transposed_offset_view(fixture: Fixture) raises:
     var x = fixture.tensor("x")
     var view = x.as_strided([2, 2], [1, 3], offset=1)
@@ -2845,6 +2891,8 @@ def main() raises:
                 tensor_metadata(fixture)
             case "tensor_creation":
                 tensor_creation(fixture)
+            case "tensor_hashing":
+                tensor_hashing(fixture)
             case "transposed_offset_view":
                 transposed_offset_view(fixture)
             case "movement_chain":

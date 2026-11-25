@@ -1,6 +1,6 @@
 # tinygrad 0.14.0 behavior inventory
 
-The [tracked report](tinygrad-inventory.tsv) has 527 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 81 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 107 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
+The [tracked report](tinygrad-inventory.tsv) has 529 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 81 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 109 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
 
 ## Reproduce
 
@@ -21,7 +21,7 @@ Use `--write` after editing the inventory rules. Omit both flags to emit TSV on 
 ## Read the report
 
 - `milestone` is the first release responsible for the surface or behavior. Each invariant with different dtype or device requirements should get its own behavior row as it is specified. The report already splits empty reshape from general reshape and axis sum from whole-tensor sum.
-- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 349 rows, including 342 with exact test IDs.
+- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 351 rows, including 344 with exact test IDs.
 - `dtype_scope` and `device_scope` describe scope at the granularity currently known. For runtime and Tensor surface rows, the per-renderer and per-operation entries need expansion. Upstream dynamically filters dtypes by renderer, architecture, and emulation flags. For example, WebGPU has a restricted WGSL dtype set, and the native NV runtime provides the HEVC execution path. CUDA and NV have separate upstream runtime rows even though they can target the same hardware. [Base renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/__init__.py#L82) · [WGSL renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/wgsl.py#L114) · [NV allocator](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/runtime/ops_nv.py#L349)
 - `mojo` records an existing entry point where one is known. `local_test` identifies native or oracle coverage. `open` means evidence or behavior is incomplete, `unrun` means there is no run for that backend, and `blocked` means GPU verification was attempted and stopped at device initialization. `native-pass` means the named Mojo assertion passed. `oracle-pass` means the differential comparison against the CPU oracle passed within its tolerances. `compile-pass` means the expected compiler outcome was observed without a runtime assertion. These statuses apply to the scoped local behavior only.
 
@@ -459,3 +459,29 @@ PYTHONPATH="$source_dir/tinygrad-$pin" MOCKDSP=1 uv run --script tests/compare_r
 ```
 
 The v0.22 gate remains open. The package version stays at 0.1.0.
+
+## Session 23 API evidence
+
+| Fixture | CPU observations | Contract |
+| --- | ---: | --- |
+| `tensor_metadata` | 8 | Logical rank, axes, element count and byte size on scalar, empty and broadcast views. A native assertion rejects byte counts beyond `Int.MAX`. |
+| `tensor_creation` | 13 | Typed `linspace` and `eye` cover empty and singleton results, ascending and descending intervals, integer truncation, rectangular matrices and invalid arguments. FP32 interpolation allows `1e-7` relative and `1e-6` absolute tolerance. |
+| `tensor_hashing` | 17 | Exact SHA3-224, SHA3-256 and SHAKE128 bytes at absorption boundaries, a custom domain, reversed rows and a two-chunk TINYFS tree digest. |
+
+The byte hashing fixture compares the standard and custom-domain reference
+vectors with tinygrad 0.14.0. It uses Python `hashlib` for the preset
+boundary sweep and empty messages, and cross-checks the tree vectors
+with the pinned TINYFS `hash_file` helper. The native path returns
+valid digests for empty rows and a correctly shaped empty batch. The
+pinned CPU renderer hit a graph rewrite limit on empty messages and
+raised a division error for an empty batch. Hashing uses CPU execution
+with host staging for device inputs. Symbolic hashing, native device
+hashing and the TINYFS storage runtime remain open.
+
+The report has 268 rows with both a Mojo entry point and a local test,
+up from 113. Of the remaining 261 rows, 197 lack a Mojo entry point.
+The existing pointwise, reduction, dtype, layer, optimizer, checkpoint,
+model and graph fixtures now link from the corresponding surface rows.
+Each link identifies a tested subset. The 109 scoped contracts have
+104 CPU oracle passes, four native passes and one compile-only pass.
+The 420 remaining rows are open on CPU.

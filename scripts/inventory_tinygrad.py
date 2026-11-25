@@ -112,8 +112,24 @@ DIRECT_TESTS = {
     "llm.gguf.gguf_load": ("unit/test_gguf", "TestGGUF.test_multi_part_load"),
     "llm.gguf.ggml_data_to_tensor": ("unit/test_gguf", "TestGGUF.test_dequantization_q8_0_hardcoded"),
 }
-# Evidence for a subset of each public entry point is recorded against the
-# behavior rows below. The symbols themselves stay open for full coverage.
+TYPED_POINTWISE = (
+    "abs bitwise_and bitwise_not bitwise_or bitwise_xor ceil cos div eq exp exp2 floor "
+    "fmod isfinite isinf isnan log log2 logical_not lshift masked_fill "
+    "maximum minimum mod ne pow reciprocal round rshift rsqrt sign sin sqrt tan trunc where"
+).split()
+TYPED_POINTWISE_ALIASES = {
+    "__and__": "bitwise_and", "__invert__": "bitwise_not", "__or__": "bitwise_or",
+    "__xor__": "bitwise_xor", "__eq__": "eq", "__ne__": "ne", "__ge__": "ge",
+    "__gt__": "gt", "__le__": "le", "__lt__": "lt", "__truediv__": "__truediv__",
+    "__floordiv__": "floor_div", "__mod__": "__mod__", "__pow__": "pow",
+    "__lshift__": "lshift", "__rshift__": "rshift", "neg": "__neg__", "__neg__": "__neg__",
+}
+TYPED_REDUCTIONS = "all any argmax argmin argsort cummax cummin cumprod sort topk".split()
+CONCRETE_DTYPES = (
+    "bool int8 int16 int32 int64 uint8 uint16 uint32 uint64 float16 bfloat16 float32 float64"
+).split()
+
+# Symbol rows stay open until their full contract is verified.
 BASELINE_ENTRY_POINTS = {
     "__init__": "Tensor; Tensor.on_gpu", "__add__": "Tensor.__add__", "__sub__": "Tensor.__sub__",
     "__mul__": "Tensor.__mul__", "__matmul__": "Tensor.__matmul__", "add": "Tensor.__add__",
@@ -145,16 +161,60 @@ BASELINE_ENTRY_POINTS = {
     "full": "TypedTensor.full", "zeros": "TypedTensor.zeros", "ones": "TypedTensor.ones",
     "cast": "TypedTensor.cast", "bitcast": "TypedTensor.bitcast", "dtype": "TypedTensor.dtype",
     "arange": "TypedTensor.arange (integer)", "element_size": "TypedTensor.element_size",
+    "cumsum": "Tensor.cumsum; TypedTensor.cumsum", "max": "Tensor.max; TypedTensor.max",
+    "min": "Tensor.min; TypedTensor.min", "prod": "Tensor.prod; TypedTensor.prod",
+    "std": "Tensor.std", "var": "Tensor.variance",
+    "softmax": "Tensor.softmax", "log_softmax": "Tensor.log_softmax", "logsumexp": "Tensor.logsumexp",
     "ndim": "Tensor.ndim; TypedTensor.ndim", "numel": "Tensor.numel; TypedTensor.numel",
     "size": "Tensor.shape + Tensor.size; TypedTensor.shape + TypedTensor.size",
     "nbytes": "Tensor.nbytes; TypedTensor.nbytes",
     "linspace": "TypedTensor.linspace", "eye": "TypedTensor.eye",
+    "keccak": "TypedTensor.keccak (byte-sized elements)", "hash": "TypedTensor.hash (concrete shape)",
     "custom_kernel": "Tensor.custom_kernel; DeferredTensor.custom_kernel (single FP32 output)",
     "schedule_linear": "inspect_schedule (deferred FP32)", "uop": "inspect_schedule (deferred FP32 snapshot)",
-}
+} | {name: f"TypedTensor.{name}" for name in TYPED_POINTWISE + TYPED_REDUCTIONS
+     } | {name: f"TypedTensor.{method}" for name, method in TYPED_POINTWISE_ALIASES.items()}
 TENSOR_FIXTURES = {
-    **dict.fromkeys(("ndim", "numel", "size", "nbytes"), "tests/run_fixtures.mojo:tensor_metadata"),
+    **dict.fromkeys(("shape", "ndim", "numel", "size", "nbytes"), "tests/run_fixtures.mojo:tensor_metadata"),
     **dict.fromkeys(("linspace", "eye"), "tests/run_fixtures.mojo:tensor_creation"),
+    **dict.fromkeys(("keccak", "hash"), "tests/run_fixtures.mojo:tensor_hashing"),
+    **dict.fromkeys(TYPED_POINTWISE + list(TYPED_POINTWISE_ALIASES),
+                    "tests/run_dtype_matrix.mojo:check_elementwise"),
+    **dict.fromkeys(("arange", "full", "zeros", "ones", "cast", "bitcast"),
+                    "tests/run_dtype_matrix.mojo"),
+    **dict.fromkeys("argmax argmin argsort cummax cummin cumprod sort topk".split(),
+                    "tests/run_fixtures.mojo:scans_ordering"),
+    **dict.fromkeys(("all", "any"), "tests/run_fixtures.mojo:typed_reductions"),
+    **dict.fromkeys(("min", "max", "mean", "std", "var"), "tests/run_fixtures.mojo:axis_reductions"),
+    **dict.fromkeys(("prod", "cumsum"), "tests/run_fixtures.mojo:reduction_backward"),
+    **dict.fromkeys(("softmax", "log_softmax", "logsumexp"), "tests/run_fixtures.mojo:stable_normalization"),
+}
+API_FIXTURES = {
+    **dict.fromkeys(("nn.BatchNorm", "nn.Conv2d", "nn.Linear"), "tests/run_fixtures.mojo:offline_classifier"),
+    **dict.fromkeys(("nn.GroupNorm", "nn.LayerNorm", "nn.RMSNorm"),
+                    "tests/run_fixtures.mojo:normalization_layers"),
+    **dict.fromkeys(("nn.ConvTranspose2d", "nn.InstanceNorm", "nn.LayerNorm2d"),
+                    "tests/run_fixtures.mojo:spatial_layers"),
+    **dict.fromkeys(("nn.Embedding", "nn.LSTMCell"), "tests/run_fixtures.mojo:sequence_layers"),
+    **dict.fromkeys(("nn.optim.SGD", "nn.optim.AdamW", "nn.optim.Adam", "nn.optim.LARS",
+                     "nn.optim.LAMB", "nn.optim.Optimizer", "nn.optim.Optimizer.step",
+                     "nn.optim.Optimizer.zero_grad", "nn.optim.OptimizerGroup",
+                     "nn.optim.OptimizerGroup.zero_grad"), "tests/run_fixtures.mojo:optimizer_groups"),
+    "nn.optim.Muon": "tests/run_fixtures.mojo:optimizer_muon",
+    **dict.fromkeys(("nn.state.safe_load_metadata", "nn.state.safe_load", "nn.state.safe_save",
+                     "nn.state.get_state_dict", "nn.state.get_parameters", "nn.state.load_state_dict"),
+                    "tests/compare_checkpoint.py"),
+    "nn.onnx.OnnxRunner": "tests/compare_onnx.py",
+    **dict.fromkeys(("llm.gguf.gguf_load", "llm.gguf.ggml_data_to_tensor"), "tests/compare_gguf.py:check_archives"),
+    **dict.fromkeys(("llm.model.Transformer", "llm.model.Transformer.from_gguf", "llm.cli.SimpleTokenizer",
+                     "llm.cli.SimpleTokenizer.from_gguf_kv"), "tests/compare_gguf.py:check_model"),
+    **dict.fromkeys(("TinyJit", "TinyJit.reset", "function"), "tests/run_fixtures.mojo:jit_replay"),
+    **dict.fromkeys(("Variable", "UOp.bind", "UOp.unbind"), "tests/run_fixtures.mojo:variable_binding"),
+    **dict.fromkeys(("UOp", "GlobalCounters", "cpu_profile"), "tests/run_fixtures.mojo:custom_inspection"),
+    "UOp.custom_kernel": "tests/run_fixtures.mojo:custom_gemm",
+    "Buffer": "tests/compare_runtime.py:arithmetic",
+    "least_upper_dtype": "tests/run_dtype_matrix.mojo",
+    "sum_acc_dtype": "tests/run_fixtures.mojo:typed_reductions",
 }
 NN_ENTRY_POINTS = {
     f"nn.{name}": name for name in (
@@ -406,6 +466,12 @@ BEHAVIORS = [
     ("creation_eye", 4, "Tensor.eye", "backend/test_ops::TestOps.test_eye",
      "TypedTensor.eye", "tests/run_fixtures.mojo:tensor_creation", "oracle-pass", "blocked",
      "square, tall, wide and empty matrices; reject a negative extent"),
+    ("keccak_byte_rows", 23, "Tensor.keccak", "unit/test_hashing::TestKeccak.test_referenced",
+     "TypedTensor.keccak", "tests/run_fixtures.mojo:tensor_hashing", "oracle-pass", "blocked",
+     "SHA3-224, SHA3-256, SHAKE128, custom domain, strided rows and rate boundaries"),
+    ("tree_hash_bytes", 23, "Tensor.hash", "unit/test_tinyfs::TestTinyFS.test_hash_matches_python_impl",
+     "TypedTensor.hash", "tests/run_fixtures.mojo:tensor_hashing", "oracle-pass", "blocked",
+     "exact 16-byte TINYFS tree digest across chunk boundaries and reversed typed views"),
     ("transposed_offset_view", 3, "Tensor.permute", "unit/test_assign::TestAssign.test_permuted_assignment",
      "Tensor.as_strided + Tensor.shares_storage", "tests/run_fixtures.mojo:transposed_offset_view", "oracle-pass", "blocked",
      "read transposed offset view; observe storage writes through both handles"),
@@ -464,6 +530,8 @@ BEHAVIOR_DTYPES = {
     "tensor_metadata": "float32, int16",
     "creation_linspace": "float16, float32, float64, int32, bool rejection",
     "creation_eye": "float32, bool, int16, int32",
+    "keccak_byte_rows": "uint8",
+    "tree_hash_bytes": "uint8, int32",
     "gguf_archive": "int8-64, float16, bfloat16, float32, float64",
     "gguf_dequantization": "11 GGML formats to float16 or float32",
     "gguf_tokenizer_ascii": "UTF-8 metadata, ASCII text, integer IDs",
@@ -694,9 +762,12 @@ def inventory(upstream):
                 "UOp.custom_kernel": "CustomKernel + Tensor.unsafe_launch_binary_kernel",
                 "GlobalCounters": "ScheduleStats + GPUExecutionStats (per-stream subsets)",
                 "cpu_profile": "profile_realize (host dispatch timing)",
+                "least_upper_dtype": "promote_dtype (concrete dtypes)",
+                "sum_acc_dtype": "TypedTensor.sum (typed accumulator)",
             }.get(api, NN_ENTRY_POINTS.get(api, "-"))
             yield (api, "api", target, source_location(path, name, definitions_by_name[name]),
-                   find_test(upstream, api, target), "per operation", "per backend", mojo, "-", "open", "open", "-")
+                   find_test(upstream, api, target), "per operation", "per backend", mojo,
+                   API_FIXTURES.get(api, "-"), "open", "open", "-")
 
     paths = sorted((upstream / "tinygrad/runtime").glob("ops_*.py"))
     if {path.stem[4:].upper() for path in paths} != RUNTIMES.keys():
@@ -726,8 +797,11 @@ def inventory(upstream):
         test = casts.get(dtype)
         if test is None:
             test = test_ids(upstream, f"backend/test_dtype::TestFp8sConversions.test_float_to_{name}")
+        mojo, local = ("-", "-")
+        if name in CONCRETE_DTYPES:
+            mojo, local = f"TypedTensor[.{name}]", "tests/run_dtype_matrix.mojo"
         yield (f"dtype.{name}", "dtype", 4, source_location(path, symbol, node), test, name, "per renderer and architecture",
-               "-", "-", "open", "open", f"{dtype.bitsize}-bit scalar")
+               mojo, local, "open", "open", f"{dtype.bitsize}-bit scalar")
 
     for case, target, symbol, test, mojo, local, cpu, rtx, contract in BEHAVIORS:
         scope = BEHAVIOR_DTYPES.get(case, "float32")
@@ -845,6 +919,9 @@ def main():
         ids = [row[0] for row in rows]
         if len(ids) != len(set(ids)):
             raise ValueError("duplicate inventory IDs")
+        mapped = {f"Tensor.{name}" for name in TENSOR_FIXTURES} | API_FIXTURES.keys()
+        if missing := mapped - set(ids):
+            raise ValueError(f"fixture mappings reference unknown symbols: {sorted(missing)}")
         if missing := {row[3] for row in rows if row[1] == "behavior"} - set(ids):
             raise ValueError(f"behavior rows reference unknown symbols: {sorted(missing)}")
     except (KeyError, OSError, ValueError) as error:

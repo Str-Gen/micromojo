@@ -3,6 +3,7 @@
 from std.math import inf
 from std.sys import llvm_intrinsic
 
+from ._keccak import _keccak_bytes, _tree_hash
 from .dtype import _cast_value, _scalar_dtype, _supported, _width, promote_dtype
 from .storage import (
     ADD,
@@ -428,6 +429,47 @@ struct TypedTensor[element: DType = DType.float32](Copyable):
         if self._layout.size != 1:
             raise Error("item requires exactly one element")
         return self.values()[0]
+
+    def keccak(self, mode: String = "sha3_256") raises -> TypedTensor[.uint8]:
+        """Hash each last-axis byte sequence independently."""
+        match mode:
+            case "sha3_224":
+                return self.keccak(144, 6)
+            case "sha3_256":
+                return self.keccak(136, 6)
+            case "shake_128":
+                return self.keccak(168, 31)
+            case _:
+                raise Error(t"unknown Keccak mode {mode}")
+
+    def keccak(self, rate: Int, domain: UInt8) raises -> TypedTensor[.uint8]:
+        """Use a custom rate in bytes and the supplied domain byte."""
+        if _width[Self.element]() != 1 or self.ndim() == 0:
+            raise Error("Keccak requires byte-sized elements and a last axis")
+        if rate <= 0 or rate > 200:
+            raise Error("Keccak rate must be between 1 and 200 bytes")
+        var shape = self.shape()
+        var width = shape.pop()
+        var digest_size = (200 - rate) // 2
+        shape.append(digest_size)
+        var output_size = _size(shape)
+        var output = List[UInt8](capacity=output_size)
+        if output_size > 0:
+            var bytes = self.to().bitcast[.uint8]().values()
+            var span = Span(bytes)
+            for row in range(output_size // digest_size):
+                var start = row * width
+                _keccak_bytes(
+                    span[start : start + width], width, rate, domain, output
+                )
+        return TypedTensor[.uint8](output^, shape^, device=self.device())
+
+    def hash(self) raises -> TypedTensor[.uint8]:
+        """Hash the logical bytes using the TINYFS tree format."""
+        var bytes = self.to().reshape([self.numel()]).bitcast[.uint8]().values()
+        return TypedTensor[.uint8](
+            _tree_hash(bytes^), [16], device=self.device()
+        )
 
     def shares_storage(self, other: Self) -> Bool:
         return self._buffer.shares_storage(other._buffer)
