@@ -90,13 +90,14 @@ struct _Plan:
             ref arg = args[i]
             var layout = _Layout(arg.shape(), arg._layout.size)
             var node = _Expression(_ARGUMENT, [], layout)
+            node.device = device.copy()
             node.tracked = arg._binding[].current[].tracked
             shapes.append(layout.shape.copy())
             watched.append(node.tracked)
             var placeholder = ArcPointer(node^)
             arguments[placeholder[].key()] = i
             placeholders.append(placeholder.copy())
-            var binding = ArcPointer(_Binding(placeholder^, device.copy()))
+            var binding = ArcPointer(_Binding(placeholder^))
             var proxy = DeferredTensor(binding, layout^)
             if i < input_count:
                 inputs.append(proxy^)
@@ -110,7 +111,7 @@ struct _Plan:
 
         var roots = List[ArcPointer[_Expression]]()
         for result in results:
-            _check_device(device, result._binding[].device)
+            _check_device(device, result.device())
             roots.append(result._binding[].current.copy())
         var changed = List[Int]()
         for i in range(len(state)):
@@ -215,9 +216,7 @@ struct _Plan:
 
         var results = List[DeferredTensor](capacity=len(self.outputs))
         for output in self.outputs:
-            var binding = ArcPointer(
-                _Binding(_live_node(nodes[output[0]]), self.device.copy())
-            )
+            var binding = ArcPointer(_Binding(_live_node(nodes[output[0]])))
             results.append(DeferredTensor(binding, output[1].copy()))
         var versions = List[ArcPointer[_Expression]](capacity=len(self.updates))
         for update in self.updates:
@@ -231,7 +230,7 @@ struct _Plan:
             if len(chain) > 1:
                 node.value = _execute_chain(chain)
             else:
-                node.value = node._execute(self.device)
+                node.value = node._execute()
             # Differentiation inside the function is already part of the plan.
             node.inputs.clear()
         for i in range(len(self.updates)):
@@ -319,9 +318,9 @@ struct TinyJit[build: _Build]:
             args.append(slot.copy())
         if not args:
             raise Error("capture requires at least one input or state slot")
-        var device = args[0]._binding[].device.copy()
+        var device = args[0].device()
         for arg in args:
-            _check_device(device, arg._binding[].device)
+            _check_device(device, arg.device())
         for i in range(len(self._plans)):
             ref plan = self._plans[i]
             if plan.matches(args, device):

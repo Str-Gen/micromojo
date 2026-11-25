@@ -191,6 +191,18 @@ MODULES = {
 # Scoped contracts where a partial implementation or a gap is already known.
 # Named differential fixtures and native assertion-only coverage are identified below.
 BEHAVIORS = [
+    ("device_transfer", 20, "Tensor.to", "backend/test_multitensor::TestMultiTensor.test_to",
+     "GPU + Tensor.to + TypedTensor.to", "tests/run_fixtures.mojo:device_transfer",
+     "oracle-pass", "blocked", "strided FP32 round-trip and adjoint, INT64 view transfer, scalar and empty placement, GPU copy counts and snapshot independence"),
+    ("deferred_multi_device", 20, "Tensor.to", "backend/test_multitensor::TestMultiTensor.test_copy_jit",
+     "DeferredTensor.to + realize_all", "tests/run_fixtures.mojo:deferred_multi_device",
+     "oracle-pass", "blocked", "mixed-device roots with a shared producer, deferred adjoints on their input streams, unused gradient and repeated realization"),
+    ("sharded_collectives", 20, "Tensor.shard", "backend/test_multitensor::TestMultiTensor.test_allreduce_naive",
+     "ShardedTensor.split + ShardedTensor.gather + all_reduce_sum", "tests/run_fixtures.mojo:sharded_collectives",
+     "oracle-pass", "blocked", "equal shards, sum replicas and adjoints, uneven default rejection and explicit empty rank"),
+    ("sharded_training", 20, "nn.optim.AdamW", "backend/test_optim::TestOptim.test_multistep_adamw",
+     "ShardedTensor.left_matmul + all_reduce_sum + OptimizerGroup", "tests/run_fixtures.mojo:sharded_training",
+     "oracle-pass", "blocked", "uneven weight columns and two AdamW steps including logits, loss, gradients, updated weights and both moments"),
     ("custom_gemm", 19, "Tensor.custom_kernel", "backend/test_custom_kernel::TestCustomKernel.test_gemm_backward",
      "CustomKernel + Tensor.unsafe_launch_binary_kernel + TinyJit", "tests/run_fixtures.mojo:custom_gemm",
      "oracle-pass", "blocked", "native FP32 GEMM with seeded input adjoints, eager saved values, capture and fresh-buffer and reversed-view replay"),
@@ -402,6 +414,7 @@ BEHAVIORS = [
      "native-pass", "blocked", "broadcast and reduce gradients, including repeated backward"),
 ]
 BEHAVIOR_DTYPES = {
+    "device_transfer": "float32, int64",
     "variable_binding": "float32, int64",
     "safetensors_exchange": "bool, int8-64, uint8-64, float16, bfloat16, float32, float64",
     "file_tensor_regions": "int32",
@@ -658,7 +671,8 @@ def inventory(upstream):
     for case, target, symbol, test, mojo, local, cpu, rtx, contract in BEHAVIORS:
         scope = BEHAVIOR_DTYPES.get(case, "float32")
         upstream_test = test_ids(upstream, test) if test != "-" else "-"
-        yield (case, "behavior", target, symbol, upstream_test, scope, "CPU, RTX", mojo, local, cpu, rtx, contract)
+        devices = "CPU, two RTX devices" if target == 20 else "CPU, RTX"
+        yield (case, "behavior", target, symbol, upstream_test, scope, devices, mojo, local, cpu, rtx, contract)
 
     yield ("typed_movement", "behavior", 5, "Tensor.permute", test_ids(upstream, "backend/test_ops::TestOps.test_permute"),
            "int32, bool, float32 bridge", "CPU, RTX", "TypedTensor; Tensor.as_typed; Tensor.from_typed",

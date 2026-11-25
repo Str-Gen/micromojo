@@ -155,6 +155,39 @@ bindings and validates their bounds and divisibility. A binding can be unbound
 or converted to an explicitly typed scalar with `binding.tensor[dtype]()`.
 Pass that scalar as an input to replay different values in one FP32 capture.
 
+## Device placement and sharding
+
+`GPU(ordinal)` opens a stream on a process-visible GPU. Reuse the handle for
+operations on that stream. `Tensor.to` and `TypedTensor.to` take a GPU handle
+or `None` for CPU. A transfer materializes the logical view and keeps its
+dtype. Eager FP32 gradients travel back to the source stream. A transfer to
+the current stream returns the existing handle.
+
+```mojo
+from mojograd import GPU, ShardedTensor, Tensor, all_reduce_sum
+
+def main() raises:
+    var first = GPU(0)
+    var second = GPU(1)
+    var devices: List[Optional[GPU]] = [first.copy(), second.copy()]
+    var x = Tensor.on_gpu(first, [1, 2, 3], [3], requires_grad=True)
+    var shards = ShardedTensor.split(x, devices, 0, [1, 2]).shards()
+    var totals = all_reduce_sum([shards[0].sum(), shards[1].sum()])
+    totals[0].square().backward()
+    print(totals[0].item(), x.grad())  # 6.0, [12.0, 12.0, 12.0]
+```
+
+Without explicit sizes, `split` requires equal shard lengths. `gather`
+concatenates the shards on a chosen device. `left_matmul` multiplies a rank-two
+input by column-sharded weights. For AdamW, register the tracked local parameter
+leaves in one optimizer per device and step them with `OptimizerGroup`.
+
+`DeferredTensor.to` records transfers in the graph. `realize_all` schedules
+mixed-device outputs in dependency order, and deferred gradients follow the
+recorded placements. Cross-stream transfers stage through host memory and
+wait for the source. Sum all-reduce reduces on the first rank and broadcasts
+to the other ranks.
+
 ## Spatial operations
 
 FP32 `conv2d` and `conv_transpose2d` operate on tensors shaped `[batch, channels, spatial...]`. The weights use `[out_channels, in_channels / groups, kernel...]` for convolution and `[in_channels, out_channels / groups, kernel...]` for transposed convolution. Spatial options take a one-element list for a uniform value or one element per axis. Explicit 2D padding uses `[left, right, top, bottom]`, and negative padding crops.

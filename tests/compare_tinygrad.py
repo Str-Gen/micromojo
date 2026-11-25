@@ -1263,7 +1263,100 @@ def variable_binding(tensor):
     return results
 
 
+def device_transfer(tensor):
+    x = tensor("x").realize()
+    pending = x + x
+    view = pending.permute(1, 0).flip(0)
+    moved = view.to("CPU:1")
+    restored = moved.to("CPU")
+    dx, = restored.square().sum().gradient(x)
+    wide = Tensor([2**40, -2**42, 2**50], dtype=dtypes.int64, device="CPU").realize()
+    return dict(roundtrip=tensor_result(restored), dx=tensor_result(dx),
+                same_placement=x.to("CPU") is x,
+                wide=typed_tensor_result(wide.flip(0).to("CPU:1").to("CPU")),
+                empty=tensor_result(tensor("empty").to("CPU:1").to("CPU")),
+                scalar=tensor_result(tensor("scalar").to("CPU:1").to("CPU")))
+
+
+def deferred_multi_device(tensor):
+    x, bias = tensor("x").realize(), tensor("bias").to("CPU:1").realize()
+    remote = (x + x).to("CPU:1")
+    output = (remote + bias) * remote
+    loss = output.to("CPU").sum()
+    unused = tensor("x").realize()
+    dx, db, zero = loss.gradient(x, bias, unused)
+    return {name: typed_tensor_result(value.to("CPU")) for name, value in dict(
+        local=loss, remote=output, dx=dx, db=db, zero=zero,
+    ).items()}
+
+
+def sharded_collectives(tensor):
+    devices = ("CPU", "CPU:1")
+    x = tensor("x").realize()
+    sharded = x.shard(devices, axis=0)
+    assert sharded.device == devices
+    replica = sharded.sum(0)
+    # The pinned CPU runtime cannot realize this adjoint of MULTI because
+    # its schedule leaves _device_num unbound. Differentiate the same
+    # reduction expressed as explicit per-rank slices and copies.
+    local_sum = x[0] + x[1].to("CPU:1").to("CPU")
+    dx, = (local_sum + local_sum).square().sum().gradient(x)
+    expected_error(lambda: x[:1].shard(devices, axis=0), RuntimeError)
+    return dict(gathered=tensor_result(sharded.to("CPU")), uneven="rejected",
+                reduced=tensor_result(replica.to("CPU")), dx=tensor_result(dx))
+
+
+def sharded_training(tensor):
+    devices = ("CPU", "CPU:1")
+    x = tensor("x").realize()
+    weight = tensor("weight").realize()
+    # The pinned shard API requires divisibility. Build the explicitly sized
+    # columns from two independent leaves and compare to a single dense weight.
+    parts = [w.to(dev).contiguous().clone().realize()
+             for w, dev in zip(weight.split((1, 2), dim=1), devices, strict=True)]
+    labels = [t.to(dev).realize()
+              for t, dev in zip(tensor("target").split((1, 2), dim=1), devices, strict=True)]
+    options = dict(lr=0.125, b1=0.5, b2=0.75, weight_decay=0.25)
+    group = nn.optim.OptimizerGroup(*(nn.optim.AdamW([w], **options) for w in parts))
+    dense = nn.optim.AdamW([weight], **options)
+
+    def gather(values):
+        return values[0].cat(values[1].to("CPU"), dim=1)
+
+    results = {}
+    with Context(TRAINING=1):
+        for step in range(2):
+            out = [x.to(dev) @ w for dev, w in zip(devices, parts, strict=True)]
+            loss = (out[0] - labels[0]).square().sum() + (out[1] - labels[1]).square().sum().to("CPU")
+            dense_out = x @ weight
+            dense_loss = (dense_out - tensor("target")).square().sum()
+            dx, *gradients = loss.gradient(x, *parts)
+            dense_dx, weight.grad = dense_loss.gradient(x, weight)
+            for param, grad in zip(parts, gradients, strict=True):
+                param.grad = grad
+            Tensor.realize(dx, dense_dx, weight.grad, *gradients, loss, dense_loss, *out, dense_out)
+            for name, actual, expected in (
+                ("output", gather(out), dense_out), ("loss", loss, dense_loss),
+                ("dx", dx, dense_dx), ("dw", gather(gradients), weight.grad),
+            ):
+                compare_tensor("sharded_training", name, tensor_result(actual), tensor_result(expected), "CPU")
+                results[f"{name}_{step}"] = tensor_result(actual)
+            group.step()
+            dense.step()
+            for name, actual, expected in (
+                ("weight", gather(parts), weight), ("first", gather([opt.m[0] for opt in group.optimizers]), dense.m[0]),
+                ("second", gather([opt.v[0] for opt in group.optimizers]), dense.v[0]),
+            ):
+                compare_tensor("sharded_training", name, tensor_result(actual), tensor_result(expected), "CPU")
+                results[f"{name}_{step}"] = tensor_result(actual)
+    return results
+
+
 REFERENCE_CASES = {
+    "device_transfer": device_transfer,
+    "deferred_multi_device": deferred_multi_device,
+    "sharded_collectives": sharded_collectives,
+    "sharded_training": sharded_training,
     "custom_gemm": custom_gemm,
     "custom_inspection": custom_inspection,
     "variable_binding": variable_binding,
@@ -1356,6 +1449,7 @@ DEFERRED_CASES = ("deferred_realization", "deferred_assignment", "deferred_views
                   "deferred_fusion", "deferred_training", "deferred_adjoint")
 JIT_CASES = ("jit_replay", "jit_symbolic", "jit_training")
 CUSTOM_CASES = ("custom_gemm", "custom_inspection", "variable_binding")
+MULTI_CASES = ("device_transfer", "deferred_multi_device", "sharded_collectives", "sharded_training")
 OPEN_CASES = ()
 TENSOR_FIELDS = {"shape", "dtype", "device", "values"}
 
@@ -1660,6 +1754,9 @@ def compare_keys(actual, expected, path):
 
 
 def fp32_tolerance(case, field):
+    if case in MULTI_CASES:
+        # Reduction order and AdamW arithmetic can change FP32 rounding.
+        return (2e-6, 2e-6) if case == "sharded_training" else (0, 0)
     # Preserve the training example tolerances. The other fixtures use simple
     # FP32 arithmetic and allow small differences in backend rounding.
     if case == "spatial_layers" and field.startswith("d"):
@@ -1986,6 +2083,11 @@ def check_negative_controls(actual, expected, passed):
         require_rejection("stale captured input", "jit_replay.fresh.values[0]",
                           lambda: compare_case("jit_replay", stale, expected["jit_replay"], "CPU"))
 
+    if "sharded_training" in passed:
+        wrong = actual["sharded_training"] | {"weight_1": actual["sharded_training"]["weight_0"]}
+        require_rejection("stale shard update", "sharded_training.weight_1.values[0]", lambda: compare_case(
+            "sharded_training", wrong, expected["sharded_training"], "CPU"))
+
     if "custom_gemm" in passed:
         wrong = actual["custom_gemm"] | {"fresh_dw": actual["custom_gemm"]["captured_dw"]}
         require_rejection("stale custom adjoint", "custom_gemm.fresh_dw.values[0]", lambda: compare_case(
@@ -2016,17 +2118,21 @@ def check_negative_controls(actual, expected, passed):
 
 
 def check_backend(inputs, backend, *, include_open):
-    cases = (BASELINE[backend] + STORAGE_CASES + MOVEMENT_CASES + ("elementwise_backward",)
-             + REDUCTION_CASES + INDEX_CASES + LINALG_CASES + AUTOGRAD_CASES + RANDOM_CASES + SPATIAL_CASES
-             + NN_CASES + OPTIMIZER_CASES + DEFERRED_CASES + JIT_CASES + CUSTOM_CASES
-             + (OPEN_CASES if include_open else ()))
+    if backend == "multi-gpu":
+        cases = MULTI_CASES
+    else:
+        cases = (BASELINE[backend] + STORAGE_CASES + MOVEMENT_CASES + ("elementwise_backward",)
+                 + REDUCTION_CASES + INDEX_CASES + LINALG_CASES + AUTOGRAD_CASES + RANDOM_CASES + SPATIAL_CASES
+                 + NN_CASES + OPTIMIZER_CASES + DEFERRED_CASES + JIT_CASES + CUSTOM_CASES + MULTI_CASES
+                 + (OPEN_CASES if include_open else ()))
     actual = run_mojo(backend, cases)
     expected = {name: reference_case(inputs, name) for name in cases}
+    device = "CPU" if backend == "cpu" else "GPU"
     failed = False
     passed = set()
     for name in cases:
         try:
-            compare_case(name, actual[name], expected[name], backend.upper())
+            compare_case(name, actual[name], expected[name], device)
         except Mismatch as error:
             print(f"{backend.upper()} FAIL {error}", file=sys.stderr)
             failed = True
@@ -2043,6 +2149,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--gpu", action="store_true", help="also replay the Mojo GPU baseline")
+    mode.add_argument("--multi-gpu", action="store_true", help="replay the two-physical-GPU cases only")
     mode.add_argument("--reference-cases", action="store_true", help="emit named CPU oracle results as JSON")
     parser.add_argument("--include-open", action="store_true", help="also compare the open behavior cases")
     args = parser.parse_args()
@@ -2057,6 +2164,8 @@ def main():
                 results["elementwise"] = elementwise()
                 print(json.dumps(results, allow_nan=False, indent=2))
                 return 0
+            if args.multi_gpu:
+                return int(check_backend(inputs, "multi-gpu", include_open=False))
             failed = check_backend(inputs, "cpu", include_open=args.include_open)
             check_dtype_matrix("cpu")
             if args.gpu:

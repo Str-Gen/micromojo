@@ -12,6 +12,7 @@ from .storage import (
     _Buffer,
     _broadcast_shape,
     _position,
+    _same_device,
 )
 
 from .pointwise import (
@@ -335,6 +336,18 @@ struct TypedTensor[element: DType = DType.float32](Copyable):
 
     def is_gpu(self) -> Bool:
         return Bool(self._buffer.device)
+
+    def device(self) -> Optional[GPU]:
+        return self._buffer.device.copy()
+
+    def to(self, device: Optional[GPU] = None) raises -> Self:
+        """Move logical values to a device (None is CPU), preserving dtype."""
+        if _same_device(self._buffer.device, device):
+            return self.copy()
+        return Self(
+            self._buffer.transfer(self._layout, device),
+            _Layout(self.shape(), self._layout.size),
+        )
 
     def values(self) raises -> List[Scalar[Self.element]]:
         return self._buffer.dense(self._layout).read()

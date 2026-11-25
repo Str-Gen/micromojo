@@ -55,17 +55,30 @@ struct GPUExecutionStats(Copyable):
 
 
 struct GPU(Copyable):
-    """A shared execution stream. Use one instance for tensors in a graph."""
+    """A shared execution stream on a process-visible GPU ordinal."""
 
     var _ctx: ArcPointer[DeviceContext]
     var _stats: ArcPointer[GPUExecutionStats]
+    var _ordinal: Int
 
-    def __init__(out self) raises:
+    def __init__(out self, ordinal: Int = 0) raises:
+        if ordinal < 0:
+            raise Error("GPU ordinal must be nonnegative")
         comptime if has_accelerator():
-            self._ctx = ArcPointer(DeviceContext())
+            self._ctx = ArcPointer(DeviceContext(ordinal))
             self._stats = ArcPointer(GPUExecutionStats._starting_at(0))
+            self._ordinal = ordinal
         else:
             raise Error("Mojo could not detect a GPU")
+
+    def ordinal(self) -> Int:
+        return self._ordinal
+
+    def is_same_stream(self, other: Self) -> Bool:
+        return Pointer(to=self._ctx[]) == Pointer(to=other._ctx[])
+
+    def synchronize(self) raises:
+        self._ctx[].synchronize()
 
     def execution_stats(self) -> GPUExecutionStats:
         return self._stats[].copy()
@@ -74,13 +87,20 @@ struct GPU(Copyable):
         self._stats[] = GPUExecutionStats._starting_at(self._stats[].live_bytes)
 
 
-def _check_device(left: Optional[GPU], right: Optional[GPU]) raises:
+def _same_device(left: Optional[GPU], right: Optional[GPU]) -> Bool:
     if Bool(left) != Bool(right):
-        raise Error("tensors must use the same device")
+        return False
     if case .Some(device) = left:
         if case .Some(other) = right:
-            if Pointer(to=device._ctx[]) != Pointer(to=other._ctx[]):
-                raise Error("tensors must use the same GPU context")
+            return device.is_same_stream(other)
+    return True
+
+
+def _check_device(left: Optional[GPU], right: Optional[GPU]) raises:
+    if not _same_device(left, right):
+        if Bool(left) and Bool(right):
+            raise Error("tensors must use the same GPU context")
+        raise Error("tensors must use the same device")
 
 
 @fieldwise_init
@@ -154,6 +174,14 @@ struct _Buffer[dtype: DType](Copyable):
     def from_host(self, var data: List[Scalar[Self.dtype]]) raises -> Self:
         if case .Some(device) = self.device:
             return Self.upload(device, data)
+        return Self(data^)
+
+    def transfer(self, layout: _Layout, device: Optional[GPU]) raises -> Self:
+        # read() waits for the producer and its download before we enqueue
+        # the upload on a different stream. Each buffer uses its own context.
+        var data = self.dense(layout).read()
+        if case .Some(gpu) = device:
+            return Self.upload(gpu, data)
         return Self(data^)
 
     def copy_from(self, source: Self) raises:

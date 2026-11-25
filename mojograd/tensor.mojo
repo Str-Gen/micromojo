@@ -9,6 +9,7 @@ from .storage import (
     _BinaryKernel,
     _launch_binary_custom,
     _broadcast_shape,
+    _same_device,
     ADD,
     EQUAL,
     MASK_EQUAL,
@@ -94,6 +95,7 @@ comptime _TAKE_BACK = 35
 comptime _CUMSUM_BACK = 36
 comptime _MASK = 37
 comptime _CUSTOM = -1  # Tape-only tag outside the scalar kernel opcodes.
+comptime _TRANSFER = -2
 
 comptime _CustomForward = def(List[Tensor]) thin raises -> Tensor
 comptime _CustomBackward = def(Int, Tensor, List[Tensor]) thin raises -> Tensor
@@ -273,6 +275,22 @@ struct Tensor(Copyable):
 
     def is_gpu(self) -> Bool:
         return Bool(self._node[].data.buffer.device)
+
+    def device(self) -> Optional[GPU]:
+        return self._node[].data.buffer.device.copy()
+
+    def to(self, device: Optional[GPU] = None) raises -> Self:
+        """Move logical values to a device (None is CPU), preserving autograd.
+        """
+        ref node = self._node[]
+        if _same_device(node.data.buffer.device, device):
+            return self.copy()
+        return self._result(
+            _Array(node.data.buffer.transfer(node.layout, device)),
+            _Layout(self.shape(), node.layout.size),
+            _TRANSFER,
+            [self._node.copy()],
+        )
 
     def shares_storage(self, other: Self) -> Bool:
         return self._node[].data.buffer.shares_storage(
@@ -1903,6 +1921,8 @@ def _propagate(
         return
     ref a = node.parents[0]
     match node.op:
+        case == _TRANSFER:
+            _add_gradient(gradients, a, grad.to(a[].data.buffer.device))
         case == _CUSTOM:
             if case .Some(kernel) = node.custom:
                 var inputs = List[Tensor](capacity=len(node.parents))

@@ -15,10 +15,12 @@ from mojograd import (
     realize_all,
     SGD,
     Slice,
+    ShardedTensor,
     Tensor,
     TinyJit,
     TypedTensor,
     Variable,
+    all_reduce_sum,
 )
 from mojograd import (
     BatchNorm,
@@ -91,6 +93,7 @@ struct Fixture:
     var name: String
     var inputs: Dict[String, TensorInput]
     var device: Optional[GPU]
+    var peer: Optional[GPU]
 
     def tensor(self, name: String, *, tracked: Bool = False) raises -> Tensor:
         ref input = self.inputs[self.name + "." + name]
@@ -2412,22 +2415,286 @@ def variable_binding(fixture: Fixture) raises:
     assert_equal(jit.compilation_count(), 1)
 
 
+def _assert_placement(actual: Optional[GPU], expected: Optional[GPU]) raises:
+    assert_equal(Bool(actual), Bool(expected))
+    if case .Some(gpu) = expected:
+        assert_true(actual.value().is_same_stream(gpu))
+
+
+def device_transfer(fixture: Fixture) raises:
+    var x = fixture.tensor("x", tracked=True)
+    var pending = x + x
+    var same = x.to(fixture.device)
+    var view = pending.permute([1, 0]).slice([Slice(step=-1)])
+    var moved = view.to(fixture.peer)
+    var host = moved.to()
+    var restored = host.to(fixture.device)
+    _assert_placement(moved.device(), fixture.peer)
+    _assert_placement(host.device(), None)
+    _assert_placement(restored.device(), fixture.device)
+    _ = restored.square().sum().backward()
+    fixture.emit("roundtrip", restored)
+    fixture.emit_gradient("dx", x)
+    fixture.emit_bool("same_placement", same.is_same(x))
+
+    var wide = TypedTensor[.int64](
+        [Int64(1) << 40, -(Int64(1) << 42), Int64(1) << 50],
+        [3],
+        device=fixture.device,
+    ).slice([Slice(step=-1)])
+    fixture.emit("wide", wide.to(fixture.peer).to().to(fixture.device))
+    for name in ["empty", "scalar"]:
+        fixture.emit(
+            name, fixture.tensor(name).to(fixture.peer).to().to(fixture.device)
+        )
+
+    with assert_raises(contains="GPU ordinal must be nonnegative"):
+        _ = GPU(-1)
+    if Bool(fixture.device) and Bool(fixture.peer):
+        ref first = fixture.device.value()
+        ref second = fixture.peer.value()
+        var source = fixture.tensor("x")
+        var before_first = first.execution_stats()
+        var before_second = second.execution_stats()
+        var snapshot = source.to(second.copy())
+        assert_equal(
+            first.execution_stats().device_to_host,
+            before_first.device_to_host + 1,
+        )
+        assert_equal(
+            second.execution_stats().host_to_device,
+            before_second.host_to_device + 1,
+        )
+        assert_false(snapshot.shares_storage(source))
+        assert_equal(snapshot.values(), source.values())
+        source.assign(source + source)
+        assert_false(snapshot.values() == source.values())
+        with assert_raises(contains="same GPU context"):
+            _ = snapshot + source
+        first.synchronize()
+        second.synchronize()
+
+
+def deferred_multi_device(fixture: Fixture) raises:
+    var x = DeferredTensor(fixture.tensor("x"), requires_grad=True)
+    var remote = (x + x).to(fixture.peer)
+    var bias = DeferredTensor(
+        fixture.tensor("bias").to(fixture.peer), requires_grad=True
+    )
+    var unused = DeferredTensor(fixture.tensor("x").to(), requires_grad=True)
+    var output = (remote + bias) * remote
+    var loss = output.to(fixture.device).sum()
+    var derivatives = loss.gradient([x.copy(), bias.copy(), unused.copy()])
+    _assert_placement(derivatives[0].device(), fixture.device)
+    _assert_placement(derivatives[1].device(), fixture.peer)
+    _assert_placement(derivatives[2].device(), None)
+    var roots: List[DeferredTensor] = [
+        loss.copy(),
+        output.copy(),
+        derivatives[0].copy(),
+        derivatives[1].copy(),
+        derivatives[2].copy(),
+    ]
+    var plan = inspect_schedule(roots)
+    if fixture.device:
+        var transfers = 0
+        for node in plan.nodes:
+            if node.operation == "transfer":
+                transfers += 1
+        assert_true(transfers >= 2)
+    assert_false(output.is_realized())
+    assert_true(realize_all(roots).expressions > 0)
+    assert_equal(realize_all(roots).expressions, 0)
+    var names = ["local", "remote", "dx", "db", "zero"]
+    for i in range(len(names)):
+        fixture.emit(names[i], roots[i].to_tensor().to(fixture.device))
+
+
+def sharded_collectives(fixture: Fixture) raises:
+    var x = fixture.tensor("x", tracked=True)
+    var devices: List[Optional[GPU]] = [
+        fixture.device.copy(),
+        fixture.peer.copy(),
+    ]
+    var sharded = ShardedTensor.split(x, devices, 0)
+    var parts = sharded.shards()
+    assert_equal(sharded.shape(), x.shape())
+    assert_equal(sharded.axis(), 0)
+    _assert_placement(parts[0].device(), fixture.device)
+    _assert_placement(parts[1].device(), fixture.peer)
+    var replicas = all_reduce_sum([parts[0].sum(0), parts[1].sum(0)])
+    _assert_placement(replicas[0].device(), fixture.device)
+    _assert_placement(replicas[1].device(), fixture.peer)
+    assert_false(replicas[0].shares_storage(replicas[1]))
+    var replica = replicas[1].to(fixture.device)
+    assert_equal(replicas[0].values(), replica.values())
+    _ = (replicas[0] + replica).square().sum().backward()
+    fixture.emit("gathered", sharded.gather(fixture.device))
+    fixture.emit("reduced", replicas[0])
+    fixture.emit_gradient("dx", x)
+    with assert_raises(contains="uneven sharding requires explicit sizes"):
+        _ = ShardedTensor.split(x.slice([Slice(0, 1)]), devices, 0)
+    fixture.emit_string("uneven", "rejected")
+
+    var empty_rank = ShardedTensor.split(x, devices, 0, [0, 2])
+    assert_equal(empty_rank.shards()[0].shape(), [0, 2])
+    assert_equal(empty_rank.gather(fixture.device).values(), x.values())
+    with assert_raises(contains="sum to axis length"):
+        _ = ShardedTensor.split(x, devices, 0, [0, 3])
+    with assert_raises(contains="one shard size per rank"):
+        _ = ShardedTensor.split(x, devices, 0, [2])
+    with assert_raises(contains="match off the shard axis"):
+        _ = ShardedTensor([x.copy(), x.slice([Slice(), Slice(0, 1)])], 0)
+    with assert_raises(contains="equal shapes"):
+        _ = all_reduce_sum([x.copy(), parts[0].copy()])
+    with assert_raises(contains="at least one rank"):
+        _ = all_reduce_sum([])
+
+
+def _sharded_adamw(parameter: Tensor) raises -> AdamW:
+    return AdamW(parameter, lr=0.125, b1=0.5, b2=0.75, weight_decay=0.25)
+
+
+def _check_sharded_result(actual: Tensor, expected: Tensor) raises:
+    assert_equal(actual.shape(), expected.shape())
+    var lhs = actual.values()
+    var rhs = expected.values()
+    for i in range(len(lhs)):
+        assert_true(abs(lhs[i] - rhs[i]) <= 2e-6 + 2e-6 * abs(rhs[i]))
+
+
+def sharded_training(fixture: Fixture) raises:
+    var weight = fixture.tensor("weight", tracked=True)
+    var x = fixture.tensor("x", tracked=True)
+    var dense_x = fixture.tensor("x", tracked=True)
+    var target = fixture.tensor("target")
+    var devices: List[Optional[GPU]] = [
+        fixture.device.copy(),
+        fixture.peer.copy(),
+    ]
+    var split = ShardedTensor.split(weight.detach(), devices, -1, [1, 2])
+    var params = List[Tensor]()
+    for part in split.shards():
+        params.append(
+            Tensor.from_typed(part.clone().as_typed(), requires_grad=True)
+        )
+    var shards = ShardedTensor(params.copy(), 1)
+    var labels = ShardedTensor.split(target, devices, 1, [1, 2]).shards()
+    var first = _sharded_adamw(params[0])
+    var second = _sharded_adamw(params[1])
+    var optimizer = OptimizerGroup(
+        [first.optimizer.copy(), second.optimizer.copy()]
+    )
+    var dense = _sharded_adamw(weight)
+    for step in range(2):
+        optimizer.zero_grad()
+        dense.zero_grad()
+        x.zero_grad()
+        dense_x.zero_grad()
+        var outputs = shards.left_matmul(x)
+        var local = outputs.shards()
+        for i in range(len(local)):
+            _assert_placement(local[i].device(), devices[i])
+        var losses = all_reduce_sum(
+            [
+                (local[0] - labels[0]).square().sum(),
+                (local[1] - labels[1]).square().sum(),
+            ]
+        )
+        _ = losses[0].backward()
+        for i in range(len(params)):
+            _assert_placement(params[i].grad_tensor().device(), devices[i])
+        var unsharded = dense_x @ weight
+        var dense_loss = (unsharded - target).square().sum()
+        _ = dense_loss.backward()
+        var dw = ShardedTensor(
+            [params[0].grad_tensor(), params[1].grad_tensor()], 1
+        )
+        var observations: List[Tensor] = [
+            outputs.gather(fixture.device),
+            losses[0].copy(),
+            x.grad_tensor(),
+            dw.gather(fixture.device),
+        ]
+        var expected: List[Tensor] = [
+            unsharded.copy(),
+            dense_loss.copy(),
+            dense_x.grad_tensor(),
+            weight.grad_tensor(),
+        ]
+        var names: List[String] = ["output", "loss", "dx", "dw"]
+        for i in range(len(names)):
+            _check_sharded_result(observations[i], expected[i])
+            fixture.emit(String(t"{names[i]}_{step}"), observations[i])
+        optimizer.step()
+        dense.step()
+        assert_true(first.parameter().is_same(params[0]))
+        assert_true(second.parameter().is_same(params[1]))
+        var first_moments = ShardedTensor(
+            [
+                first.optimizer.first_moments()[0].copy(),
+                second.optimizer.first_moments()[0].copy(),
+            ],
+            1,
+        )
+        var second_moments = ShardedTensor(
+            [
+                first.optimizer.second_moments()[0].copy(),
+                second.optimizer.second_moments()[0].copy(),
+            ],
+            1,
+        )
+        observations = [
+            shards.gather(fixture.device),
+            first_moments.gather(fixture.device),
+            second_moments.gather(fixture.device),
+        ]
+        expected = [
+            weight.copy(),
+            dense.optimizer.first_moments()[0].copy(),
+            dense.optimizer.second_moments()[0].copy(),
+        ]
+        names = ["weight", "first", "second"]
+        for i in range(len(names)):
+            _check_sharded_result(observations[i], expected[i])
+            fixture.emit(String(t"{names[i]}_{step}"), observations[i])
+
+
 def main() raises:
     var args = argv()
     if len(args) < 4:
-        raise Error("usage: run_fixtures <input-file> <cpu|gpu> <case>...")
+        raise Error(
+            "usage: run_fixtures <input-file> <cpu|gpu|multi-gpu> <case>..."
+        )
     var device: Optional[GPU] = None
+    var peer: Optional[GPU] = None
     match args[2]:
         case "cpu":
             pass
         case "gpu":
             device = GPU()
+        case "multi-gpu":
+            var first = GPU(0)
+            var second = GPU(1)
+            assert_equal(first.ordinal(), 0)
+            assert_equal(second.ordinal(), 1)
+            assert_false(first.is_same_stream(second))
+            device = first^
+            peer = second^
         case _:
-            raise Error("backend must be cpu or gpu")
-    var fixture = Fixture("", read_inputs(String(args[1])), device^)
+            raise Error("backend must be cpu, gpu or multi-gpu")
+    var fixture = Fixture("", read_inputs(String(args[1])), device^, peer^)
     for index in range(3, len(args)):
         fixture.name = String(args[index])
         match fixture.name:
+            case "device_transfer":
+                device_transfer(fixture)
+            case "deferred_multi_device":
+                deferred_multi_device(fixture)
+            case "sharded_collectives":
+                sharded_collectives(fixture)
+            case "sharded_training":
+                sharded_training(fixture)
             case "custom_gemm":
                 custom_gemm(fixture)
             case "custom_inspection":

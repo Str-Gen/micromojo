@@ -1,6 +1,6 @@
 # tinygrad 0.14.0 behavior inventory
 
-The [tracked report](tinygrad-inventory.tsv) has 509 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 79 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 91 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
+The [tracked report](tinygrad-inventory.tsv) has 513 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 79 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 95 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
 
 ## Reproduce
 
@@ -21,7 +21,7 @@ Use `--write` after editing the inventory rules. Omit both flags to emit TSV on 
 ## Read the report
 
 - `milestone` is the first release responsible for the surface or behavior. Each invariant with different dtype or device requirements should get its own behavior row as it is specified. The report already splits empty reshape from general reshape and axis sum from whole-tensor sum.
-- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 332 rows, including 325 with exact test IDs.
+- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 336 rows, including 329 with exact test IDs.
 - `dtype_scope` and `device_scope` describe scope at the granularity currently known. For runtime and Tensor surface rows, the per-renderer and per-operation entries need expansion. Upstream dynamically filters dtypes by renderer, architecture, and emulation flags. For example, WebGPU has a restricted WGSL dtype set, and the native NV runtime provides the HEVC execution path. CUDA and NV have separate upstream runtime rows even though they can target the same hardware. [Base renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/__init__.py#L82) · [WGSL renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/wgsl.py#L114) · [NV allocator](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/runtime/ops_nv.py#L349)
 - `mojo` records an existing entry point where one is known. `local_test` identifies native or oracle coverage. `open` means evidence or behavior is incomplete, `unrun` means there is no run for that backend, and `blocked` means GPU verification was attempted and stopped at device initialization. `native-pass` means the named Mojo assertion passed. `oracle-pass` means the differential comparison against the CPU oracle passed within its tolerances. `compile-pass` means the expected compiler outcome was observed without a runtime assertion. These statuses apply to the scoped local behavior only.
 
@@ -38,7 +38,7 @@ pixi run --locked mojo run -I . tests/run_fixtures.mojo tests/fixtures/tinygrad.
 
 Storage fixture values compare exactly. The layer and stored-parameter FP32 values allow an absolute tolerance of `1e-6` for backend rounding. SGD retains the original relative tolerance of `1e-5` and absolute tolerance of `1e-6`. Muon and AdamW retain absolute tolerances of `2e-6` for losses and `1e-5` for parameters. Discrete fields use exact comparison.
 
-The named CPU replay rejects 19 negative controls at specific fields. These cover reduction and indexing behavior, gradients and optimizer state, RNG and distributions, deferred reads and updates, captured inputs and custom adjoints, and dispatch counts. Four more pointwise controls exercise signs and nonfinite values.
+The named CPU replay rejects 20 negative controls at specific fields. These cover reduction and indexing behavior, gradients and optimizer state, RNG and distributions, deferred reads and updates, captured inputs and custom adjoints, dispatch counts, and stale shard updates. Four more pointwise controls exercise signs and nonfinite values.
 
 ## Session 02 evidence
 
@@ -323,3 +323,30 @@ The native API covers one FP32 output per custom operation and first-order
 deferred adjoints. Mutable UOp construction and rewrites, symbolic
 expressions and weak scalar semantics, multi-output kernels, device traces
 and global operation and traffic estimates remain open.
+
+## Session 20 transfer and sharding evidence
+
+| Fixture | CPU comparison with tinygrad 0.14.0 |
+| --- | --- |
+| `device_transfer` | Exact strided FP32 round-trip and adjoint, same-placement identity, wide INT64 values, and scalar and empty shapes. The reference transfers between `CPU` and `CPU:1`. |
+| `deferred_multi_device` | Exact shared-producer output, loss and three gradients, including the zero for an unused target. Mojo checks joint realization and reuse. |
+| `sharded_collectives` | Exact gather, sum replicas and adjoint. The pinned API rejects implicit uneven shards. Mojo also checks explicit empty shards. The pinned logical-CPU sharded adjoint leaves `_device_num` unbound, so its gradient reference uses equivalent rank-local slices and copies. |
+| `sharded_training` | Two AdamW updates on uneven columns of sizes 1 and 2. Each step compares logits, loss, input and weight gradients, weights and both moments against dense Mojo and tinygrad. The tolerance is `2e-6` relative and absolute for FP32 accumulation and update rounding. |
+
+The CPU Mojo runner uses two logical ranks on one CPU. The single-GPU
+replay uses CPU for the second rank. The two-GPU replay uses ordinals 0 and 1
+and checks placement, copy counters and the independence of a completed
+transfer from subsequent writes to its source.
+
+```sh
+pixi run --locked mojo build -I . --target-accelerator sm_120 tests/run_fixtures.mojo -o /tmp/mojograd-fixtures-gpu
+/tmp/mojograd-fixtures-gpu tests/fixtures/tinygrad.tsv multi-gpu device_transfer deferred_multi_device sharded_collectives sharded_training
+uv run --script tests/compare_tinygrad.py --multi-gpu
+```
+
+The `sm_120` runner built and passed all four new fixtures in CPU mode. NVML
+initialization returned code 9 before any device assertion, so the two-device
+runtime gate remains open. Cross-stream copies stage through the host. The
+current collectives cover gather and first-rank sum all-reduce. Peer-to-peer
+transfers, ring collectives, general sharded operators, and TinyJit calls with
+inputs and outputs on multiple devices remain open.

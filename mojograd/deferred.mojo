@@ -22,6 +22,7 @@ from .storage import (
     SUB,
     _broadcast_shape,
     _check_device,
+    _same_device,
 )
 from .tensor import (
     CustomKernel,
@@ -41,6 +42,7 @@ comptime _VIEW_ADJOINT = 55
 comptime _ARGUMENT = 56
 comptime _CUSTOM_CALL = 57
 comptime _CUSTOM_ADJOINT = 58
+comptime _TRANSFER = 59
 
 
 @fieldwise_init
@@ -123,10 +125,12 @@ struct _Expression:
     var value: Optional[Tensor]
     var custom: Optional[CustomKernel]
     var custom_input: Int
+    var device: Optional[GPU]
 
     def __init__(out self, var value: Tensor, tracked: Bool):
         self = Self(0, [], value._node[].layout)
         self.tracked = tracked
+        self.device = value.device()
         self.value = value^
 
     def __init__(
@@ -149,6 +153,7 @@ struct _Expression:
         self.value = None
         self.custom = None
         self.custom_input = -1
+        self.device = None
 
     def _with_inputs(
         self, var inputs: List[Tuple[ArcPointer[Self], _Layout]]
@@ -162,6 +167,7 @@ struct _Expression:
         node.value = self.value.copy()
         node.custom = self.custom.copy()
         node.custom_input = self.custom_input
+        node.device = self.device.copy()
         return node^
 
     def operation(self) -> String:
@@ -199,6 +205,8 @@ struct _Expression:
             return "custom"
         if self.op == _CUSTOM_ADJOINT:
             return "custom_adjoint"
+        if self.op == _TRANSFER:
+            return "transfer"
         return "unknown"
 
     def name(self) -> String:
@@ -235,8 +243,10 @@ struct _Expression:
     def _operand(self, index: Int) raises -> Tensor:
         return self.inputs[index][0][]._view(self.inputs[index][1])
 
-    def _execute(self, device: Optional[GPU]) raises -> Tensor:
+    def _execute(self) raises -> Tensor:
         match self.op:
+            case == _TRANSFER:
+                return self._operand(0).to(self.device)
             case == _CUSTOM_CALL | == _CUSTOM_ADJOINT:
                 if case .Some(kernel) = self.custom:
                     var inputs = List[Tensor]()
@@ -282,7 +292,7 @@ struct _Expression:
                 )
             case == _FILL:
                 var data: _Array
-                if case .Some(gpu) = device:
+                if case .Some(gpu) = self.device:
                     data = _Array(gpu, 0)
                 else:
                     data = _Array([])
@@ -321,7 +331,6 @@ struct _Expression:
 @fieldwise_init
 struct _Binding:
     var current: ArcPointer[_Expression]
-    var device: Optional[GPU]
 
 
 struct DeferredTensor(Copyable):
@@ -340,9 +349,8 @@ struct DeferredTensor(Copyable):
     ) raises:
         var snapshot = source.detach().clone()
         self._layout = snapshot._node[].layout.copy()
-        var device = snapshot._node[].data.buffer.device.copy()
         self._binding = ArcPointer(
-            _Binding(ArcPointer(_Expression(snapshot^, requires_grad)), device^)
+            _Binding(ArcPointer(_Expression(snapshot^, requires_grad)))
         )
 
     def __init__(out self, binding: ArcPointer[_Binding], var layout: _Layout):
@@ -356,7 +364,19 @@ struct DeferredTensor(Copyable):
         return .float32
 
     def is_gpu(self) -> Bool:
-        return Bool(self._binding[].device)
+        return Bool(self._binding[].current[].device)
+
+    def device(self) -> Optional[GPU]:
+        return self._binding[].current[].device.copy()
+
+    def to(self, device: Optional[GPU] = None) -> Self:
+        """Record a transfer of the current version's logical values."""
+        if _same_device(self._binding[].current[].device, device):
+            return self.copy()
+        var layout = _Layout(self.shape(), self._layout.size)
+        var expr = _Expression(_TRANSFER, [self._capture()], layout)
+        expr.device = device.copy()
+        return Self(ArcPointer(_Binding(ArcPointer(expr^))), layout^)
 
     def is_realized(self) -> Bool:
         """Report whether the current backing expression has a cached value."""
@@ -387,9 +407,8 @@ struct DeferredTensor(Copyable):
         return self._result(expr^, layout^)
 
     def _result(self, var expr: _Expression, var layout: _Layout) -> Self:
-        var binding = ArcPointer(
-            _Binding(ArcPointer(expr^), self._binding[].device.copy())
-        )
+        expr.device = self.device()
+        var binding = ArcPointer(_Binding(ArcPointer(expr^)))
         return Self(binding, layout^)
 
     @staticmethod
@@ -404,7 +423,7 @@ struct DeferredTensor(Copyable):
             capacity=len(inputs)
         )
         for input in inputs:
-            _check_device(first._binding[].device, input._binding[].device)
+            _check_device(first.device(), input.device())
             operands.append(input._capture())
         var size = _size(shape)
         var layout = _Layout(shape^, size)
@@ -414,7 +433,7 @@ struct DeferredTensor(Copyable):
         return first._result(expr^, layout^)
 
     def _binary[op: Int](self, other: Self) raises -> Self:
-        _check_device(self._binding[].device, other._binding[].device)
+        _check_device(self.device(), other.device())
         var shape = _broadcast_shape(self._layout.shape, other._layout.shape)
         var size = _size(shape)
         return self._record(
@@ -436,7 +455,7 @@ struct DeferredTensor(Copyable):
         return self * other.reciprocal()
 
     def matmul(self, other: Self) raises -> Self:
-        _check_device(self._binding[].device, other._binding[].device)
+        _check_device(self.device(), other.device())
         var plan = _MatmulShape(self._layout.shape, other._layout.shape)
         return self._record(
             MAT,
@@ -509,7 +528,7 @@ struct DeferredTensor(Copyable):
             and self._layout.maps == source._layout.maps
         ):
             return
-        _check_device(self._binding[].device, source._binding[].device)
+        _check_device(self.device(), source.device())
         if (
             _broadcast_shape(self._layout.shape, source._layout.shape)
             != self._layout.shape
@@ -530,6 +549,7 @@ struct DeferredTensor(Copyable):
                 _ASSIGN, [self._capture(), source._capture()], backing
             )
         expr.tracked = current.tracked
+        expr.device = self.device()
         self._binding[].current = ArcPointer(expr^)
 
     def realize(self) raises -> Self:
@@ -566,12 +586,10 @@ struct DeferredTensor(Copyable):
     def gradient(self, targets: List[Self], seed: Self) raises -> List[Self]:
         """Record first-order gradients of the current versions of watched tensors.
         """
-        var device = self._binding[].device.copy()
-        _check_device(device, seed._binding[].device)
+        _check_device(self.device(), seed.device())
         if self._layout.shape != seed._layout.shape:
             raise Error("gradient seed shape must match the output")
         for target in targets:
-            _check_device(device, target._binding[].device)
             ref backing = target._binding[].current[]
             if not backing.tracked:
                 raise Error("gradient targets must be watched")
@@ -590,7 +608,7 @@ struct DeferredTensor(Copyable):
             var key = node[].key()
             if node[].differentiable() and node[].inputs and key in incoming:
                 var grad = incoming[key].copy()
-                _propagate(node, grad, device, incoming)
+                _propagate(node, grad, incoming)
         var gradients = List[Self](capacity=len(targets))
         for target in targets:
             var key = target._binding[].current[].key()
@@ -598,7 +616,7 @@ struct DeferredTensor(Copyable):
                 gradients.append(incoming[key].reshape(target.shape()))
             else:
                 gradients.append(
-                    self._filled(
+                    target._filled(
                         _Layout(target.shape(), target._layout.size), 0
                     )
                 )
@@ -606,7 +624,7 @@ struct DeferredTensor(Copyable):
 
     def sgd_step(self, gradient: Self, learning_rate: Float32) raises:
         """Queue a plain SGD update on the current parameter version."""
-        _check_device(self._binding[].device, gradient._binding[].device)
+        _check_device(self.device(), gradient.device())
         if self._layout.shape != gradient._layout.shape:
             raise Error("SGD gradient shape must match the parameter")
         if not isfinite(learning_rate) or learning_rate < 0:
@@ -616,9 +634,9 @@ struct DeferredTensor(Copyable):
 
 
 def _expression_view(
-    input: Tuple[ArcPointer[_Expression], _Layout], device: Optional[GPU]
+    input: Tuple[ArcPointer[_Expression], _Layout]
 ) -> DeferredTensor:
-    var binding = ArcPointer(_Binding(input[0].copy(), device.copy()))
+    var binding = ArcPointer(_Binding(input[0].copy()))
     return DeferredTensor(binding, input[1].copy())
 
 
@@ -688,7 +706,6 @@ def _matmul_adjoint(
 def _propagate(
     node: ArcPointer[_Expression],
     grad: DeferredTensor,
-    device: Optional[GPU],
     mut incoming: Dict[Int, DeferredTensor],
 ) raises:
     for i in range(len(node[].inputs)):
@@ -697,6 +714,8 @@ def _propagate(
             continue
         var update: DeferredTensor
         match node[].op:
+            case == _TRANSFER:
+                update = grad.to(input[0][].device)
             case == _CUSTOM_CALL:
                 var operands = node[].inputs.copy()
                 operands.append(grad._capture())
@@ -712,15 +731,12 @@ def _propagate(
                     _Layout([], 1), -1
                 )
             case == MUL:
-                update = grad * _expression_view(node[].inputs[1 - i], device)
+                update = grad * _expression_view(node[].inputs[1 - i])
             case == RELU:
-                update = grad._binary[RELU_BACK](
-                    _expression_view(input, device)
-                )
+                update = grad._binary[RELU_BACK](_expression_view(input))
             case == RECIPROCAL:
                 var output = _expression_view(
-                    (node.copy(), _Layout(node[].shape.copy(), node[].size)),
-                    device,
+                    (node.copy(), _Layout(node[].shape.copy(), node[].size))
                 )
                 update = grad * (
                     output * output * grad._filled(_Layout([], 1), -1)
@@ -732,8 +748,8 @@ def _propagate(
                 )
             case == MAT:
                 update = _matmul_adjoint(
-                    _expression_view(node[].inputs[0], device),
-                    _expression_view(node[].inputs[1], device),
+                    _expression_view(node[].inputs[0]),
+                    _expression_view(node[].inputs[1]),
                     grad,
                     i,
                 )
@@ -877,13 +893,10 @@ def _plan_fusion(
 
 def _roots(
     outputs: List[DeferredTensor],
-) raises -> List[ArcPointer[_Expression]]:
+) -> List[ArcPointer[_Expression]]:
     var roots = List[ArcPointer[_Expression]](capacity=len(outputs))
-    if outputs:
-        ref device = outputs[0]._binding[].device
-        for output in outputs:
-            _check_device(device, output._binding[].device)
-            roots.append(output._binding[].current.copy())
+    for output in outputs:
+        roots.append(output._binding[].current.copy())
     return roots^
 
 
@@ -937,7 +950,7 @@ def inspect_schedule(
 def realize_all(
     outputs: List[DeferredTensor], *, fuse: Bool = True
 ) raises -> ScheduleStats:
-    """Realize outputs on one device, sharing their computed dependencies."""
+    """Realize outputs in dependency order across their recorded devices."""
     return _realize_all[False](outputs, fuse).schedule.copy()
 
 
@@ -946,7 +959,7 @@ def profile_realize(
 ) raises -> RealizationProfile:
     """Measure each pending dispatch with a host clock, synchronizing GPU work.
 
-    GPU counter snapshots cover the same realization and retain stream totals.
+    GPU counter snapshots show stream totals for the first output's GPU.
     """
     return _realize_all[True](outputs, fuse)
 
@@ -958,7 +971,7 @@ def _realize_all[
     var roots = _roots(outputs)
     if not roots:
         return report^
-    var device = outputs[0]._binding[].device.copy()
+    var device = outputs[0].device()
     var order = _expression_order[False](roots)
     var fusion = _plan_fusion(roots, order, fuse)
     comptime if profile:
@@ -976,6 +989,8 @@ def _realize_all[
             continue
         var start = 0
         comptime if profile:
+            if case .Some(gpu) = node.device:
+                gpu.synchronize()
             start = perf_counter_ns()
         var expressions = 1
         if key in fusion.chains:
@@ -985,10 +1000,10 @@ def _realize_all[
             report.schedule.fused_regions += 1
             report.schedule.fused_operations += expressions
         else:
-            node.value = node._execute(device)
+            node.value = node._execute()
         comptime if profile:
-            if case .Some(gpu) = device:
-                gpu._ctx[].synchronize()
+            if case .Some(gpu) = node.device:
+                gpu.synchronize()
             var elapsed = perf_counter_ns() - start
             var name = "fused_pointwise" if expressions > 1 else node.name()
             report.steps.append(ProfileStep(name^, expressions, elapsed))

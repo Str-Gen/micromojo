@@ -1,6 +1,7 @@
 from .optim import Adam, AdamW, LAMB, LARS, Muon, Optimizer, OptimizerGroup, SGD
 from .storage import GPU, GPUExecutionStats
 from .tensor import CustomKernel, Tensor
+from .sharding import ShardedTensor, all_reduce_sum
 from .deferred import (
     DeferredTensor,
     GraphNode,
