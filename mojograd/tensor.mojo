@@ -171,6 +171,10 @@ struct _Node:
         self.positions = []
         self.custom = None
 
+    def __deinit__(deinit self):
+        # Make destruction explicit for the recursively owned ArcPointer fields.
+        pass
+
     def accumulate(mut self, update: _Array) raises:
         if case .Some(grad) = self.grad:
             ref data = grad[].data

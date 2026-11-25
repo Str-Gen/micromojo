@@ -2,6 +2,37 @@
 
 A Mojo tensor library for FP32 training and opt-in deferred forward expressions on CPU and GPU. Its tensor expressions and optimizer semantics follow [tinygrad](https://docs.tinygrad.org/tensor/).
 
+## MNIST notebook
+
+[Train a digit classifier in Mojo](examples/mnist.ipynb) walks through the data, a forward pass, one bias gradient, minibatch training and held-out evaluation. It also runs SGD, Adam, AdamW, LARS, LAMB and a Muon/AdamW group on the same starting model and minibatch.
+
+Run these commands from the project root on Linux. Download the four MNIST IDX files once, or point `MNIST_DIR` at an existing extracted copy. [MNIST mirror](https://github.com/cvdfoundation/mnist)
+
+```bash
+export MNIST_DIR="${MNIST_DIR:-$HOME/.cache/mojograd/mnist}"
+(
+    set -e
+    mkdir -p "$MNIST_DIR"
+    cd "$MNIST_DIR"
+    for name in {train,t10k}-{images-idx3,labels-idx1}-ubyte; do
+        [ -s "$name" ] && continue
+        curl -fL --retry 3 "https://storage.googleapis.com/cvdf-datasets/mnist/$name.gz" -o "$name.gz"
+        gzip -dc "$name.gz" > "$name.tmp"
+        mv "$name.tmp" "$name"
+    done
+)
+```
+
+Start Jupyter in the same shell and select **Mojo (xmojo)**. The import path points the kernel at this checkout. On NVIDIA hosts xmojo also uses the assembler library from the locked Pixi environment when compiling the package's device code, even for this CPU example. [xmojo kernel](https://github.com/AnswerDotAI/xmojo)
+
+```bash
+pixi install --locked
+export MODULAR_MOJO_MAX_IMPORT_PATH="$PWD"
+export MODULAR_NVPTX_LIBRARY_PATH="$PWD/.pixi/envs/default/lib/libNVPTX.so"
+uv run --no-project --python 3.13 --with 'xmojo==0.0.2026111705.post1' --with jupyterlab \
+    jupyter lab examples/mnist.ipynb
+```
+
 ## Train a layer
 
 The example trains a two-output ReLU layer with Muon on the weight matrix and AdamW on the bias. Both backends use the same training loop. On GPU, tensor values, intermediate gradients, and optimizer state live in MAX device buffers. The host schedules operations and reads the loss at each reporting interval.

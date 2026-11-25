@@ -2,10 +2,10 @@
 
 from max.gpu import global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
+from max.gpu.host.info import get_gpu_target
 from std.math import ceildiv, sqrt
 from std.memory import ArcPointer
 from std.sys import has_accelerator, size_of
-from std.sys.info import CompilationTarget
 
 from .layout import _Layout, _layout_position
 from .pointwise import _float_unary, RECIPROCAL, LOG2, SIGMOID, TANH
@@ -58,7 +58,7 @@ struct GPUExecutionStats(Copyable):
 struct GPU(Copyable):
     """A shared execution stream on a process-visible GPU ordinal."""
 
-    var _ctx: ArcPointer[DeviceContext]
+    var _ctx: ArcPointer[type_of(DeviceContext())]
     var _stats: ArcPointer[GPUExecutionStats]
     var _ordinal: Int
 
@@ -131,8 +131,7 @@ struct _Buffer[dtype: DType](Copyable):
     # Metal cannot lower an FP64 kernel argument. Keep these CPU paths
     # available when the same binary also contains Metal kernels.
     comptime _gpu_supported = (
-        Self.dtype != DType.float64
-        or not CompilationTarget.default_accelerator().is_apple_gpu()
+        Self.dtype != DType.float64 or not get_gpu_target().is_apple_gpu()
     )
 
     var size: Int
