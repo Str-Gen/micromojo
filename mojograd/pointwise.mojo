@@ -7,6 +7,7 @@ from std.math import (
     exp2,
     floor,
     inf,
+    isfinite,
     isnan,
     log,
     log2,
@@ -15,7 +16,8 @@ from std.math import (
     tanh,
     trunc,
 )
-from std.sys import is_gpu, llvm_intrinsic
+from std.math.math import _rem_pio2, _sincos_kernel
+from std.sys import is_gpu, is_nvidia_gpu, llvm_intrinsic
 
 comptime RECIPROCAL = 14
 comptime SQRT = 15
@@ -48,7 +50,17 @@ def _float_unary[dtype: DType, //, op: Int](x: Scalar[dtype]) -> Scalar[dtype]:
         case == SIN:
             result = sin(value)
         case == COS:
-            result = cos(value)
+            comptime if is_nvidia_gpu() and work == DType.float32:
+                # The approximate CUDA cosine loses precision near its zeros.
+                if not isfinite(value):
+                    return cos(value).cast[dtype]()
+                var quadrant, hi, lo = _rem_pio2(value)
+                var s, c = _sincos_kernel(hi, lo)
+                result = -s if quadrant & 1 else c
+                if quadrant & 2:
+                    result = -result
+            else:
+                result = cos(value)
         case == EXP | == EXP2:
             comptime if is_gpu():
                 # GPU math has its own lowering. Preserve IEEE special values

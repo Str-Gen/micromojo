@@ -20,7 +20,7 @@ gpu	tensor_hashing	metadata	1	pass	-
 gpu	tensor_hashing	uint8	16	pass	-
 gpu	movement_chain	float32	14	pass	-
 gpu	movement_padding	float32	6	pass	-
-gpu	elementwise_backward	float32	4	fail	elementwise_backward.dx.values[3]: got 168.1046600341797, expected 168.10377502441406
+gpu	elementwise_backward	float32	4	pass	-
 gpu	axis_sum	float32	3	pass	-
 gpu	axis_sum	metadata	1	pass	-
 gpu	axis_reductions	float32	17	pass	-

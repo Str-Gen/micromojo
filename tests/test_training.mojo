@@ -111,6 +111,13 @@ def test_broadcast(factory: Factory) raises:
     assert_equal(b.grad(), [4112, 8224, 0])
 
 
+def test_tan_gradient(factory: Factory) raises:
+    # Near pi/2, the reciprocal square amplifies small cosine errors.
+    var x = factory.tensor([1.5], [], tracked=True)
+    x.tan().backward()
+    assert_almost_equal(x.grad()[0], Float32(199.8500445), rtol=1e-6, atol=0)
+
+
 def test_matmul(factory: Factory) raises:
     var x = factory.tensor([1, -2, 3, -2, 3, 1], [2, 3], tracked=True)
     var w = factory.tensor([1, 2, -1, 3, 1, -1], [3, 2], tracked=True)
@@ -294,6 +301,7 @@ def main() raises:
     test_storage_views(factory)
     test_empty_tensors(factory)
     test_movement_edges(factory)
+    test_tan_gradient(factory)
     test_matmul(factory)
     test_broadcast(factory)
     test_optimizer_edges(factory)

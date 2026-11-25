@@ -3,7 +3,7 @@
 The v0.25 gate remains open and the package stays at 0.1.0. At the end of
 session 25, the first pending verification was the physical NVIDIA baseline.
 A subsequent [headless RTX replay](../headless-gpu.md#single-device-replay)
-verified the baseline and checkpoint exchange and found one gradient mismatch. The
+verified all 71 named cases and checkpoint exchange after a CUDA cosine fix. The
 [behavior inventory](../tinygrad-inventory.tsv) contains 529 rows. A Mojo entry
 point and local test are both present for 340 rows. Another 189 need a complete
 mapping, and existing scoped mappings still need per-dtype and per-device
@@ -67,7 +67,9 @@ blocker. The `gfx942` named and dtype runners stopped at missing
 dtype, checkpoint and runtime probes all emitted Apple M4 AIR on Linux.
 Physical Metal execution and the device-side rejection checks remain open.
 
-Physical multi-device, checkpoint and runtime gates still need evidence.
+The subsequent RTX replay verified the single-device CUDA differential and checkpoint gates.
+Physical multi-device execution, the other accelerator checkpoint gates and physical
+runtime comparisons still need evidence.
 Cross-implementation training resume remains CPU-only. The scoped CPU
 results and accelerator builds leave the full inventory and release gates
 open.
