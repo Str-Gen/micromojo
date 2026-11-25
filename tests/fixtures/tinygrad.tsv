@@ -20,3 +20,6 @@ movement_chain.x	3,4	1,2,3,4,5,6,7,8,9,10,11,12
 movement_chain.weights	4,3	1,-2,3,4,5,-6,7,8,9,10,-11,12
 movement_padding.x	2,4	1,2,3,4,5,6,7,8
 movement_padding.weights	3,4	1,-2,3,4,5,-6,7,8,9,10,-11,12
+elementwise_backward.x	2,3	0.25,0.5,1,1.5,1.75,2
+elementwise_backward.y	2	0.75,1.25
+elementwise_backward.weights	3,2	1,-1,2,3,-2,1

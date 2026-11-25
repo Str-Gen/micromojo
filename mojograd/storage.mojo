@@ -7,6 +7,7 @@ from std.memory import ArcPointer
 from std.sys import has_accelerator
 
 from .layout import _Layout, _layout_position
+from .pointwise import _float_unary, RECIPROCAL, LOG2
 
 comptime ADD = 1
 comptime SUB = 2
@@ -290,7 +291,10 @@ def _evaluate[
     elif op == INV_NORM:
         return 1 / (sqrt(a[unsafe_offset=i]) + s)
     elif op == RELU:
-        return max(a[unsafe_offset=i], 0)
+        var x = a[unsafe_offset=i]
+        return x if x > 0 else 0
+    elif RECIPROCAL <= op <= LOG2:
+        return _float_unary[op](a[unsafe_offset=i])
     else:
         var x = a[unsafe_offset=i if n != 1 else 0]
         var y = b[unsafe_offset=i if k != 1 else 0]
@@ -497,6 +501,9 @@ struct _Array(Copyable):
             self.size(), b.size()
         )
         return self._run[op](b, size, self.size(), b.size(), s=s, t=t)
+
+    def unary[op: Int](self) raises -> Self:
+        return self.binary[op](self)
 
     def scale(self, value: Float32) raises -> Self:
         return self.binary[SCALE](self, value)

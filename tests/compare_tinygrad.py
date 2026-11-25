@@ -176,6 +176,18 @@ def stored_parameter(tensor):
             "same_handle": layer["weight"] is optimizer.params[0]}
 
 
+def elementwise_backward(tensor):
+    x, y, weights = (tensor(name) for name in ("x", "y", "weights"))
+    view = x[:, ::-1].permute(1, 0)
+    numerator = (view.sin() + view.cos() + view.exp() + view.exp2() + view.log() + view.log2()
+                 + view.sqrt() + view.tan() + view.rsqrt() + (-view).square())
+    output = numerator / y
+    loss = (output * weights).sum()
+    dx, dy = loss.gradient(x, y)
+    return {name: tensor_result(value) for name, value in
+            (("output", output), ("loss", loss), ("dx", dx), ("dy", dy))}
+
+
 def train_sgd(tensor):
     x, target, weight, bias = (tensor(name) for name in ("x", "target", "weight", "bias"))
     results = {}
@@ -215,6 +227,7 @@ REFERENCE_CASES = {
     "transposed_offset_view": transposed_offset_view,
     "movement_chain": movement_chain,
     "movement_padding": movement_padding,
+    "elementwise_backward": elementwise_backward,
     "stored_parameter": stored_parameter,
     "train_sgd": train_sgd,
     "train_muon_adamw": train_muon_adamw,
@@ -247,19 +260,29 @@ DTYPES = {name: getattr(dtypes, name) for name in (
 DTYPE_NAMES = {dtype: name for name, dtype in DTYPES.items()}
 
 
+def typed_tensor_result(tensor):
+    dtype = strong_dtype(tensor.dtype)
+    # Materialize concrete storage when tinygrad has a weak result or uses
+    # wider intermediates for FP16/BF16.
+    concrete = tensor.cast(dtype)
+    if concrete.device is None:
+        concrete = Tensor.empty(*concrete.shape, dtype=dtype, device="CPU").assign(concrete)
+    result = tensor_result(concrete.contiguous())
+    result["dtype"] = DTYPE_NAMES[dtype]
+    if dtypes.is_float(dtype):
+        result["values"] = [
+            value if math.isfinite(value) else
+            "nan" if math.isnan(value) else "inf" if value > 0 else "-inf"
+            for value in result["values"]
+        ]
+    return result
+
+
 def dtype_matrix():
     results = {}
 
     def emit(name, tensor):
-        dtype = strong_dtype(tensor.dtype)
-        # Compare the realized, concrete storage whenever tinygrad has a weak
-        # result or still has a wider intermediate for FP16/BF16.
-        concrete = tensor.cast(dtype)
-        if concrete.device is None:
-            concrete = Tensor.empty(*concrete.shape, dtype=dtype, device="CPU").assign(concrete)
-        result = tensor_result(concrete.contiguous())
-        result["dtype"] = DTYPE_NAMES[dtype]
-        results[name] = result
+        results[name] = typed_tensor_result(tensor)
 
     for name, dtype in DTYPES.items():
         is_bool = dtype == dtypes.bool
@@ -327,6 +350,86 @@ def dtype_matrix():
     }
 
 
+def elementwise():
+    results = {}
+
+    def emit(name, tensor):
+        results[name] = typed_tensor_result(tensor)
+
+    lhs = Tensor([[-128, -7, 7], [2, 5, -5]], dtype=dtypes.int8).realize()
+    a = lhs[:, ::-1].permute(1, 0)
+    b = Tensor([-1, 3], dtype=dtypes.int16).realize()
+    bits = Tensor([1, 0], dtype=dtypes.uint8).realize()
+    mask = Tensor([[True], [False], [True]]).realize()
+    empty = Tensor.empty(0, 1, 2, dtype=dtypes.int8)
+    for name, tensor in {
+        "true_div": a / b,
+        "floor_div": a // b,
+        "trunc_div": a.div(b, rounding_mode="trunc"),
+        "mod": a % b,
+        "fmod": a.fmod(b),
+        "overflow_div": lhs // Tensor(-1, dtype=dtypes.int8),
+        "unsigned_div": bits // Tensor(1, dtype=dtypes.uint8),
+        "and": a & bits, "or": a | bits, "xor": a ^ bits, "not": ~bits,
+        "lshift": a << bits, "rshift": a >> bits,
+        "int_pow": lhs.pow(Tensor(3, dtype=dtypes.int8)),
+        "uint_neg": -bits, "int_abs": lhs.abs(), "int_sqrt": bits.sqrt(),
+        "bool_not": -mask, "bool_and": mask & bits.cast(dtypes.bool),
+        "bool_or": mask | bits.cast(dtypes.bool), "bool_xor": mask ^ bits.cast(dtypes.bool),
+        "bool_sign": mask.sign(), "bool_div": mask / Tensor(True, dtype=dtypes.bool),
+        "where": mask.where(a, bits), "masked_fill": a.masked_fill(mask, b),
+        "eq": a == bits, "ne": a != bits,
+        "lt": a < b, "le": a <= b, "gt": a > b, "ge": a >= b,
+        "empty_select": mask.where(empty, bits), "empty_compare": empty < a,
+    }.items():
+        emit(name, tensor)
+
+    x = Tensor([-0.0, 0.0, -math.inf, math.inf, math.nan, -2.0, 2.0]).realize()
+    y = Tensor([0.0, -0.0, -math.inf, math.nan, 1.0, 2.0, math.nan]).realize()
+    for name, tensor in {
+        "input": x, "div": x / y, "mod": x % y, "fmod": x.fmod(y),
+        "max": x.maximum(y), "min": x.minimum(y), "eq": x == y, "lt": x < y,
+        "le": x <= y, "ge": x >= y, "invert_truth": x.logical_not(),
+        "bool_cast": x.cast(dtypes.bool), "pow": x.pow(y),
+        "only_negative_inf": x.isinf(detect_positive=False),
+        "neither_inf": x.isinf(detect_positive=False, detect_negative=False),
+    }.items():
+        emit("special_" + name, tensor)
+    for op in ("abs", "relu", "isfinite", "isnan", "isinf", "reciprocal", "sqrt", "rsqrt",
+               "sin", "cos", "tan", "exp", "exp2", "log", "log2", "sign", "sigmoid", "tanh"):
+        name = {"isfinite": "finite", "isnan": "nan", "isinf": "inf"}.get(op, op)
+        emit("special_" + name, getattr(x, op)())
+
+    fractions = Tensor([-3.5, -2.5, -0.5, -0.25, -0.0, 0.0, 0.25, 0.5, 2.5, 3.5, math.inf, math.nan]).realize()
+    for op in ("floor", "ceil", "trunc", "round"):
+        emit("rounding_" + ("even" if op == "round" else op), getattr(fractions, op)())
+    divisor = Tensor(2, dtype=dtypes.float32)
+    emit("rounding_floor_div", fractions // divisor)
+    emit("rounding_trunc_div", fractions.div(divisor, rounding_mode="trunc"))
+    half = Tensor([[0.125], [1.5]], dtype=dtypes.float16).realize()
+    bf = Tensor([0.5, 2, 4], dtype=dtypes.bfloat16).realize()
+    double = Tensor([0.25, 3, 9], dtype=dtypes.float64).realize()
+    emit("half_sin", half.sin())
+    emit("bf_exp", bf.exp())
+    emit("mixed_float", half / bf)
+    emit("float_pow", bf.pow(double))
+    emit("double_log", double.log())
+    exp2_limits = Tensor([-150.0, -149.0, -127.0, 126.0, 127.0, 128.0]).realize()
+    emit("exp2_limits", exp2_limits.exp2().bitcast(dtypes.uint32))
+
+    for name, error, message, expected, action in (
+        ("shape", IndexError, "shape mismatch", "incompatible_broadcast", lambda: (a < Tensor.zeros(3)).realize()),
+        ("mask", RuntimeError, "cond must be bool", "non_boolean_condition", lambda: lhs.where(lhs, lhs)),
+        ("bits", RuntimeError, "Ops.AND", "floating_bitwise", lambda: (x & x).realize()),
+        ("shift", RuntimeError, "shift operands must be int", "floating_shift", lambda: (x >> x).realize()),
+    ):
+        observation = expected_error(action, error)
+        if message not in observation["message"]:
+            raise AssertionError(f"unexpected error for {name}: {observation}")
+        results["invalid_" + name] = expected
+    return results
+
+
 def check_unsupported_dtypes():
     # Query native renderer support without initializing a GPU or requiring
     # either renderer to emulate FP8. The local typed API rejects FP8 itself.
@@ -356,17 +459,32 @@ def check_unsupported_dtypes():
         print(f"{label} PASS FP8 E4M3 native dtype restriction", flush=True)
 
 
+def check_elementwise_controls(actual, expected):
+    for field, index, wrong in (
+        ("special_input", 0, 0.0),
+        ("special_reciprocal", 0, "inf"),
+        ("special_nan", 4, False),
+        ("special_sqrt", 2, 0.0),
+    ):
+        changed = deepcopy(actual)
+        changed[field]["values"][index] = wrong
+        require_rejection(field, f"elementwise.{field}.values[{index}]",
+                          lambda: compare_case("elementwise", changed, expected, "CPU"))
+
+
 def check_dtype_matrix(backend):
     name = "dtype_matrix"
     output = subprocess.check_output(
         ["pixi", "run", "--locked", "mojo", "run", "-I", ".", "tests/run_dtype_matrix.mojo", backend],
         cwd=ROOT, text=True,
     )
-    actual = parse_mojo(output, (name,))[name]
-    expected = dtype_matrix()
-    compare_case(name, actual, expected, backend.upper())
-    print(f"{backend.upper()} PASS {name} ({len(expected)} observations)", flush=True)
+    actual = parse_mojo(output, (name, "elementwise"))
+    expected_elementwise = elementwise()
+    for case, expected in ((name, dtype_matrix()), ("elementwise", expected_elementwise)):
+        compare_case(case, actual[case], expected, backend.upper())
+        print(f"{backend.upper()} PASS {case} ({len(expected)} observations)", flush=True)
     if backend == "cpu":
+        check_elementwise_controls(actual["elementwise"], expected_elementwise)
         check_unsupported_dtypes()
 
 
@@ -425,6 +543,19 @@ def fp32_tolerance(case, field):
     # FP32 arithmetic and allow small differences in backend rounding.
     if case in STORAGE_CASES + MOVEMENT_CASES or case == "dtype_matrix":
         return 0, 0
+    if case == "elementwise":
+        if field in ("double_log", "float_pow"):
+            return 1e-12, 1e-12
+        # FP32 transcendental algorithms differ in range reduction and
+        # intermediate rounding. Exact cases (including binary fractions,
+        # rounding, and the chosen half/bfloat outputs) use zero tolerance.
+        if field in {"special_sqrt", "special_rsqrt", "special_sin", "special_cos", "special_tan",
+                     "special_exp", "special_exp2", "special_log", "special_log2",
+                     "special_sigmoid", "special_tanh", "true_div", "int_sqrt"}:
+            return 2e-6, 2e-7
+        return 0, 0
+    if case == "elementwise_backward":
+        return 5e-6, 5e-7
     if case == "train_sgd":
         return 1e-5, 1e-6
     if case == "train_muon_adamw":
@@ -448,6 +579,13 @@ def compare_tensor(case, field, actual, expected, device):
         raise Mismatch(f"{path}.values", f"expected {count} elements, got {values!r}")
     rel_tol, abs_tol = fp32_tolerance(case, field)
     for index, (value, reference) in enumerate(zip(values, references, strict=True)):
+        path_at_index = f"{path}.values[{index}]"
+        if case == "elementwise":
+            if isinstance(reference, str):
+                compare_exact(value, reference, path_at_index)
+                continue
+            if reference == 0 and value == 0 and math.copysign(1, value) != math.copysign(1, reference):
+                raise Mismatch(path_at_index, f"got {value!r}, expected {reference!r}")
         if (type(value) not in (int, float) or not math.isfinite(value)
                 or not math.isfinite(reference)
                 or not math.isclose(value, reference, rel_tol=rel_tol, abs_tol=abs_tol)):
@@ -497,7 +635,7 @@ def check_negative_controls(inputs, layer_actual, layer_expected):
 
 
 def check_backend(inputs, backend, *, include_open):
-    cases = BASELINE[backend] + STORAGE_CASES + MOVEMENT_CASES + (OPEN_CASES if include_open else ())
+    cases = BASELINE[backend] + STORAGE_CASES + MOVEMENT_CASES + ("elementwise_backward",) + (OPEN_CASES if include_open else ())
     actual = run_mojo(backend, cases)
     expected = {name: reference_case(inputs, name) for name in cases}
     failed = False
@@ -529,6 +667,7 @@ def main():
             if args.reference_cases:
                 results = {name: reference_case(inputs, name) for name in REFERENCE_CASES}
                 results["dtype_matrix"] = dtype_matrix()
+                results["elementwise"] = elementwise()
                 print(json.dumps(results, allow_nan=False, indent=2))
                 return 0
             failed = check_backend(inputs, "cpu", include_open=args.include_open)

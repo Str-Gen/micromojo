@@ -42,7 +42,7 @@ Each optimizer owns one parameter. Call `parameter()` in each forward pass to ge
 
 Construct CPU tensors with `Tensor(value)` or `Tensor(flat_values, shape)`. Construct GPU tensors with `Tensor.on_gpu(gpu, flat_values, shape)`. The scalar shape is `[]`. A zero dimension gives an empty tensor.
 
-Both backends support broadcasting for `+`, `-`, and `*`, rank-two matrix multiplication with `@` or `matmul()`, `relu()`, and whole-tensor `sum()` and `mean()`. Mark leaves with `requires_grad=True` and call `backward()` on a scalar loss.
+Both backends support broadcasting for `+`, `-`, `*`, and `/`, rank-two matrix multiplication with `@` or `matmul()`, `relu()`, and whole-tensor `sum()` and `mean()`. FP32 expressions can use `reciprocal()`, `sqrt()`, `rsqrt()`, `sin()`, `cos()`, `tan()`, `exp()`, `exp2()`, `log()`, and `log2()`. Mark leaves with `requires_grad=True` and call `backward()` on a scalar loss.
 
 Tensor copies share their graph node. The accessors `shape()`, `values()`, and `grad()` return independent lists. On GPU, `values()`, `grad()`, and `item()` synchronize and copy results to the host.
 
@@ -83,6 +83,24 @@ def main() raises:
 
 Use `add_scalar`, `sub_scalar`, and `mul_scalar` for weak scalar promotion. Results use concrete dtypes at each operation. `Tensor.as_typed()` exposes an untracked FP32 tensor with its layout. `Tensor.from_typed()` shares the allocation and layout with a new graph leaf. Typed arithmetic and casts on GPU storage stage through the host. See the inventory for verified coverage and open dtype behavior. [Behavior inventory](docs/tinygrad-inventory.md)
 
+## Pointwise operators on concrete dtypes
+
+Broadcast typed tensors with `/` for true division, `//` for floor division, and `%` for floor remainder. `trunc_div()` rounds toward zero, and `fmod()` follows the dividend’s sign for integer inputs. Use the comparison methods `eq`, `ne`, `lt`, `le`, `gt`, and `ge` to produce boolean tensors. A boolean tensor can select from two broadcastable branches with `where()`.
+
+```mojo
+from mojograd import TypedTensor
+
+def main() raises:
+    var values = TypedTensor[.int8]([-7, 5, 7, -5], [2, 2])
+    var divisors = TypedTensor[.int16]([3, -3], [2])
+    var quotient = values // divisors
+    var remainder = values % divisors
+    var keep = remainder.ne(TypedTensor[.int16].scalar(0))
+    print(keep.where(quotient, remainder).values())  # [-3, -2, 2, 1]
+```
+
+Integral tensors support bitwise and shift methods. Boolean tensors support `bitwise_and()`, `bitwise_or()`, `bitwise_xor()`, and `bitwise_not()`. Typed math includes the FP32 functions above, as well as rounding, powers, minimum and maximum, sigmoid, tanh, and floating-point classification.
+
 ## Verification
 
 The lockfile targets Linux x86-64 with Mojo 1.2.0 and MAX Core 26.7.0. GPU execution has been tested on an NVIDIA GeForce RTX 5090.
@@ -93,7 +111,7 @@ pixi run test-gpu
 uv run --script tests/compare_tinygrad.py --gpu
 ```
 
-The differential runner compares shared fixtures against tinygrad 0.14.0 on CPU. It checks the layer loss and gradients and the Muon and AdamW training checkpoints and final parameters on each requested Mojo backend. The CPU replay also covers SGD, storage views, movement and aliasing, and the concrete dtype matrix. It runs negative controls for axis, dtype, and gradients. Omit `--gpu` for a CPU-only comparison. The inventory documents fixture inputs, tolerances, and open cases. [Behavior inventory](docs/tinygrad-inventory.md)
+The differential runner compares shared fixtures against tinygrad 0.14.0 on CPU. It checks the layer loss and gradients and the Muon and AdamW training checkpoints and final parameters on each requested Mojo backend. The CPU replay also covers SGD, storage views, movement and aliasing, and the concrete dtype matrix. It also checks pointwise values and FP32 gradients through broadcasting and movement. Negative controls cover axis, dtype, gradients, signed zero, infinity, and NaN. Omit `--gpu` for a CPU-only comparison. The inventory documents fixture inputs, tolerances, and open cases. [Behavior inventory](docs/tinygrad-inventory.md)
 
 ## Roadmap
 

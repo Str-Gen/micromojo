@@ -215,6 +215,23 @@ DTYPE_BEHAVIORS = [
      "int8, int16, int32, uint32", "TypedTensor.arange",
      "positive and negative steps, opposite direction, int8 endpoints, out-of-range and zero step errors"),
 ]
+ELEMENTWISE_BEHAVIORS = [
+    ("elementwise_division", "Tensor.div", "backend/test_ops::TestOps.test_div_rounding_mode",
+     "bool, int8, int16, uint8, FP16/BF16, FP32", "TypedTensor.div; floor_div; trunc_div; mod; fmod",
+     "mixed dtypes, strided broadcast, signed quotient and remainder, int8 wraparound and floating special values"),
+    ("elementwise_bitwise", "Tensor.lshift", "backend/test_ops::TestOps.test_lshift_signed",
+     "bool, int8, int16, uint8, FP32 rejection", "TypedTensor.bitwise_and; bitwise_or; bitwise_xor; bitwise_not; lshift; rshift",
+     "mixed integral broadcasting, boolean truth tables, signed shifts and rejection of floating operands"),
+    ("elementwise_mask", "Tensor.where", "backend/test_ops::TestOps.test_where_permute",
+     "bool, int8, int16, uint8, FP32", "TypedTensor.eq; ne; lt; le; gt; ge; where; masked_fill",
+     "mixed and empty broadcast, comparisons with NaN, condition and shape errors"),
+    ("elementwise_classification", "Tensor.isfinite", "backend/test_ops::TestOps.test_isfinite",
+     "FP32", "TypedTensor.isnan; isinf; isfinite; logical_not",
+     "NaN truthiness, signed zero, infinity sign selection and finite classification"),
+    ("elementwise_math", "Tensor.exp2", "backend/test_ops::TestOps.test_exp2",
+     "bool, int8, uint8, FP16, BF16, FP32, FP64", "TypedTensor scalar math, min/max, sign, abs and rounding",
+     "selected mixed powers, transcendental functions, half-even rounding, NaN, infinities and signed zero"),
+]
 FIELDS = ("id", "kind", "milestone", "source", "upstream_test", "dtype_scope", "device_scope",
           "mojo", "local_test", "cpu", "rtx", "contract")
 
@@ -404,6 +421,15 @@ def inventory(upstream):
     for case, symbol, test, scope, mojo, contract in DTYPE_BEHAVIORS:
         yield (case, "behavior", 4, symbol, test_ids(upstream, test), scope, "CPU, RTX", mojo,
                "tests/run_dtype_matrix.mojo", "oracle-pass", "blocked", contract)
+
+    for case, symbol, test, scope, mojo, contract in ELEMENTWISE_BEHAVIORS:
+        yield (case, "behavior", 6, symbol, test_ids(upstream, test), scope, "CPU, RTX", mojo,
+               "tests/run_dtype_matrix.mojo:check_elementwise", "oracle-pass", "blocked", contract)
+
+    yield ("elementwise_backward", "behavior", 6, "Tensor.div",
+           test_ids(upstream, "backend/test_ops::TestOps.test_div"), "float32", "CPU, RTX",
+           "Tensor pointwise math and backward", "tests/run_fixtures.mojo:elementwise_backward",
+           "oracle-pass", "blocked", "transcendental and division gradients through a strided view and broadcast")
 
     yield ("dtype_fp8_native_restriction", "behavior", 4, "dtype.fp8e4m3", "-",
            "FP8 E4M3", "CPU, sm_120 PTX renderer", "TypedTensor",

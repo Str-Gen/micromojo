@@ -1,5 +1,8 @@
 """Eager, untracked tensors backed by typed storage."""
 
+from std.math import inf
+from std.sys import llvm_intrinsic
+
 from .dtype import _cast_value, _scalar_dtype, _supported, _width, promote_dtype
 from .storage import (
     ADD,
@@ -9,6 +12,22 @@ from .storage import (
     _Buffer,
     _broadcast_shape,
     _position,
+)
+
+from .pointwise import (
+    _float_unary,
+    RECIPROCAL,
+    SQRT,
+    SIN,
+    COS,
+    EXP,
+    EXP2,
+    LOG,
+    LOG2,
+    TRUNC,
+    FLOOR,
+    CEIL,
+    ROUND,
 )
 
 from .layout import (
@@ -37,22 +56,134 @@ def _broadcast_layout(layout: _Layout, shape: List[Int]) -> List[Int64]:
     return dims^
 
 
+comptime _AND = 4
+comptime _OR = 5
+comptime _XOR = 6
+comptime _SHL = 7
+comptime _SHR = 8
+comptime _MAX = 9
+comptime _DIV = 10
+comptime _FLOORDIV = 11
+comptime _TRUNCDIV = 12
+comptime _MOD = 13
+comptime _FMOD = 14
+comptime _POW = 15
+
+# Comparison tags are separate from arithmetic operation tags.
+comptime _LT = 16
+comptime _NE = 17
+
+
+def _float_dtype[dtype: DType]() -> DType:
+    return dtype if dtype.is_floating_point() else DType.float32
+
+
+def _rounded_dtype[dtype: DType]() -> DType:
+    return DType.float32 if dtype == DType.bool else dtype
+
+
 def _apply[
     dtype: DType, //, op: Int
-](a: Scalar[dtype], b: Scalar[dtype]) -> Scalar[dtype]:
-    comptime if dtype == DType.bool:
-        comptime if op == ADD:
-            return a | b
-        elif op == SUB:
-            return a | ~b
-        else:
-            return a & b
-    elif op == ADD:
-        return a + b
-    elif op == SUB:
-        return a - b
-    else:
-        return a * b
+](a: Scalar[dtype], b: Scalar[dtype]) raises -> Scalar[dtype]:
+    comptime match op:
+        case == ADD:
+            comptime if dtype == DType.bool:
+                return a | b
+            else:
+                return a + b
+        case == SUB:
+            comptime if dtype == DType.bool:
+                return a | ~b
+            else:
+                return a - b
+        case == MUL:
+            comptime if dtype == DType.bool:
+                return a & b
+            else:
+                return a * b
+        case == _MAX:
+            return b if a < b else a
+        case == _AND | == _OR | == _XOR:
+            comptime if dtype.is_floating_point():
+                raise Error(
+                    "bitwise operations require integer or bool operands"
+                )
+            elif op == _AND:
+                return a & b
+            elif op == _OR:
+                return a | b
+            else:
+                return a ^ b
+        case == _SHL | == _SHR:
+            comptime if not dtype.is_integral():
+                raise Error("shift requires integer operands")
+            else:
+                if b < 0 or b.cast[.uint64]() >= UInt64(8 * _width[dtype]()):
+                    raise Error("shift count is outside the element width")
+                return a << b if op == _SHL else a >> b
+        case == _DIV | == _FLOORDIV | == _TRUNCDIV | == _MOD | == _FMOD:
+            comptime if dtype.is_floating_point():
+                comptime work = _float_dtype[
+                    promote_dtype[dtype, DType.float32]()
+                ]()
+                var x = a.cast[work]()
+                var y = b.cast[work]()
+                var quotient = x * _float_unary[RECIPROCAL](y)
+                comptime if op == _FLOORDIV or op == _MOD:
+                    quotient = _float_unary[FLOOR](quotient)
+                elif op == _TRUNCDIV or op == _FMOD:
+                    quotient = _float_unary[TRUNC](quotient)
+                comptime if op == _MOD or op == _FMOD:
+                    return (x - quotient * y).cast[dtype]()
+                else:
+                    return quotient.cast[dtype]()
+            else:
+                if b == 0:
+                    raise Error("integer division by zero")
+                # Widened semantics for the one quotient that overflows a
+                # signed lane. Handle it before executing the division.
+                comptime if dtype.is_signed():
+                    if b == -1:
+                        return -a if op == _TRUNCDIV or op == _FLOORDIV else 0
+                comptime if op == _FLOORDIV:
+                    return a // b
+                var remainder = a % b
+                comptime if op == _MOD:
+                    return remainder
+                else:
+                    var adjust = False
+                    comptime if dtype.is_signed():
+                        adjust = remainder != 0 and ((a < 0) != (b < 0))
+                    comptime if op == _FMOD:
+                        return remainder - b if adjust else remainder
+                    else:
+                        return a // b + 1 if adjust else a // b
+        case == _POW:
+            comptime if dtype.is_floating_point():
+                comptime work = promote_dtype[dtype, DType.float32]()
+                comptime assert work.is_floating_point()
+                return llvm_intrinsic[
+                    "llvm.pow", Scalar[work], has_side_effect=False
+                ](a.cast[work](), b.cast[work]()).cast[dtype]()
+            else:
+                comptime if dtype == DType.bool:
+                    return a | ~b
+                else:
+                    if b < 0:
+                        raise Error(
+                            "negative exponent requires a floating-point base"
+                        )
+                    var result: Scalar[dtype] = 1
+                    var base = a
+                    var exponent = b.cast[.uint64]()
+                    while exponent != 0:
+                        if exponent & 1 != 0:
+                            result *= base
+                        exponent >>= 1
+                        base *= base
+                    return result
+        case _:
+            comptime assert False, "unknown binary operation"
 
 
 struct TypedTensor[element: DType = DType.float32](Copyable):
@@ -293,12 +424,23 @@ struct TypedTensor[element: DType = DType.float32](Copyable):
             )
 
     def _binary[
-        other: DType, //, op: Int
-    ](self, rhs: TypedTensor[other]) raises -> TypedTensor[
-        promote_dtype[Self.element, other]()
-    ]:
-        comptime result_dtype = promote_dtype[Self.element, other]()
+        other: DType,
+        //,
+        op: Int,
+        operand: DType = promote_dtype[Self.element, other](),
+        result_dtype: DType = DType.bool if op == _LT or op == _NE else operand,
+    ](
+        self, rhs: TypedTensor[other], *, reverse: Bool = False
+    ) raises -> TypedTensor[result_dtype]:
         self._buffer.check_device(rhs._buffer)
+        comptime if op == _AND or op == _OR or op == _XOR:
+            if operand.is_floating_point():
+                raise Error(
+                    "bitwise operations require integer or bool operands"
+                )
+        elif op == _SHL or op == _SHR:
+            if not operand.is_integral():
+                raise Error("shift requires integer operands")
         var shape = _broadcast_shape(self._layout.shape, rhs._layout.shape)
         var size = _size(shape)
         var result = List[Scalar[result_dtype]](capacity=size)
@@ -314,12 +456,21 @@ struct TypedTensor[element: DType = DType.float32](Copyable):
                 var b = right[
                     _position(i, right_dims.unsafe_ptr(), len(shape), 0)
                 ]
-                result.append(
-                    _apply[op](
-                        _cast_value[result_dtype](a),
-                        _cast_value[result_dtype](b),
+                var x = _cast_value[operand](a)
+                var y = _cast_value[operand](b)
+                comptime if op == _LT:
+                    result.append(
+                        Scalar[.bool]((y < x) if reverse else (x < y)).cast[
+                            result_dtype
+                        ]()
                     )
-                )
+                elif op == _NE:
+                    result.append(Scalar[.bool](x != y).cast[result_dtype]())
+                else:
+                    var value = _apply[op](y, x) if reverse else _apply[op](
+                        x, y
+                    )
+                    result.append(value.cast[result_dtype]())
         return TypedTensor[result_dtype](
             result^, shape^, device=self._buffer.device.copy()
         )
@@ -344,6 +495,354 @@ struct TypedTensor[element: DType = DType.float32](Copyable):
         promote_dtype[Self.element, other]()
     ]:
         return self._binary[MUL](rhs)
+
+    def div[
+        other: DType
+    ](self, rhs: TypedTensor[other]) raises -> TypedTensor[
+        _float_dtype[promote_dtype[Self.element, other]()]()
+    ]:
+        return self._binary[
+            _DIV, _float_dtype[promote_dtype[Self.element, other]()]()
+        ](rhs)
+
+    def floor_div[
+        other: DType
+    ](self, rhs: TypedTensor[other]) raises -> TypedTensor[
+        _rounded_dtype[promote_dtype[Self.element, other]()]()
+    ]:
+        return self._binary[
+            _FLOORDIV, _rounded_dtype[promote_dtype[Self.element, other]()]()
+        ](rhs)
+
+    def trunc_div[
+        other: DType
+    ](self, rhs: TypedTensor[other]) raises -> TypedTensor[
+        _rounded_dtype[promote_dtype[Self.element, other]()]()
+    ]:
+        return self._binary[
+            _TRUNCDIV, _rounded_dtype[promote_dtype[Self.element, other]()]()
+        ](rhs)
+
+    def mod[
+        other: DType
+    ](self, rhs: TypedTensor[other]) raises -> TypedTensor[
+        _rounded_dtype[promote_dtype[Self.element, other]()]()
+    ]:
+        return self._binary[
+            _MOD, _rounded_dtype[promote_dtype[Self.element, other]()]()
+        ](rhs)
+
+    def fmod[
+        other: DType
+    ](self, rhs: TypedTensor[other]) raises -> TypedTensor[
+        _rounded_dtype[promote_dtype[Self.element, other]()]()
+    ]:
+        return self._binary[
+            _FMOD, _rounded_dtype[promote_dtype[Self.element, other]()]()
+        ](rhs)
+
+    def pow[
+        other: DType
+    ](self, rhs: TypedTensor[other]) raises -> TypedTensor[
+        promote_dtype[Self.element, other]()
+    ]:
+        return self._binary[_POW](rhs)
+
+    def maximum[
+        other: DType
+    ](self, rhs: TypedTensor[other]) raises -> TypedTensor[
+        promote_dtype[Self.element, other]()
+    ]:
+        return self._binary[_MAX](rhs)
+
+    def bitwise_and[
+        other: DType
+    ](self, rhs: TypedTensor[other]) raises -> TypedTensor[
+        promote_dtype[Self.element, other]()
+    ]:
+        return self._binary[_AND](rhs)
+
+    def bitwise_or[
+        other: DType
+    ](self, rhs: TypedTensor[other]) raises -> TypedTensor[
+        promote_dtype[Self.element, other]()
+    ]:
+        return self._binary[_OR](rhs)
+
+    def bitwise_xor[
+        other: DType
+    ](self, rhs: TypedTensor[other]) raises -> TypedTensor[
+        promote_dtype[Self.element, other]()
+    ]:
+        return self._binary[_XOR](rhs)
+
+    def lshift[
+        other: DType
+    ](self, rhs: TypedTensor[other]) raises -> TypedTensor[
+        promote_dtype[Self.element, other]()
+    ]:
+        return self._binary[_SHL](rhs)
+
+    def rshift[
+        other: DType
+    ](self, rhs: TypedTensor[other]) raises -> TypedTensor[
+        promote_dtype[Self.element, other]()
+    ]:
+        return self._binary[_SHR](rhs)
+
+    def __truediv__[
+        other: DType
+    ](self, rhs: TypedTensor[other]) raises -> TypedTensor[
+        _float_dtype[promote_dtype[Self.element, other]()]()
+    ]:
+        return self.div(rhs)
+
+    def __floordiv__[
+        other: DType
+    ](self, rhs: TypedTensor[other]) raises -> TypedTensor[
+        _rounded_dtype[promote_dtype[Self.element, other]()]()
+    ]:
+        return self.floor_div(rhs)
+
+    def __mod__[
+        other: DType
+    ](self, rhs: TypedTensor[other]) raises -> TypedTensor[
+        _rounded_dtype[promote_dtype[Self.element, other]()]()
+    ]:
+        return self.mod(rhs)
+
+    def eq[
+        other: DType
+    ](self, rhs: TypedTensor[other]) raises -> TypedTensor[.bool]:
+        return self.ne(rhs).bitwise_not()
+
+    def ne[
+        other: DType
+    ](self, rhs: TypedTensor[other]) raises -> TypedTensor[.bool]:
+        return self._binary[_NE](rhs)
+
+    def lt[
+        other: DType
+    ](self, rhs: TypedTensor[other]) raises -> TypedTensor[.bool]:
+        return self._binary[_LT](rhs)
+
+    def gt[
+        other: DType
+    ](self, rhs: TypedTensor[other]) raises -> TypedTensor[.bool]:
+        return self._binary[_LT](rhs, reverse=True)
+
+    def le[
+        other: DType
+    ](self, rhs: TypedTensor[other]) raises -> TypedTensor[.bool]:
+        return self.gt(rhs).bitwise_not()
+
+    def ge[
+        other: DType
+    ](self, rhs: TypedTensor[other]) raises -> TypedTensor[.bool]:
+        return self.lt(rhs).bitwise_not()
+
+    def where[
+        yes: DType, no: DType
+    ](
+        self, when_true: TypedTensor[yes], when_false: TypedTensor[no]
+    ) raises -> TypedTensor[promote_dtype[yes, no]()]:
+        comptime result_dtype = promote_dtype[yes, no]()
+        comptime if Self.element != DType.bool:
+            raise Error("where condition must be bool")
+        else:
+            self._buffer.check_device(when_true._buffer)
+            self._buffer.check_device(when_false._buffer)
+            var shape = _broadcast_shape(
+                self._layout.shape,
+                _broadcast_shape(
+                    when_true._layout.shape, when_false._layout.shape
+                ),
+            )
+            var size = _size(shape)
+            var result = List[Scalar[result_dtype]](capacity=size)
+            if size > 0:
+                var flags = self.values()
+                var left = when_true.values()
+                var right = when_false.values()
+                var flag_dims = _broadcast_layout(self._layout, shape)
+                var left_dims = _broadcast_layout(when_true._layout, shape)
+                var right_dims = _broadcast_layout(when_false._layout, shape)
+                var rank = len(shape)
+                for i in range(size):
+                    if flags[_position(i, flag_dims.unsafe_ptr(), rank, 0)]:
+                        var index = _position(
+                            i, left_dims.unsafe_ptr(), rank, 0
+                        )
+                        result.append(_cast_value[result_dtype](left[index]))
+                    else:
+                        var index = _position(
+                            i, right_dims.unsafe_ptr(), rank, 0
+                        )
+                        result.append(_cast_value[result_dtype](right[index]))
+            return TypedTensor[result_dtype](
+                result^, shape^, device=self._buffer.device.copy()
+            )
+
+    def masked_fill[
+        mask: DType, value: DType
+    ](
+        self, condition: TypedTensor[mask], replacement: TypedTensor[value]
+    ) raises -> TypedTensor[promote_dtype[value, Self.element]()]:
+        return condition.where(replacement, self)
+
+    def bitwise_not(self) raises -> Self:
+        comptime if Self.element.is_floating_point():
+            raise Error("bitwise operations require integer or bool operands")
+        else:
+            return self._with_scalar[_XOR](
+                ~Scalar[Self.element](0), False
+            ).cast[Self.element]()
+
+    def logical_not(self) raises -> TypedTensor[.bool]:
+        return self.cast[.bool]().bitwise_not()
+
+    def __neg__(self) raises -> Self:
+        comptime if Self.element == DType.bool:
+            return self.bitwise_not()
+        else:
+            return self._with_scalar[MUL](
+                Scalar[Self.element](0) - 1, False
+            ).cast[Self.element]()
+
+    def square(self) raises -> Self:
+        return (self * self).cast[Self.element]()
+
+    def minimum[
+        other: DType
+    ](self, rhs: TypedTensor[other]) raises -> TypedTensor[
+        promote_dtype[other, Self.element]()
+    ]:
+        return rhs.lt(self).where(rhs, self)
+
+    def sign(self) raises -> Self:
+        var device = self._buffer.device.copy()
+        var zero = Self.scalar(0, device=device)
+        comptime if Self.element.is_signed():
+            var one = Self.scalar(1, device=device)
+            return (
+                self.ne(zero)
+                .where(self.lt(zero).where(-one, one), zero)
+                .cast[Self.element]()
+            )
+        else:
+            return self.ne(zero).cast[Self.element]()
+
+    def abs(self) raises -> Self:
+        return (self * self.sign()).cast[Self.element]()
+
+    def relu(self) raises -> Self:
+        var zero = Self.scalar(0, device=self._buffer.device.copy())
+        return self.gt(zero).where(self, zero).cast[Self.element]()
+
+    def isnan(self) raises -> TypedTensor[.bool]:
+        return self.ne(self)
+
+    def isinf(
+        self, *, detect_positive: Bool = True, detect_negative: Bool = True
+    ) raises -> TypedTensor[.bool]:
+        var device = self._buffer.device.copy()
+        comptime if Self.element.is_floating_point():
+            var positive = Self.scalar(inf[Self.element](), device=device)
+            var negative = -positive
+            var high = self.eq(positive) if detect_positive else TypedTensor[
+                .bool
+            ].zeros([], device=device)
+            var low = self.eq(negative) if detect_negative else TypedTensor[
+                .bool
+            ].zeros([], device=device)
+            # If both signs are disabled, preserve the input shape.
+            return high.bitwise_or(low).cast[.bool]().expand(self.shape())
+        else:
+            return TypedTensor[.bool].zeros(self.shape(), device=device)
+
+    def isfinite(self) raises -> TypedTensor[.bool]:
+        return self.isinf().bitwise_or(self.isnan()).cast[.bool]().bitwise_not()
+
+    def _unary_float[
+        op: Int, result_dtype: DType = _float_dtype[Self.element]()
+    ](self) raises -> TypedTensor[result_dtype]:
+        var values = self.values()
+        var result = List[Scalar[result_dtype]](capacity=len(values))
+        for value in values:
+            result.append(_float_unary[op](value.cast[result_dtype]()))
+        return TypedTensor[result_dtype](
+            result^, self.shape(), device=self._buffer.device.copy()
+        )
+
+    def reciprocal(self) raises -> TypedTensor[_float_dtype[Self.element]()]:
+        return self._unary_float[RECIPROCAL]()
+
+    def sqrt(self) raises -> TypedTensor[_float_dtype[Self.element]()]:
+        return self._unary_float[SQRT]()
+
+    def sin(self) raises -> TypedTensor[_float_dtype[Self.element]()]:
+        return self._unary_float[SIN]()
+
+    def cos(self) raises -> TypedTensor[_float_dtype[Self.element]()]:
+        return self._unary_float[COS]()
+
+    def exp(self) raises -> TypedTensor[_float_dtype[Self.element]()]:
+        return self._unary_float[EXP]()
+
+    def exp2(self) raises -> TypedTensor[_float_dtype[Self.element]()]:
+        return self._unary_float[EXP2]()
+
+    def log(self) raises -> TypedTensor[_float_dtype[Self.element]()]:
+        return self._unary_float[LOG]()
+
+    def log2(self) raises -> TypedTensor[_float_dtype[Self.element]()]:
+        return self._unary_float[LOG2]()
+
+    def round(self) raises -> TypedTensor[_float_dtype[Self.element]()]:
+        return self._unary_float[ROUND]()
+
+    def trunc(self) raises -> Self:
+        comptime if Self.element.is_floating_point():
+            return self._unary_float[TRUNC, Self.element]()
+        else:
+            return self.copy()
+
+    def floor(self) raises -> Self:
+        comptime if Self.element.is_floating_point():
+            return self._unary_float[FLOOR, Self.element]()
+        else:
+            return self.copy()
+
+    def ceil(self) raises -> Self:
+        comptime if Self.element.is_floating_point():
+            return self._unary_float[CEIL, Self.element]()
+        else:
+            return self.copy()
+
+    def rsqrt(self) raises -> TypedTensor[_float_dtype[Self.element]()]:
+        return self.sqrt().reciprocal().cast[_float_dtype[Self.element]()]()
+
+    def tan(self) raises -> TypedTensor[_float_dtype[Self.element]()]:
+        return (self.sin() / self.cos()).cast[_float_dtype[Self.element]()]()
+
+    def sigmoid(self) raises -> TypedTensor[_float_dtype[Self.element]()]:
+        var x = self.cast[_float_dtype[Self.element]()]()
+        return (
+            (-x)
+            .exp()
+            .add_scalar(Float32(1))
+            .reciprocal()
+            .cast[_float_dtype[Self.element]()]()
+        )
+
+    def tanh(self) raises -> TypedTensor[_float_dtype[Self.element]()]:
+        return (
+            self.mul_scalar(Float32(2))
+            .sigmoid()
+            .mul_scalar(Float32(2))
+            .sub_scalar(Float32(1))
+            .cast[_float_dtype[Self.element]()]()
+        )
 
     def _with_scalar[
         src: DType, //, op: Int

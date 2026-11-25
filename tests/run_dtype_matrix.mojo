@@ -1,8 +1,9 @@
-"""Emit native observations for the tinygrad dtype matrix."""
+"""Emit dtype and pointwise observations for the tinygrad oracle."""
 
+from std.math import inf, isnan, nan
 from std.sys import argv, size_of
 from std.testing import assert_equal, assert_raises
-from mojograd import GPU, Tensor, TypedTensor, promote_dtype
+from mojograd import GPU, Slice, Tensor, TypedTensor, promote_dtype
 
 comptime _DTYPES = (
     DType.bool,
@@ -21,18 +22,33 @@ comptime _DTYPES = (
 )
 
 
-def emit[dtype: DType](name: String, tensor: TypedTensor[dtype]) raises:
+def emit[
+    dtype: DType
+](
+    name: String,
+    tensor: TypedTensor[dtype],
+    *,
+    case_name: String = "dtype_matrix",
+) raises:
     var values = List[String]()
     for value in tensor.values():
         comptime if dtype == DType.bool:
             values.append("true" if Bool(value) else "false")
         elif dtype.is_floating_point():
-            values.append(String(value.cast[DType.float64]()))
+            var number = value.cast[.float64]()
+            if isnan(number):
+                values.append('"nan"')
+            elif number == inf[.float64]():
+                values.append('"inf"')
+            elif number == -inf[.float64]():
+                values.append('"-inf"')
+            else:
+                values.append(String(number))
         else:
             values.append(String(value))
     var device = "GPU" if tensor.is_gpu() else "CPU"
     print(
-        t'dtype_matrix.{name}\t{{"shape": {tensor.shape()}, "dtype":'
+        t'{case_name}.{name}\t{{"shape": {tensor.shape()}, "dtype":'
         t' "{tensor.dtype()}", "device": "{device}", "values":'
         t' [{",".join(values)}]}}'
     )
@@ -209,6 +225,171 @@ def check_boundaries(device: Optional[GPU]) raises:
             _ = signed + TypedTensor[.uint8].ones([4])
 
 
+def elementwise[dtype: DType](name: String, value: TypedTensor[dtype]) raises:
+    emit(name, value, case_name="elementwise")
+
+
+def check_elementwise(device: Optional[GPU]) raises:
+    var lhs = TypedTensor[.int8]([-128, -7, 7, 2, 5, -5], [2, 3], device=device)
+    var a = lhs.slice([Slice(), Slice(step=-1)]).permute([1, 0])
+    var b = TypedTensor[.int16]([-1, 3], [2], device=device)
+    var bits = TypedTensor[.uint8]([1, 0], [2], device=device)
+    var mask = TypedTensor[.bool]([True, False, True], [3, 1], device=device)
+    elementwise("true_div", a / b)
+    elementwise("floor_div", a // b)
+    elementwise("trunc_div", a.trunc_div(b))
+    elementwise("mod", a % b)
+    elementwise("fmod", a.fmod(b))
+    elementwise(
+        "overflow_div", lhs // TypedTensor[.int8].scalar(-1, device=device)
+    )
+    elementwise(
+        "unsigned_div", bits // TypedTensor[.uint8].scalar(1, device=device)
+    )
+    elementwise("and", a.bitwise_and(bits))
+    elementwise("or", a.bitwise_or(bits))
+    elementwise("xor", a.bitwise_xor(bits))
+    elementwise("not", bits.bitwise_not())
+    elementwise("lshift", a.lshift(bits))
+    elementwise("rshift", a.rshift(bits))
+    elementwise("int_pow", lhs.pow(TypedTensor[.int8].scalar(3, device=device)))
+    elementwise("uint_neg", -bits)
+    elementwise("int_abs", lhs.abs())
+    elementwise("int_sqrt", bits.sqrt())
+    elementwise("bool_not", -mask)
+    elementwise("bool_and", mask.bitwise_and(bits.cast[.bool]()))
+    elementwise("bool_or", mask.bitwise_or(bits.cast[.bool]()))
+    elementwise("bool_xor", mask.bitwise_xor(bits.cast[.bool]()))
+    elementwise("bool_sign", mask.sign())
+    elementwise(
+        "bool_div", mask / TypedTensor[.bool].scalar(True, device=device)
+    )
+    elementwise("where", mask.where(a, bits))
+    elementwise("masked_fill", a.masked_fill(mask, b))
+    elementwise("eq", a.eq(bits))
+    elementwise("ne", a.ne(bits))
+    elementwise("lt", a.lt(b))
+    elementwise("le", a.le(b))
+    elementwise("gt", a.gt(b))
+    elementwise("ge", a.ge(b))
+    var empty = TypedTensor[.int8].zeros([0, 1, 2], device=device)
+    elementwise("empty_select", mask.where(empty, bits))
+    elementwise("empty_compare", empty.lt(a))
+
+    var infinity = inf[.float32]()
+    var not_a_number = nan[.float32]()
+    var x = TypedTensor[.float32](
+        [-0.0, 0.0, -infinity, infinity, not_a_number, -2.0, 2.0],
+        [7],
+        device=device,
+    )
+    var y = TypedTensor[.float32](
+        [0.0, -0.0, -infinity, not_a_number, 1.0, 2.0, not_a_number],
+        [7],
+        device=device,
+    )
+    elementwise("special_input", x)
+    elementwise("special_div", x / y)
+    elementwise("special_mod", x % y)
+    elementwise("special_fmod", x.fmod(y))
+    elementwise("special_max", x.maximum(y))
+    elementwise("special_min", x.minimum(y))
+    elementwise("special_eq", x.eq(y))
+    elementwise("special_lt", x.lt(y))
+    elementwise("special_le", x.le(y))
+    elementwise("special_ge", x.ge(y))
+    elementwise("special_abs", x.abs())
+    elementwise("special_relu", x.relu())
+    elementwise("special_invert_truth", x.logical_not())
+    elementwise("special_bool_cast", x.cast[.bool]())
+    elementwise("special_pow", x.pow(y))
+    elementwise("special_finite", x.isfinite())
+    elementwise("special_nan", x.isnan())
+    elementwise("special_inf", x.isinf())
+    elementwise("special_only_negative_inf", x.isinf(detect_positive=False))
+    elementwise(
+        "special_neither_inf",
+        x.isinf(detect_positive=False, detect_negative=False),
+    )
+    elementwise("special_reciprocal", x.reciprocal())
+    elementwise("special_sqrt", x.sqrt())
+    elementwise("special_rsqrt", x.rsqrt())
+    elementwise("special_sin", x.sin())
+    elementwise("special_cos", x.cos())
+    elementwise("special_tan", x.tan())
+    elementwise("special_exp", x.exp())
+    elementwise("special_exp2", x.exp2())
+    elementwise("special_log", x.log())
+    elementwise("special_log2", x.log2())
+    elementwise("special_sign", x.sign())
+    elementwise("special_sigmoid", x.sigmoid())
+    elementwise("special_tanh", x.tanh())
+
+    var fractions = TypedTensor[.float32](
+        [
+            -3.5,
+            -2.5,
+            -0.5,
+            -0.25,
+            -0.0,
+            0.0,
+            0.25,
+            0.5,
+            2.5,
+            3.5,
+            infinity,
+            not_a_number,
+        ],
+        [12],
+        device=device,
+    )
+    elementwise("rounding_floor", fractions.floor())
+    elementwise("rounding_ceil", fractions.ceil())
+    elementwise("rounding_trunc", fractions.trunc())
+    elementwise("rounding_even", fractions.round())
+    elementwise(
+        "rounding_floor_div",
+        fractions // TypedTensor[.float32].scalar(2, device=device),
+    )
+    elementwise(
+        "rounding_trunc_div",
+        fractions.trunc_div(TypedTensor[.float32].scalar(2, device=device)),
+    )
+    var half = TypedTensor[.float16]([0.125, 1.5], [2, 1], device=device)
+    var bf = TypedTensor[.bfloat16]([0.5, 2, 4], [3], device=device)
+    var double = TypedTensor[.float64]([0.25, 3, 9], [3], device=device)
+    elementwise("half_sin", half.sin())
+    elementwise("bf_exp", bf.exp())
+    elementwise("mixed_float", half / bf)
+    elementwise("float_pow", bf.pow(double))
+    elementwise("double_log", double.log())
+    var exp2_limits = TypedTensor[.float32](
+        [-150, -149, -127, 126, 127, 128], [6], device=device
+    )
+    elementwise("exp2_limits", exp2_limits.exp2().bitcast[.uint32]())
+
+    with assert_raises(contains="incompatible broadcast"):
+        _ = a.lt(TypedTensor[.int16].zeros([3], device=device))
+    print('elementwise.invalid_shape\t"incompatible_broadcast"')
+    with assert_raises(contains="condition must be bool"):
+        _ = lhs.where(lhs, lhs)
+    print('elementwise.invalid_mask\t"non_boolean_condition"')
+    with assert_raises(contains="bitwise operations require"):
+        _ = x.bitwise_and(x)
+    print('elementwise.invalid_bits\t"floating_bitwise"')
+    with assert_raises(contains="shift requires"):
+        _ = x.rshift(x)
+    print('elementwise.invalid_shift\t"floating_shift"')
+    with assert_raises(contains="integer division by zero"):
+        _ = lhs.trunc_div(TypedTensor[.int8].scalar(0, device=device))
+    with assert_raises(contains="outside the element width"):
+        _ = lhs.rshift(TypedTensor[.int8].scalar(-1, device=device))
+    with assert_raises(contains="outside the element width"):
+        _ = lhs.lshift(TypedTensor[.int8].scalar(8, device=device))
+    with assert_raises(contains="negative exponent"):
+        _ = lhs.pow(TypedTensor[.int8].scalar(-1, device=device))
+
+
 def main() raises:
     var args = argv()
     var device: Optional[GPU] = None
@@ -225,3 +406,4 @@ def main() raises:
         comptime dtype = _DTYPES[index]
         check_dtype[dtype](device)
     check_boundaries(device)
+    check_elementwise(device)

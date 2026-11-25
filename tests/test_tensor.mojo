@@ -1,3 +1,4 @@
+from std.math import inf, nan
 from std.testing import assert_almost_equal, assert_equal, assert_raises
 from mojograd import Tensor
 
@@ -66,6 +67,21 @@ def test_graph_lifetime() raises:
     assert_equal(zero.grad()[0], Float32(0))
 
 
+def test_relu_special_values() raises:
+    var x = Tensor([-0.0, nan[.float32](), inf[.float32]()], [3])
+    var output = x.relu().as_typed().bitcast[.uint32]()
+    assert_equal(output.values(), [0, 0, 0x7F800000])
+
+
+def test_saved_unary_input() raises:
+    var storage = Tensor(2).as_typed()
+    var x = Tensor.from_typed(storage, requires_grad=True)
+    var output = x.log() + x.sqrt() + x.reciprocal()
+    storage.set_element(0, 4)
+    output.backward()
+    assert_almost_equal(x.grad()[0], Float32(0.6035534), atol=1e-6)
+
+
 def test_errors() raises:
     with assert_raises(contains="data length"):
         _ = Tensor([1, 2], [1])
@@ -94,5 +110,7 @@ def main() raises:
     test_layer()
     test_broadcast()
     test_graph_lifetime()
+    test_relu_special_values()
+    test_saved_unary_input()
     test_errors()
     print("All tensor tests passed.")

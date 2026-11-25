@@ -246,6 +246,32 @@ def movement_padding(fixture: Fixture) raises:
     fixture.emit("constant_after_base_write", views[2])
 
 
+def elementwise_backward(fixture: Fixture) raises:
+    var x = fixture.tensor("x", tracked=True)
+    var y = fixture.tensor("y", tracked=True)
+    var weights = fixture.tensor("weights")
+    var view = x.slice([Slice(), Slice(step=-1)]).permute([1, 0])
+    var numerator = (
+        view.sin()
+        + view.cos()
+        + view.exp()
+        + view.exp2()
+        + view.log()
+        + view.log2()
+        + view.sqrt()
+        + view.tan()
+        + view.rsqrt()
+        + (-view).square()
+    )
+    var output = numerator / y
+    var loss = (output * weights).sum()
+    loss.backward()
+    fixture.emit("output", output)
+    fixture.emit("loss", loss)
+    fixture.emit_gradient("dx", x)
+    fixture.emit_gradient("dy", y)
+
+
 def stored_parameter(fixture: Fixture) raises:
     var stored = fixture.tensor("weight", tracked=True)
     var optimizer = AdamW(stored, lr=0.02)
@@ -297,6 +323,8 @@ def main() raises:
                 movement_chain(fixture)
             case "movement_padding":
                 movement_padding(fixture)
+            case "elementwise_backward":
+                elementwise_backward(fixture)
             case "stored_parameter":
                 stored_parameter(fixture)
             case _:

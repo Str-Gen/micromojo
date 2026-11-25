@@ -29,6 +29,7 @@ from .layout import (
     _pad,
 )
 from .typed_tensor import TypedTensor
+from .pointwise import RECIPROCAL, SQRT, SIN, COS, EXP, EXP2, LOG, LOG2
 
 
 comptime _LEAF = 0
@@ -233,6 +234,64 @@ struct Tensor(Copyable):
 
     def __mul__(self, other: Self) raises -> Self:
         return self._binary[MUL](other)
+
+    def __truediv__(self, other: Self) raises -> Self:
+        self._node[].data.check_device(other._node[].data)
+        return self * other.reciprocal()
+
+    def __neg__(self) raises -> Self:
+        var negative_one = self._node[].data.filled(1, -1)
+        return self * Self(negative_one^, [], False)
+
+    def square(self) raises -> Self:
+        return self * self
+
+    def _unary[op: Int](self) raises -> Self:
+        ref node = self._node[]
+        var input = node.dense()
+        var data = input.unary[op]()
+        var result = self._result(
+            data^,
+            _Layout(self.shape(), node.layout.size),
+            op,
+            [self._node.copy()],
+        )
+        if result._node[].tracked:
+            comptime if op == SIN or op == COS or op == LOG or op == LOG2:
+                result._node[].saved = [input.saved_from(node.data)]
+            else:
+                result._node[].saved = [result._node[].data.copy()]
+        return result^
+
+    def reciprocal(self) raises -> Self:
+        return self._unary[RECIPROCAL]()
+
+    def sqrt(self) raises -> Self:
+        return self._unary[SQRT]()
+
+    def sin(self) raises -> Self:
+        return self._unary[SIN]()
+
+    def cos(self) raises -> Self:
+        return self._unary[COS]()
+
+    def exp(self) raises -> Self:
+        return self._unary[EXP]()
+
+    def exp2(self) raises -> Self:
+        return self._unary[EXP2]()
+
+    def log(self) raises -> Self:
+        return self._unary[LOG]()
+
+    def log2(self) raises -> Self:
+        return self._unary[LOG2]()
+
+    def rsqrt(self) raises -> Self:
+        return self.sqrt().reciprocal()
+
+    def tan(self) raises -> Self:
+        return self.sin() / self.cos()
 
     def matmul(self, other: Self) raises -> Self:
         ref a = self._node[]
@@ -453,6 +512,27 @@ def _propagate(node: _Node) raises:
         )
     elif node.op == RELU:
         a.accumulate(grad.binary[RELU_BACK](node.saved[0]))
+    elif RECIPROCAL <= node.op <= LOG2:
+        ref saved = node.saved[0]
+        var derivative: _Array
+        match node.op:
+            case == RECIPROCAL:
+                derivative = saved.binary[MUL](saved).scale(-1)
+            case == SQRT:
+                derivative = saved.unary[RECIPROCAL]().scale(0.5)
+            case == SIN:
+                derivative = saved.unary[COS]()
+            case == COS:
+                derivative = saved.unary[SIN]().scale(-1)
+            case == LOG:
+                derivative = saved.unary[RECIPROCAL]()
+            case == LOG2:
+                derivative = saved.unary[RECIPROCAL]().scale(1.4426950408889634)
+            case == EXP2:
+                derivative = saved.scale(0.6931471805599453)
+            case _:
+                derivative = saved.copy()
+        a.accumulate(grad.binary[MUL](derivative))
     elif node.op == _MOVE:
         if case .Some(inverse) = node.inverse:
             a.accumulate(grad.dense(inverse))

@@ -81,7 +81,10 @@ def _scalar_dtype[tensor: DType, scalar: DType]() -> DType:
 def _cast_value[
     src: DType, //, to: DType
 ](value: Scalar[src]) raises -> Scalar[to]:
-    comptime if src.is_floating_point() and to.is_integral():
+    comptime if src.is_floating_point() and to == DType.bool:
+        # Unordered values are truthy in tinygrad's float-to-bool cast.
+        return Scalar[.bool](value != 0).cast[to]()
+    elif src.is_floating_point() and to.is_integral():
         # Float-to-integer instructions require a representable result.
         # Take an intermediate integer before narrowing to preserve low bits.
         var number = value.cast[DType.float64]()
