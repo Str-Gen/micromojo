@@ -44,3 +44,11 @@ At **0.2**, create one tracked row per upstream behavior with its source symbol 
 For each case, compare shape, dtype, placement, values, errors and side effects as applicable. Check gradients for differentiable inputs and state across multiple optimizer steps. Require exact results for discrete behavior. Record justified floating-point tolerances per dtype and operation before evaluating results. For numerically non-unique outputs, compare the defining invariant. Re-run affected rows when storage, autograd or scheduling changes.
 
 **Full parity requires every applicable row to pass on its target.** A Python spelling can map to an idiomatic Mojo equivalent if a test demonstrates the same behavior. An upstream device restriction needs a source and a matching behavior check. Missing hardware, an unsupported port or an unrun test stays open. If only CPU and NVIDIA pass at release-candidate time, publish that narrower result and keep the full-parity milestone open. Track speed, memory and compile cost alongside correctness so users can judge practical performance on their workloads.
+
+## Running the 25 headless sessions
+
+Run `python3 scripts/roadmap_sessions.py` from a clean repository. Sessions 1 and 2 split the v0.2 inventory and fixture runner. Sessions 3 through 25 target their corresponding milestone and carry open dependencies forward. Each session runs GPT-6.2 Sol with medium reasoning and Fast service. Its final commit records verification and remaining work.
+
+The runner waits for Codex to exit successfully, then verifies the branch, clean working tree, new committed changes, and the final session trailer. Silence during a build or test keeps the current slot active. On a failed handoff it can resume the same Codex thread. Re-running the command continues from the saved slot. A finished batch stays finished.
+
+The Git directory's `roadmap-sessions/` folder holds `state.json` with accepted commit ranges and thread IDs, plus numbered event and error logs. Inspect `git log --format='%h %s %(trailers:key=Roadmap-Session,valueonly)'` for the committed handoffs.
