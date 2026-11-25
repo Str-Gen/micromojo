@@ -124,6 +124,28 @@ def main() raises:
 
 Use `add_scalar`, `sub_scalar`, and `mul_scalar` for weak scalar promotion. Results use concrete dtypes at each operation. `Tensor.as_typed()` exposes an untracked FP32 tensor with its layout. `Tensor.from_typed()` shares the allocation and layout with a new graph leaf. Typed arithmetic and casts on GPU storage stage through the host. See the inventory for verified coverage and open dtype behavior. [Behavior inventory](docs/tinygrad-inventory.md)
 
+## Seeded sampling and dropout
+
+`RNG` owns the seed and the counters for CPU and the default GPU. Pass the same instance to each operation that should advance the same stream. `manual_seed` resets the counters and device registration order. `rand` and `randn` return concrete typed tensors and default to FP32. Use `Tensor.from_typed` to make an initialized parameter a tracked FP32 leaf.
+
+```mojo
+from mojograd import RNG, Tensor
+
+def main() raises:
+    var rng = RNG(42)
+    var weight = Tensor.from_typed(
+        rng.glorot_uniform([3, 2]), requires_grad=True
+    )
+    var x = Tensor([1, 2, 3], [1, 3])
+    var activations = x @ weight
+    var training = activations.dropout(rng, 0.25, training=True)
+    training.sum().backward()
+    var evaluation = activations.dropout(rng)
+    print(evaluation.values())
+```
+
+Eval and the probability endpoints consume no random words. Training dropout saves the forward mask for backward. FP32 initializer helpers include uniform, normal, scaled uniform, Glorot uniform, and Kaiming uniform and normal. `randint`, `randperm`, and `multinomial` return INT32. Multinomial accepts rank-one or rank-two FP32 weights and uses the RNG's default device for replacement draws before returning indices on the weights' device. Random generation runs on the host and uploads results to GPU storage when requested.
+
 ## Pointwise operators on concrete dtypes
 
 Broadcast typed tensors with `/` for true division, `//` for floor division, and `%` for floor remainder. `trunc_div()` rounds toward zero, and `fmod()` follows the dividend’s sign for integer inputs. Use the comparison methods `eq`, `ne`, `lt`, `le`, `gt`, and `ge` to produce boolean tensors. A boolean tensor can select from two broadcastable branches with `where()`.
@@ -152,7 +174,7 @@ pixi run test-gpu
 uv run --script tests/compare_tinygrad.py --gpu
 ```
 
-The differential runner compares shared fixtures against tinygrad 0.14.0 on CPU. It checks the layer loss and gradients and the Muon and AdamW training checkpoints and final parameters on each requested Mojo backend. The CPU replay also covers SGD, storage views, movement and aliasing, and the concrete dtype matrix. It also checks pointwise values, axis reductions, scans, ordering, indexed reads and writes, FP32 gradients through broadcasting and movement, vector and batched products, einsum, and QR and SVD invariants. Negative controls cover axis, tie order, dtype, gradients, signed zero, infinity, and NaN. Omit `--gpu` for a CPU-only comparison. The inventory documents fixture inputs, tolerances, and open cases. [Behavior inventory](docs/tinygrad-inventory.md)
+The differential runner compares shared fixtures against tinygrad 0.14.0 on CPU. It checks the layer loss and gradients and the Muon and AdamW training checkpoints and final parameters on each requested Mojo backend. The CPU replay also covers SGD, storage views, movement and aliasing, and the concrete dtype matrix. It also checks pointwise values, axis reductions, scans, ordering, indexed reads and writes, FP32 gradients through broadcasting and movement, vector and batched products, einsum, QR and SVD invariants, seeded sampling and initialization, and dropout in train and eval modes. Negative controls cover axis, tie order, dtype, gradients, signed zero, infinity, NaN, RNG advancement, and distribution bias. Omit `--gpu` for a CPU-only comparison. The inventory documents fixture inputs, tolerances, and open cases. [Behavior inventory](docs/tinygrad-inventory.md)
 
 ## Roadmap
 

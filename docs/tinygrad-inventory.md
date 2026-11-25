@@ -1,6 +1,6 @@
 # tinygrad 0.14.0 behavior inventory
 
-The [tracked report](tinygrad-inventory.tsv) has 468 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 77 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 52 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
+The [tracked report](tinygrad-inventory.tsv) has 473 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 77 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 57 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
 
 ## Reproduce
 
@@ -21,7 +21,7 @@ Use `--write` after editing the inventory rules. Omit both flags to emit TSV on 
 ## Read the report
 
 - `milestone` is the first release responsible for the surface or behavior. Each invariant with different dtype or device requirements should get its own behavior row as it is specified. The report already splits empty reshape from general reshape and axis sum from whole-tensor sum.
-- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 285 rows, including 278 with exact test IDs.
+- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 298 rows, including 291 with exact test IDs.
 - `dtype_scope` and `device_scope` describe scope at the granularity currently known. For runtime and Tensor surface rows, the per-renderer and per-operation entries need expansion. Upstream dynamically filters dtypes by renderer, architecture, and emulation flags. For example, WebGPU has a restricted WGSL dtype set, and the native NV runtime provides the HEVC execution path. CUDA and NV have separate upstream runtime rows even though they can target the same hardware. [Base renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/__init__.py#L82) · [WGSL renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/wgsl.py#L114) · [NV allocator](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/runtime/ops_nv.py#L349)
 - `mojo` records an existing entry point where one is known. `local_test` identifies native or oracle coverage. `open` means evidence or behavior is incomplete, `unrun` means there is no run for that backend, and `blocked` means GPU verification was attempted and stopped at device initialization. `native-pass` means the named Mojo assertion passed. `oracle-pass` means the differential comparison against the CPU oracle passed within its tolerances. `compile-pass` means the expected compiler outcome was observed without a runtime assertion. These statuses apply to the scoped local behavior only.
 
@@ -167,3 +167,18 @@ The named GPU runner and the MAX comparison benchmark compile for `sm_120`. NVML
 Discrete observations and the integer-valued derivatives compare exactly. The product derivatives allow relative tolerance `2e-6` and absolute tolerance `2e-7` for reciprocal rounding. The tied training case allows `2e-6` relative tolerance and `2e-6` absolute tolerance for values and losses, with `1e-5` absolute tolerance for gradients that combine rounded terms. The oracle materializes deviceless constant gradients on the target's device for comparison. Native assertions also exercise writes through a strided tracked leaf and first and second derivatives after writes to unary outputs through detached aliases.
 
 The named runner builds for `sm_120`. NVML initialization fails with code 9 before any GPU assertion. Typed autograd, mutation through tracked expressions and indexed views, differentiation of accumulated `grad_tensor()` values, and implicit recording for untracked inputs remain open. The v0.2 through v0.10 gates remain open and the package stays at 0.1.0.
+
+
+## Session 11 randomness and dropout evidence
+
+| Fixture | CPU coverage against tinygrad 0.14.0 |
+| --- | --- |
+| `random_streams` | Exact Threefry uniform sequences in FP16, BF16, FP32, and FP64. Checks two published consecutive FP32 draws, reseeding, a negative seed, packed odd-length draws, scalar and empty shapes, device registration order, independent counters, and carry into the high counter word. The second stream is exercised with another CPU device in tinygrad and through the Mojo counter before GPU allocation. |
+| `random_initializers` | FP32 bounded uniform, scaled uniform, Glorot, and both Kaiming variants. Also checks Box–Muller samples, normal-like generation, zero deviation, signed integer bounds, permutations, and subsequent stream position. |
+| `random_sampling` | Exact INT32 indices for batched FP32 weight views with and without replacement, including zero weights, a single draw, a full permutation, and subsequent stream position. |
+| `random_dropout` | Eval and zero-probability identity, all-drop, invalid probability, and seeded gradients from two earlier forwards through a permuted input. A high non-binary probability checks the rounding of inverted dropout scaling. |
+| `random_distributions` | Independently checks 16,384 draws per distribution on both implementations. Uniform moments and quartile counts, normal moments and tail counts, integer and categorical frequencies, and dropout's zero rate, retained scale, and mean have deterministic acceptance intervals. |
+
+The CPU comparator rejects a reused RNG counter and a biased uniform distribution. Native checks include invalid bounds and shapes that preserve the stream and gradients through masked nonfinite inputs and seeds. Initializer and Box–Muller fixtures allow floating-point rounding differences. Stream sequences and sampled indices compare exactly at the tested seeds and shapes.
+
+Each RNG instance owns its state. Tensor dropout uses an explicit training flag and preserves its forward mask for backward. Generation and weighted sampling run on the host, with results uploaded for GPU consumers. The named runner builds for `sm_120`. Runtime verification stops at NVML initialization with code 9. Wider integer and sampling dtypes, broader numeric and invalid-weight behavior, public stateless bit generation, and other device streams remain open. The v0.2 through v0.11 release gates remain open and the package version stays at 0.1.0.

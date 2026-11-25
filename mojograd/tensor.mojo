@@ -40,6 +40,7 @@ from .layout import (
     _pad,
 )
 from .typed_tensor import TypedTensor
+from .random import RNG
 from .einsum import _Einsum
 from .decomposition import _qr, _svd
 from .reduction import (
@@ -342,6 +343,27 @@ struct Tensor(Copyable):
                 ref output = result._node[].data
                 result._node[].saved = [output.saved_from(output)]
         return result^
+
+    def dropout(
+        self, mut rng: RNG, p: Float64 = 0.5, *, training: Bool = False
+    ) raises -> Self:
+        """Mask and rescale values during training using the supplied RNG."""
+        if not (p >= 0 and p <= 1):
+            raise Error("dropout probability must be in [0, 1]")
+        if not training or p == 0:
+            return self.copy()
+        ref node = self._node[]
+        if p == 1:
+            return Self(node.data.filled(node.layout.size, 0), self.shape(), False)
+        var draws = rng._uniform_values[.float32](
+            node.layout.size, self.is_gpu()
+        )
+        var threshold = Float32(p)
+        for i in range(len(draws)):
+            draws[i] = 1 if draws[i] >= threshold else 0
+        var mask = _Array(node.data.buffer.from_host(draws^))
+        var scale = Self(node.data.filled(1, Float32(1 / (1 - p))), [], False)
+        return _masked_value(self, mask) * scale
 
     def reciprocal(self) raises -> Self:
         return self._unary[RECIPROCAL]()

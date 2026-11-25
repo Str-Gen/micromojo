@@ -168,6 +168,23 @@ MODULES = {
 # Scoped contracts where a partial implementation or a gap is already known.
 # Named differential fixtures and native assertion-only coverage are identified below.
 BEHAVIORS = [
+    ("random_streams", 11, "Tensor.rand", "backend/test_randomness::TestRandomness.test_threefry_against_reference_full",
+     "RNG.rand + RNG.rand_like + RNG.manual_seed", "tests/run_fixtures.mojo:random_streams", "oracle-pass", "blocked",
+     "exact FP16/BF16/FP32/FP64 values; mixed-word counters and carry, scalar and empty shapes, reseeding and two device streams"),
+    ("random_initializers", 11, "Tensor.kaiming_uniform", "unit/test_randomness::TestRandomness.test_kaiming_uniform",
+     "RNG.uniform + RNG.normal + RNG.randn + RNG.randn_like + RNG.randint + RNG.randperm + RNG.scaled_uniform + RNG.glorot_uniform + RNG.kaiming_uniform + RNG.kaiming_normal",
+     "tests/run_fixtures.mojo:random_initializers", "oracle-pass", "blocked",
+     "FP32 uniform, scaled, Glorot and Kaiming initialization; half and FP32 normals; exact integers and permutations"),
+    ("random_sampling", 11, "Tensor.multinomial", "unit/test_randomness::TestRandomness.test_multinomial",
+     "RNG.multinomial", "tests/run_fixtures.mojo:random_sampling", "oracle-pass", "blocked",
+     "exact sampled indices with and without replacement, zero weights, batched view and advancing stream"),
+    ("random_dropout", 11, "Tensor.dropout", "backend/test_tensor::TestTinygrad.test_dropout",
+     "Tensor.dropout", "tests/run_fixtures.mojo:random_dropout", "oracle-pass", "blocked",
+     "eval and zero-probability identity, all-drop, invalid probability, saved masks and seeded gradients through a view"),
+    ("random_distributions", 11, "Tensor.rand", "unit/test_randomness::TestRandomness.test_normal",
+     "RNG.rand + RNG.normal + RNG.randint + RNG.multinomial + Tensor.dropout",
+     "tests/run_fixtures.mojo:random_distributions", "oracle-pass", "blocked",
+     "16384 values each; uniform and normal moments and bins or tails, category frequencies and dropout rate and scale"),
     ("matmul_vectors", 9, "Tensor.dot", "backend/test_ops::TestOps.test_matmul_batched_vector",
      "Tensor.dot + Tensor.matmul", "tests/run_fixtures.mojo:matmul_vectors", "oracle-pass", "blocked",
      "dot to scalar, vector on either side of a batch, both gradients, scalar rejection"),
@@ -256,6 +273,13 @@ BEHAVIORS = [
      "Tensor.__mul__ + Tensor.reshape + Tensor.backward", "tests/test_training.mojo:test_broadcast",
      "native-pass", "blocked", "broadcast and reduce gradients, including repeated backward"),
 ]
+RANDOM_DTYPES = {
+    "random_streams": "float16, bfloat16, float32, float64",
+    "random_initializers": "float16, float32, int32",
+    "random_sampling": "float32 weights, int32 indices",
+    "random_distributions": "float32, int32",
+}
+
 DTYPE_BEHAVIORS = [
     ("dtype_creation", "Tensor.full", "backend/test_ops::TestOps.test_full",
      "13 bool, integer and floating types", "TypedTensor; TypedTensor.full; TypedTensor.zeros; TypedTensor.ones",
@@ -469,7 +493,8 @@ def inventory(upstream):
                "-", "-", "open", "open", f"{dtype.bitsize}-bit scalar")
 
     for case, target, symbol, test, mojo, local, cpu, rtx, contract in BEHAVIORS:
-        yield (case, "behavior", target, symbol, test_ids(upstream, test), "float32", "CPU, RTX", mojo, local, cpu, rtx, contract)
+        scope = RANDOM_DTYPES.get(case, "float32")
+        yield (case, "behavior", target, symbol, test_ids(upstream, test), scope, "CPU, RTX", mojo, local, cpu, rtx, contract)
 
     yield ("typed_movement", "behavior", 5, "Tensor.permute", test_ids(upstream, "backend/test_ops::TestOps.test_permute"),
            "int32, bool, float32 bridge", "CPU, RTX", "TypedTensor; Tensor.as_typed; Tensor.from_typed",

@@ -8,9 +8,11 @@ import json
 import math
 import subprocess
 import sys
+from collections import Counter
 from copy import deepcopy
 from importlib.metadata import version
 from pathlib import Path
+from statistics import fmean, pvariance
 from tempfile import TemporaryDirectory
 
 from tinygrad import Tensor, dtypes, nn
@@ -609,7 +611,126 @@ def svd(tensor):
     return output
 
 
+def random_streams(_):
+    Tensor.manual_seed(1337)
+    output = {
+        "first": typed_tensor_result(Tensor.rand(20)),
+        "second": typed_tensor_result(Tensor.rand(20)),
+    }
+    Tensor.manual_seed(1337)
+    output["reseeded"] = typed_tensor_result(Tensor.rand(20))
+    output["empty"] = typed_tensor_result(Tensor.rand(2, 0, 3))
+    output["scalar"] = typed_tensor_result(Tensor.rand())
+    for name in ("float16", "bfloat16", "float64"):
+        output[name] = typed_tensor_result(Tensor.rand(3, dtype=name))
+    base = Tensor.ones(3, 2).permute(1, 0)
+    output["like"] = typed_tensor_result(base.rand_like())
+    Tensor.manual_seed(-1)
+    output["negative_seed"] = typed_tensor_result(Tensor.rand(5))
+    Tensor.manual_seed(-1)
+    for name, device in (("first_device", "CPU:1"), ("second_device", "CPU")):
+        output[name] = typed_tensor_result(Tensor.rand(3, device=device).realize().to("CPU"))
+    output["primary_next"] = typed_tensor_result(Tensor.rand(3, device="CPU"))
+    output["other_next"] = typed_tensor_result(Tensor.rand(3, device="CPU:1").realize().to("CPU"))
+
+    Tensor.manual_seed(1337)
+    Tensor.rand(0).realize()
+    counter = Tensor._device_rng_counters["CPU"]
+    counter.assign(Tensor([0xFFFFFFFE, 7], dtype=dtypes.uint32, device="CPU")).realize()
+    output["before_carry"] = typed_tensor_result(Tensor.rand(3))
+    output["after_carry"] = typed_tensor_result(Tensor.rand(2))
+    return output
+
+
+def random_initializers(_):
+    Tensor.manual_seed(42)
+    output = {
+        "uniform": Tensor.uniform(2, 3, low=-2.5, high=7),
+        "scaled": Tensor.scaled_uniform(2, 3),
+        "glorot": Tensor.glorot_uniform(2, 3, 2),
+        "kaiming_uniform": Tensor.kaiming_uniform(3, 2, 2, a=0.25),
+        "kaiming_normal": Tensor.kaiming_normal(3, 2, 2, a=0.25),
+        "normal": Tensor.normal(3, 4, mean=2.5, std=1.25),
+        "half_normal": Tensor.randn(5, dtype=dtypes.float16),
+        "normal_like": Tensor.ones(3, 2, dtype=dtypes.float32).permute(1, 0).randn_like(),
+        "constant_normal": Tensor.normal(2, mean=3, std=0),
+        "int32": Tensor.randint(3, 5, low=-3, high=4),
+        "singleton": Tensor.randint(3, low=-7, high=-6),
+        "permutation": Tensor.randperm(21),
+        "empty_permutation": Tensor.randperm(0),
+        "after": Tensor.rand(5),
+    }
+    return {name: typed_tensor_result(result) for name, result in output.items()}
+
+
+def random_sampling(tensor):
+    Tensor.manual_seed(95)
+    weights = tensor("weights").permute(1, 0)
+    row = weights[0]
+    return {
+        name: typed_tensor_result(result)
+        for name, result in {
+            "replacement": weights.multinomial(11, replacement=True),
+            "unique": weights.multinomial(3),
+            "single": row.multinomial(),
+            "all": row.multinomial(4),
+            "after": Tensor.rand(7),
+        }.items()
+    }
+
+
+def random_dropout(tensor):
+    Tensor.manual_seed(1337)
+    x = tensor("x")
+    seed = tensor("seed")
+    with Context(TRAINING=0):
+        evaluation = x.dropout(1)
+    with Context(TRAINING=1):
+        passthrough = x.dropout(0)
+        zero = x.dropout(1)
+        view = x.permute(1, 0)
+        first = view.dropout(0.25)
+        second = view.dropout(0.5)
+        invalid = expected_error(lambda: x.dropout(float("nan")), ValueError)
+        high_rate = Tensor.ones(1000).dropout(0.97)
+    df = first.gradient(x, gradient=seed)[0]
+    ds = second.gradient(x, gradient=seed)[0]
+    return {
+        "eval_identity": evaluation is x,
+        "zero_prob_identity": passthrough is x,
+        "all_dropped": typed_tensor_result(zero),
+        "first": tensor_result(first),
+        "second": tensor_result(second),
+        "high_rate": tensor_result(high_rate),
+        "dfirst": tensor_result(df),
+        "dsecond": tensor_result(ds),
+        "invalid": "dropout probability" if "out of range" in invalid["message"] else invalid,
+        "after": tensor_result(Tensor.rand(5)),
+    }
+
+
+def random_distributions(_):
+    Tensor.manual_seed(2026)
+    with Context(TRAINING=1):
+        dropout = Tensor.ones(16384).dropout(0.25)
+    return {
+        name: typed_tensor_result(result)
+        for name, result in {
+            "dropout": dropout,
+            "uniform": Tensor.rand(16384),
+            "normal": Tensor.normal(16384, mean=3, std=2),
+            "integers": Tensor.randint(16384, low=-2, high=3),
+            "categorical": Tensor([1., 0., 3.]).multinomial(16384, replacement=True),
+        }.items()
+    }
+
+
 REFERENCE_CASES = {
+    "random_streams": random_streams,
+    "random_initializers": random_initializers,
+    "random_sampling": random_sampling,
+    "random_dropout": random_dropout,
+    "random_distributions": random_distributions,
     "gradient_seeds": gradient_seeds,
     "gradient_repeated": gradient_repeated,
     "gradient_higher": gradient_higher,
@@ -657,6 +778,8 @@ INDEX_CASES = ("indexed_reads", "gather_mask", "indexed_writes", "scatter_update
 LINALG_CASES = ("matmul_vectors", "matmul_broadcast", "matmul_empty", "einsum", "qr", "svd")
 AUTOGRAD_CASES = ("stored_parameter", "gradient_seeds", "gradient_repeated", "gradient_higher",
                   "detach_assign", "tied_parameter")
+RANDOM_CASES = ("random_streams", "random_initializers", "random_sampling", "random_dropout",
+                "random_distributions")
 OPEN_CASES = ()
 TENSOR_FIELDS = {"shape", "dtype", "device", "values"}
 
@@ -960,6 +1083,12 @@ def compare_keys(actual, expected, path):
 def fp32_tolerance(case, field):
     # Preserve the training example tolerances. The other fixtures use simple
     # FP32 arithmetic and allow small differences in backend rounding.
+    if case in ("random_streams", "random_sampling"):
+        return 0, 0
+    if case == "random_initializers":
+        return (0, 0) if field == "after" else (2e-6, 3e-7)
+    if case == "random_dropout":
+        return (0, 0) if field == "after" else (1e-7, 0)
     if case in STORAGE_CASES + MOVEMENT_CASES + INDEX_CASES or case == "dtype_matrix":
         return 0, 0
     if case == "elementwise":
@@ -1105,9 +1234,54 @@ def check_decomposition(case, factors):
             check_matrix(path + ".reconstruction", matrix_product(scaled_u, vt[:k]), a)
 
 
+def check_distribution(field, record):
+    path = f"random_distributions.{field}"
+    values = record["values"]
+    if len(values) != 16384 or not all(type(value) in (int, float) and math.isfinite(value) for value in values):
+        raise Mismatch(path, "expected 16384 finite samples")
+
+    def interval(name, value, low, high):
+        if not low <= value <= high:
+            raise Mismatch(f"{path}.{name}", f"got {value}, expected [{low}, {high}]")
+
+    if field == "uniform":
+        if min(values) < 0 or max(values) >= 1:
+            raise Mismatch(path, "uniform samples fell outside [0, 1)")
+        interval("mean", fmean(values), 0.485, 0.515)
+        interval("variance", pvariance(values), 0.078, 0.089)
+        for quartile in range(4):
+            interval(f"quartile_{quartile}", sum(int(4 * x) == quartile for x in values) / len(values), 0.23, 0.27)
+    elif field == "normal":
+        interval("mean", fmean(values), 2.92, 3.08)
+        interval("variance", pvariance(values), 3.8, 4.2)
+        interval("within_std", sum(abs(x - 3) < 2 for x in values) / len(values), 0.66, 0.71)
+        interval("upper_tail", sum(x >= 7 for x in values) / len(values), 0.016, 0.030)
+        interval("lower_tail", sum(x <= -1 for x in values) / len(values), 0.016, 0.030)
+    elif field == "dropout":
+        if any(x != 0 and not math.isclose(x, 4 / 3, rel_tol=1e-7) for x in values):
+            raise Mismatch(path, "kept dropout values did not have the expected scale")
+        interval("dropped", values.count(0) / len(values), 0.23, 0.27)
+        interval("mean", fmean(values), 0.97, 1.03)
+    else:
+        counts = Counter(values)
+        categories = {-2: 0.2, -1: 0.2, 0: 0.2, 1: 0.2, 2: 0.2} if field == "integers" else {0: 0.25, 2: 0.75}
+        compare_exact(sorted(counts), sorted(categories), f"{path}.support")
+        for category, frequency in categories.items():
+            interval(f"frequency_{category}", counts[category] / len(values), frequency - 0.02, frequency + 0.02)
+
+
 def compare_case(name, actual, expected, device):
     compare_keys(actual, expected, name)
     for field, reference in expected.items():
+        if name == "random_distributions":
+            compare_keys(actual[field], reference, f"{name}.{field}")
+            compare_exact(reference["device"], "CPU", f"{name}.{field}.oracle_device")
+            for key in ("shape", "dtype"):
+                compare_exact(actual[field][key], reference[key], f"{name}.{field}.{key}")
+            compare_exact(actual[field]["device"], device, f"{name}.{field}.device")
+            check_distribution(field, reference)
+            check_distribution(field, actual[field])
+            continue
         if isinstance(reference, dict) and reference.keys() == TENSOR_FIELDS:
             # Signs and bases can vary. Check metadata here and verify the
             # defining invariants after reading all factors.
@@ -1169,6 +1343,18 @@ def check_negative_controls(actual, expected, passed):
         require_rejection("tied gradient", "tied_parameter.dw_0.values[0]", lambda: compare_case(
             "tied_parameter", missing_tied_path, expected["tied_parameter"], "CPU"))
 
+    if "random_streams" in passed:
+        stale_counter = deepcopy(actual["random_streams"])
+        stale_counter["second"] = stale_counter["first"]
+        require_rejection("stale RNG counter", "random_streams.second.values[0]", lambda: compare_case(
+            "random_streams", stale_counter, expected["random_streams"], "CPU"))
+
+    if "random_distributions" in passed:
+        biased_uniform = deepcopy(actual["random_distributions"]["uniform"])
+        biased_uniform["values"] = [value * 0.75 for value in biased_uniform["values"]]
+        require_rejection("biased uniform", "random_distributions.uniform.mean",
+                          lambda: check_distribution("uniform", biased_uniform))
+
     layer_actual, layer_expected = actual["layer_relu_backward"], expected["layer_relu_backward"]
     wrong_dtype = deepcopy(layer_actual)
     wrong_dtype["loss"]["dtype"] = "float64"
@@ -1183,7 +1369,8 @@ def check_negative_controls(actual, expected, passed):
 
 def check_backend(inputs, backend, *, include_open):
     cases = (BASELINE[backend] + STORAGE_CASES + MOVEMENT_CASES + ("elementwise_backward",)
-             + REDUCTION_CASES + INDEX_CASES + LINALG_CASES + AUTOGRAD_CASES + (OPEN_CASES if include_open else ()))
+             + REDUCTION_CASES + INDEX_CASES + LINALG_CASES + AUTOGRAD_CASES + RANDOM_CASES
+             + (OPEN_CASES if include_open else ()))
     actual = run_mojo(backend, cases)
     expected = {name: reference_case(inputs, name) for name in cases}
     failed = False

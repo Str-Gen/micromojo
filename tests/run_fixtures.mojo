@@ -4,7 +4,7 @@ from std.sys import argv
 from std.math import inf, isnan, nan
 from std.testing import assert_equal, assert_raises
 
-from mojograd import AdamW, GPU, Muon, Slice, Tensor, TypedTensor
+from mojograd import AdamW, GPU, Muon, RNG, Slice, Tensor, TypedTensor
 
 
 @fieldwise_init
@@ -834,6 +834,142 @@ def svd(fixture: Fixture) raises:
     fixture.emit("thin_vt", thin[2])
 
 
+def random_streams(fixture: Fixture) raises:
+    var rng = RNG(1337)
+    var device = fixture.device.copy()
+    fixture.emit("first", rng.rand([20], device=device))
+    fixture.emit("second", rng.rand([20], device=device))
+    rng.manual_seed(1337)
+    fixture.emit("reseeded", rng.rand([20], device=device))
+    fixture.emit("empty", rng.rand([2, 0, 3], device=device))
+    fixture.emit("scalar", rng.rand([], device=device))
+    fixture.emit("float16", rng.rand[.float16]([3], device=device))
+    fixture.emit("bfloat16", rng.rand[.bfloat16]([3], device=device))
+    fixture.emit("float64", rng.rand[.float64]([3], device=device))
+    var base = TypedTensor[.float32].ones([3, 2], device=device).permute([1, 0])
+    fixture.emit("like", rng.rand_like(base))
+
+    # Exercise the independent GPU counter without requiring a GPU for
+    # this part of the replay. All other draws use the requested device.
+    rng.manual_seed(-1)
+    fixture.emit("negative_seed", rng.rand([5], device=device))
+    rng.manual_seed(-1)
+    fixture.emit(
+        "first_device",
+        TypedTensor[.float32](
+            rng._uniform_values[.float32](3, Bool(device)), [3], device=device
+        ),
+    )
+    fixture.emit(
+        "second_device",
+        TypedTensor[.float32](
+            rng._uniform_values[.float32](3, not Bool(device)),
+            [3],
+            device=device,
+        ),
+    )
+    fixture.emit("other_next", rng.rand([3], device=device))
+    fixture.emit(
+        "primary_next",
+        TypedTensor[.float32](
+            rng._uniform_values[.float32](3, not Bool(device)),
+            [3],
+            device=device,
+        ),
+    )
+
+    rng.manual_seed(1337)
+    _ = rng.rand([0], device=device)
+    var offset = (UInt64(7) << 32) | UInt64(0xFFFFFFFE)
+    if device:
+        rng._gpu.offset = offset
+    else:
+        rng._cpu.offset = offset
+    fixture.emit("before_carry", rng.rand([3], device=device))
+    fixture.emit("after_carry", rng.rand([2], device=device))
+
+
+def random_initializers(fixture: Fixture) raises:
+    var device = fixture.device.copy()
+    var rng = RNG(42)
+    fixture.emit("uniform", rng.uniform([2, 3], -2.5, 7, device=device))
+    fixture.emit("scaled", rng.scaled_uniform([2, 3], device=device))
+    fixture.emit("glorot", rng.glorot_uniform([2, 3, 2], device=device))
+    fixture.emit(
+        "kaiming_uniform", rng.kaiming_uniform([3, 2, 2], 0.25, device=device)
+    )
+    fixture.emit(
+        "kaiming_normal", rng.kaiming_normal([3, 2, 2], 0.25, device=device)
+    )
+    fixture.emit("normal", rng.normal([3, 4], 2.5, 1.25, device=device))
+    fixture.emit("half_normal", rng.randn[.float16]([5], device=device))
+    var base = TypedTensor[.float32].ones([3, 2], device=device).permute([1, 0])
+    fixture.emit("normal_like", rng.randn_like(base))
+    fixture.emit("constant_normal", rng.normal([2], 3, 0, device=device))
+    fixture.emit("int32", rng.randint([3, 5], -3, 4, device=device))
+    fixture.emit("singleton", rng.randint([3], -7, -6, device=device))
+    fixture.emit("permutation", rng.randperm(21, device=device))
+    fixture.emit("empty_permutation", rng.randperm(0, device=device))
+    fixture.emit("after", rng.rand([5], device=device))
+
+
+def random_sampling(fixture: Fixture) raises:
+    var device = fixture.device.copy()
+    var rng = RNG(95, default_device=device)
+    var weights = fixture.tensor("weights").permute([1, 0]).as_typed()
+    var row = weights.select(0, 0)
+    fixture.emit("replacement", rng.multinomial(weights, 11, replacement=True))
+    fixture.emit("unique", rng.multinomial(weights, 3))
+    fixture.emit("single", rng.multinomial(row))
+    fixture.emit("all", rng.multinomial(row, 4))
+    fixture.emit("after", rng.rand([7], device=device))
+
+
+def random_dropout(fixture: Fixture) raises:
+    var rng = RNG(1337)
+    var x = fixture.tensor("x", tracked=True)
+    var view = x.permute([1, 0])
+    var seed = fixture.tensor("seed")
+    fixture.emit_bool("eval_identity", x.dropout(rng, 1).is_same(x))
+    fixture.emit_bool(
+        "zero_prob_identity", x.dropout(rng, 0, training=True).is_same(x)
+    )
+    fixture.emit("all_dropped", x.dropout(rng, 1, training=True))
+    var first = view.dropout(rng, 0.25, training=True)
+    var second = view.dropout(rng, training=True)
+    with assert_raises(contains="dropout probability"):
+        _ = x.dropout(rng, nan[.float64](), training=True)
+    fixture.emit_string("invalid", "dropout probability")
+    first.backward(seed)
+    fixture.emit("dfirst", x.grad_tensor())
+    x.zero_grad()
+    second.backward(seed)
+    fixture.emit("dsecond", x.grad_tensor())
+    fixture.emit("first", first)
+    fixture.emit("second", second)
+    var ones = Tensor.from_typed(
+        TypedTensor[.float32].ones([1000], device=fixture.device)
+    )
+    fixture.emit("high_rate", ones.dropout(rng, 0.97, training=True))
+    fixture.emit("after", rng.rand([5], device=fixture.device))
+
+
+def random_distributions(fixture: Fixture) raises:
+    var device = fixture.device.copy()
+    var rng = RNG(2026, default_device=device)
+    var ones = Tensor.from_typed(
+        TypedTensor[.float32].ones([16384], device=device)
+    )
+    var weights = TypedTensor[.float32]([1, 0, 3], [3], device=device)
+    fixture.emit("dropout", ones.dropout(rng, 0.25, training=True))
+    fixture.emit("uniform", rng.rand([16384], device=device))
+    fixture.emit("normal", rng.normal([16384], 3, 2, device=device))
+    fixture.emit("integers", rng.randint([16384], -2, 3, device=device))
+    fixture.emit(
+        "categorical", rng.multinomial(weights, 16384, replacement=True)
+    )
+
+
 def main() raises:
     var args = argv()
     if len(args) < 4:
@@ -912,6 +1048,16 @@ def main() raises:
                 detach_assign(fixture)
             case "tied_parameter":
                 tied_parameter(fixture)
+            case "random_streams":
+                random_streams(fixture)
+            case "random_initializers":
+                random_initializers(fixture)
+            case "random_sampling":
+                random_sampling(fixture)
+            case "random_dropout":
+                random_dropout(fixture)
+            case "random_distributions":
+                random_distributions(fixture)
             case "stored_parameter":
                 stored_parameter(fixture)
             case _:

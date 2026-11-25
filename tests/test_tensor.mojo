@@ -1,6 +1,6 @@
 from std.math import inf, nan
 from std.testing import assert_almost_equal, assert_equal, assert_raises
-from mojograd import Slice, Tensor, TypedTensor
+from mojograd import RNG, Slice, Tensor, TypedTensor
 
 
 def neural_loss(x: Tensor, w: Tensor, b: Tensor) raises -> Tensor:
@@ -231,6 +231,39 @@ def test_decomposition_edges() raises:
         _ = Tensor([1], [1, 1], requires_grad=True).qr()
 
 
+def test_random_errors_and_dropout() raises:
+    var rng = RNG(1337)
+    var x = Tensor([nan[.float32](), inf[.float32]()], [2], requires_grad=True)
+    with assert_raises(contains="nonnegative"):
+        _ = rng.rand([0, -1])
+    with assert_raises(contains="low < high"):
+        _ = rng.uniform([2], 1, 1)
+    with assert_raises(contains="low < high"):
+        _ = rng.randint([2], 1, 0)
+    with assert_raises(contains="nonnegative"):
+        _ = rng.normal([2], std=-1)
+    with assert_raises(contains="positive fan-in"):
+        _ = rng.kaiming_normal([2, 0])
+    with assert_raises(contains="sample count exceeds"):
+        _ = rng.multinomial(TypedTensor[.float32]([1, 2], [2]), 3)
+    with assert_raises(contains="positive row sum"):
+        _ = rng.multinomial(TypedTensor[.float32]([0, 0], [2]))
+    with assert_raises(contains="dropout probability"):
+        _ = x.dropout(rng, -0.1)
+
+    # Seed 1337 gives a retained first position and a dropped second one.
+    # A dropped nonfinite value and its nonfinite seed must become zero.
+    var y = x.dropout(rng, training=True)
+    assert_equal(y.detach().as_typed().isnan().values(), [True, False])
+    assert_equal(y.values()[1], Float32(0))
+    y.backward(Tensor([4, inf[.float32]()], [2]))
+    assert_equal(x.grad(), [8, 0])
+
+    var control = RNG(1337)
+    _ = control.rand([2])
+    assert_equal(rng.rand([5]).values(), control.rand([5]).values())
+
+
 def test_errors() raises:
     with assert_raises(contains="data length"):
         _ = Tensor([1, 2], [1])
@@ -270,4 +303,5 @@ def main() raises:
     test_matmul_saved_inputs()
     test_decomposition_edges()
     test_errors()
+    test_random_errors_and_dropout()
     print("All tensor tests passed.")
