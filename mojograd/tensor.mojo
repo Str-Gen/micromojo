@@ -7,6 +7,7 @@ from .storage import (
     _Array,
     _Layout,
     _size,
+    _broadcast_shape,
     ADD,
     SUB,
     MUL,
@@ -16,26 +17,13 @@ from .storage import (
     RELU,
     RELU_BACK,
 )
+from .typed_tensor import TypedTensor
 
 
 comptime _LEAF = 0
 comptime _SUM = 6
 comptime _MEAN = 7
 comptime _RESHAPE = 8
-
-
-def _broadcast_shape(a: List[Int], b: List[Int]) raises -> List[Int]:
-    var rank = max(len(a), len(b))
-    var shape = List[Int](length=rank, fill=1)
-    for axis in range(rank):
-        var i = axis + len(a) - rank
-        var j = axis + len(b) - rank
-        var x = a[i] if i >= 0 else 1
-        var y = b[j] if j >= 0 else 1
-        if x != y and x != 1 and y != 1:
-            raise Error("incompatible broadcast shapes")
-        shape[axis] = y if x == 1 else x
-    return shape^
 
 
 struct _Node:
@@ -112,6 +100,24 @@ struct Tensor(Copyable):
     ):
         var layout = _Layout(shape^, storage.size())
         self._node = ArcPointer(_Node(storage^, layout^, tracked))
+
+    def as_typed(self) raises -> TypedTensor[.float32]:
+        """Expose an untracked tensor through the typed API."""
+        ref node = self._node[]
+        if node.tracked:
+            raise Error("as_typed requires an untracked tensor")
+        return TypedTensor[.float32](
+            node.dense().buffer.copy(), _Layout(self.shape(), node.layout.size)
+        )
+
+    @staticmethod
+    def from_typed(
+        source: TypedTensor[.float32], *, requires_grad: Bool = False
+    ) -> Self:
+        """Create an FP32 graph leaf sharing the typed tensor's allocation."""
+        return Self(
+            _Array(source._buffer.copy()), source.shape(), requires_grad
+        )
 
     def values(self) raises -> List[Float32]:
         return self._node[].dense().read()

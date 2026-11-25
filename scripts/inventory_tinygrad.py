@@ -113,6 +113,9 @@ BASELINE_ENTRY_POINTS = {
     "shape": "Tensor.shape", "item": "Tensor.item", "tolist": "Tensor.values", "relu": "Tensor.relu",
     "mean": "Tensor.mean", "sum": "Tensor.sum", "reshape": "Tensor.reshape", "backward": "Tensor.backward",
     "gradient": "Tensor.backward + Tensor.grad", "grad": "Tensor.grad",
+    "full": "TypedTensor.full", "zeros": "TypedTensor.zeros", "ones": "TypedTensor.ones",
+    "cast": "TypedTensor.cast", "bitcast": "TypedTensor.bitcast", "dtype": "TypedTensor.dtype",
+    "arange": "TypedTensor.arange (integer)", "element_size": "TypedTensor.element_size",
 }
 # Runtime capabilities are source classifications, independent of hardware access.
 RUNTIMES = {
@@ -182,6 +185,23 @@ BEHAVIORS = [
     ("broadcast_backward", 6, "Tensor.__mul__", "unit/test_gradient::TestTensorGradient.test_implicit_broadcast_alu_gradient",
      "Tensor.__mul__ + Tensor.reshape + Tensor.backward", "tests/test_training.mojo:test_broadcast",
      "native-pass", "blocked", "broadcast and reduce gradients, including repeated backward"),
+]
+DTYPE_BEHAVIORS = [
+    ("dtype_creation", "Tensor.full", "backend/test_ops::TestOps.test_full",
+     "13 bool, integer and floating types", "TypedTensor; TypedTensor.full; TypedTensor.zeros; TypedTensor.ones",
+     "construction and filled, scalar and empty tensors"),
+    ("dtype_casts", "Tensor.cast", "backend/test_dtype::TestDType.test_casts_to",
+     "13 x 13 concrete pairs", "TypedTensor.cast",
+     "small values across all pairs, plus selected narrowing, truncation and floating rounding boundaries"),
+    ("dtype_bitcasts", "Tensor.bitcast", "backend/test_dtype::TestBitCast.test_shape_change_bitcast",
+     "13 concrete dtypes", "TypedTensor.bitcast",
+     "equal-width bit patterns, signed zero, width-changing rows, scalar and empty shapes, invalid resize"),
+    ("dtype_promotion", "least_upper_dtype", "unit/test_dtype_weak::TestWeakPromotion.test_concrete_pair_promotes_weak",
+     "13 x 13 concrete pairs; boolean, integral and floating scalars", "promote_dtype; TypedTensor arithmetic",
+     "eager promotion with concrete default materialization, shaped arithmetic and signed/unsigned overflow"),
+    ("dtype_integer_arange", "Tensor.arange", "backend/test_ops::TestOps.test_arange",
+     "int8, int16, int32, uint32", "TypedTensor.arange",
+     "positive and negative steps, opposite direction, int8 endpoints, out-of-range and zero step errors"),
 ]
 FIELDS = ("id", "kind", "milestone", "source", "upstream_test", "dtype_scope", "device_scope",
           "mojo", "local_test", "cpu", "rtx", "contract")
@@ -363,6 +383,15 @@ def inventory(upstream):
 
     for case, target, symbol, test, mojo, local, cpu, rtx, contract in BEHAVIORS:
         yield (case, "behavior", target, symbol, test_ids(upstream, test), "float32", "CPU, RTX", mojo, local, cpu, rtx, contract)
+
+    for case, symbol, test, scope, mojo, contract in DTYPE_BEHAVIORS:
+        yield (case, "behavior", 4, symbol, test_ids(upstream, test), scope, "CPU, RTX", mojo,
+               "tests/run_dtype_matrix.mojo", "oracle-pass", "blocked", contract)
+
+    yield ("dtype_fp8_native_restriction", "behavior", 4, "dtype.fp8e4m3", "-",
+           "FP8 E4M3", "CPU, sm_120 PTX renderer", "TypedTensor",
+           "tests/compare_tinygrad.py:check_unsupported_dtypes", "compile-pass", "compile-pass",
+           "local compile-time rejection and reference native capability metadata; emulation remains open")
 
 
 def main():

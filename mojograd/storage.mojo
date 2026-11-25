@@ -112,8 +112,32 @@ struct _Buffer[dtype: DType](Copyable):
                 return
         self._allocation[].host[index] = value
 
+    def check_device[
+        other_dtype: DType
+    ](self, other: _Buffer[other_dtype]) raises:
+        if Bool(self.device) != Bool(other.device):
+            raise Error("tensors must use the same device")
+        if case .Some(device) = self.device:
+            if case .Some(other_device) = other.device:
+                if Pointer(to=device._ctx[]) != Pointer(to=other_device._ctx[]):
+                    raise Error("tensors must use the same GPU context")
+
     def shares_storage(self, other: Self) -> Bool:
         return Pointer(to=self._allocation[]) == Pointer(to=other._allocation[])
+
+
+def _broadcast_shape(a: List[Int], b: List[Int]) raises -> List[Int]:
+    var rank = max(len(a), len(b))
+    var shape = List[Int](length=rank, fill=1)
+    for axis in range(rank):
+        var i = axis + len(a) - rank
+        var j = axis + len(b) - rank
+        var x = a[i] if i >= 0 else 1
+        var y = b[j] if j >= 0 else 1
+        if x != y and x != 1 and y != 1:
+            raise Error("incompatible broadcast shapes")
+        shape[axis] = y if x == 1 else x
+    return shape^
 
 
 def _size(shape: List[Int]) raises -> Int:
@@ -427,12 +451,7 @@ struct _Array(Copyable):
         )
 
     def check_device(self, other: Self) raises:
-        if Bool(self.buffer.device) != Bool(other.buffer.device):
-            raise Error("tensors must use the same device")
-        if case .Some(device) = self.buffer.device:
-            if case .Some(other_device) = other.buffer.device:
-                if Pointer(to=device._ctx[]) != Pointer(to=other_device._ctx[]):
-                    raise Error("tensors must use the same GPU context")
+        self.buffer.check_device(other.buffer)
 
     def filled(self, size: Int, value: Float32) raises -> Self:
         if case .Some(device) = self.buffer.device:

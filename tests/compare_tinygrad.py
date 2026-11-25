@@ -11,9 +11,13 @@ import sys
 from copy import deepcopy
 from importlib.metadata import version
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from tinygrad import Tensor, dtypes, nn
-from tinygrad.helpers import Context
+from tinygrad.device import Device
+from tinygrad.dtype import least_upper_dtype, strong_dtype
+from tinygrad.helpers import Context, Target
+from tinygrad.renderer.ptx import PTXRenderer
 
 ROOT = Path(__file__).resolve().parents[1]
 INPUTS = ROOT / "tests/fixtures/tinygrad.tsv"
@@ -173,12 +177,146 @@ def reference_case(inputs, name):
     return REFERENCE_CASES[name](lambda field: oracle_input(inputs, name, field))
 
 
+DTYPES = {name: getattr(dtypes, name) for name in (
+    "bool", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64",
+    "float16", "bfloat16", "float32", "float64",
+)}
+DTYPE_NAMES = {dtype: name for name, dtype in DTYPES.items()}
+
+
+def dtype_matrix():
+    results = {}
+
+    def emit(name, tensor):
+        dtype = strong_dtype(tensor.dtype)
+        # Compare the realized, concrete storage whenever tinygrad has a weak
+        # result or still has a wider intermediate for FP16/BF16.
+        concrete = tensor.cast(dtype)
+        if concrete.device is None:
+            concrete = Tensor.empty(*concrete.shape, dtype=dtype, device="CPU").assign(concrete)
+        result = tensor_result(concrete.contiguous())
+        result["dtype"] = DTYPE_NAMES[dtype]
+        results[name] = result
+
+    for name, dtype in DTYPES.items():
+        is_bool = dtype == dtypes.bool
+        x = Tensor([[0, 1], [1, 0]] if is_bool else [[0, 1], [2, 3]], dtype=dtype)
+        y = Tensor([[1], [0 if is_bool else 2]], dtype=dtype)
+        for op, result in {
+            "input": x, "full": Tensor.full((2,), 3, dtype=dtype),
+            "zero": Tensor.zeros(1, 0, dtype=dtype), "one": Tensor.ones((), dtype=dtype),
+            "add": x + y, "sub": x - y, "mul": x * y,
+            "weakint": x + 257, "weakfloat": x * 1.25, "bool": True - x,
+        }.items():
+            emit(f"{name}_{op}", result)
+        emit(f"{name}_bits", x.bitcast(DTYPES[f"uint{dtype.itemsize * 8}"]))
+        for target, out_dtype in DTYPES.items():
+            emit(f"{name}_cast_{target}", x.cast(out_dtype))
+            results[f"{name}_promote_{target}"] = DTYPE_NAMES[strong_dtype(least_upper_dtype(dtype, out_dtype))]
+
+    signed = Tensor([127, -128, 64, -1], dtype=dtypes.int8)
+    unsigned = Tensor([255, 0, 2, 255], dtype=dtypes.uint8)
+    wide_signed = Tensor([(1 << 63) - 1, -(1 << 63)], dtype=dtypes.int64)
+    wide_unsigned = Tensor([(1 << 64) - 1, 0], dtype=dtypes.uint64)
+    floats = Tensor([-129.75, -1.25, 0, 127.75, 128, 256], dtype=dtypes.float32)
+    words = Tensor([[16909060, -1], [-2147483648, 0]], dtype=dtypes.int32)
+    byte_view = words.bitcast(dtypes.uint8)
+    for name, result in {
+        "int8_overflow": signed + Tensor.ones((), dtype=dtypes.int8),
+        "uint8_overflow": unsigned + Tensor.ones((), dtype=dtypes.uint8),
+        "mixed_sign_multiply": signed * unsigned,
+        "int8_to_uint8": signed.cast(dtypes.uint8),
+        "uint8_to_int8": unsigned.cast(dtypes.int8),
+        "int64_overflow": wide_signed + Tensor.ones((), dtype=dtypes.int64),
+        "uint64_underflow": wide_unsigned - Tensor.ones((), dtype=dtypes.uint64),
+        "int64_to_uint64": wide_signed.cast(dtypes.uint64),
+        "uint64_to_int64": wide_unsigned.cast(dtypes.int64),
+        "mixed_int64_uint64": wide_signed + wide_unsigned,
+        "mixed_half_brain": Tensor([0.125, 2048], dtype=dtypes.float16) + Tensor([0.25, 1], dtype=dtypes.bfloat16),
+        "float_truncate_signed": floats.cast(dtypes.int8),
+        "float_truncate_unsigned": floats.cast(dtypes.uint8),
+        "float_to_bool": floats.cast(dtypes.bool),
+        "half_rounding": Tensor([1.0006], dtype=dtypes.float32).cast(dtypes.float16),
+        "bfloat_rounding": Tensor([1.005], dtype=dtypes.float32).cast(dtypes.bfloat16),
+        "half_overflow_bits": Tensor([65504, 65520, -65520], dtype=dtypes.float32).cast(dtypes.float16).bitcast(dtypes.uint16),
+        "split_bytes": byte_view,
+        "join_bytes": byte_view.bitcast(dtypes.int32),
+        "scalar_bitcast": Tensor(-0.0, dtype=dtypes.float32).bitcast(dtypes.uint32),
+        "bool_literal_bits": Tensor([True, False], dtype=dtypes.bool).bitcast(dtypes.uint8),
+        "read_bool_bits": Tensor([0, 1, 2, 3, 255], dtype=dtypes.uint8).bitcast(dtypes.bool),
+        "empty_bitcast": Tensor.zeros(0, 3, dtype=dtypes.int32).bitcast(dtypes.uint8),
+        "empty_broadcast": Tensor.ones(2, 0, 1, dtype=dtypes.int16) + Tensor.ones(3, dtype=dtypes.uint8),
+        "range_stop_only": Tensor.arange(128, dtype=dtypes.int8),
+        "range_int8_limits": Tensor.arange(-128, 128, dtype=dtypes.int8),
+        "range_up": Tensor.arange(-12, 5, 4, dtype=dtypes.int16),
+        "range_down": Tensor.arange(11, 2, -3, dtype=dtypes.uint32),
+        "range_empty": Tensor.arange(5, 2, dtype=dtypes.int32),
+        "cast_fp32_view": Tensor([0, 1, 2, 3], dtype=dtypes.float32)[1::2].cast(dtypes.int32),
+    }.items():
+        emit(name, result)
+    expected_error(lambda: Tensor.arange(127, 130, 2, dtype=dtypes.int8), OverflowError)
+    expected_error(lambda: Tensor.arange(0, 1, 0, dtype=dtypes.int32), ZeroDivisionError)
+    expected_error(lambda: Tensor.ones(0, 3, dtype=dtypes.uint8).bitcast(dtypes.int32).shape, RuntimeError)
+    expected_error(lambda: Tensor(1, dtype=dtypes.int32).bitcast(dtypes.uint8).tolist(), IndexError)
+    return results | {
+        "range_overflow": "unrepresentable_range", "zero_step": "zero_step",
+        "bitcast_bad_width": "indivisible_row", "bitcast_scalar_resize": "scalar_resize",
+    }
+
+
+def check_unsupported_dtypes():
+    # Query native renderer support without initializing a GPU or requiring
+    # either renderer to emulate FP8. The local typed API rejects FP8 itself.
+    for label, renderer, accelerator in (
+        ("CPU", Device["CPU"].renderer, []),
+        ("sm_120 PTX", PTXRenderer(Target("CUDA", arch="sm_120")), ["--target-accelerator", "sm_120"]),
+    ):
+        if dtypes.fp8e4m3 in renderer.supported_dtypes():
+            raise AssertionError(f"pinned {label} renderer unexpectedly lists FP8 E4M3 as native")
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "unsupported_dtype.mojo"
+            source.write_text(
+                "from mojograd import GPU, TypedTensor\n"
+                "def main() raises:\n"
+                + ('    var device = GPU()\n' if accelerator else '')
+                + '    _ = TypedTensor[DType.float8_e4m3fn].zeros([0]'
+                + (', device=device^' if accelerator else '')
+                + ')\n'
+            )
+            result = subprocess.run(
+                ["pixi", "run", "--locked", "mojo", "build", "-I", ".", *accelerator, str(source),
+                 "-o", str(source.with_suffix(""))],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            if result.returncode == 0 or "constraint failed: unsupported tensor dtype" not in result.stderr:
+                raise AssertionError(f"expected {label} FP8 compile-time rejection:\n{result.stderr}")
+        print(f"{label} PASS FP8 E4M3 native dtype restriction", flush=True)
+
+
+def check_dtype_matrix(backend):
+    name = "dtype_matrix"
+    output = subprocess.check_output(
+        ["pixi", "run", "--locked", "mojo", "run", "-I", ".", "tests/run_dtype_matrix.mojo", backend],
+        cwd=ROOT, text=True,
+    )
+    actual = parse_mojo(output, (name,))[name]
+    expected = dtype_matrix()
+    compare_case(name, actual, expected, backend.upper())
+    print(f"{backend.upper()} PASS {name} ({len(expected)} observations)", flush=True)
+    if backend == "cpu":
+        check_unsupported_dtypes()
+
+
 def run_mojo(backend, cases):
     output = subprocess.check_output(
         ["pixi", "run", "--locked", "mojo", "run", "-I", ".", "tests/run_fixtures.mojo",
          str(INPUTS), backend, *cases],
         cwd=ROOT, text=True,
     )
+    return parse_mojo(output, cases)
+
+
+def parse_mojo(output, cases):
     results = {case: {} for case in cases}
     for line in output.splitlines():
         key, payload = line.split("\t", 1)
@@ -222,7 +360,7 @@ def compare_keys(actual, expected, path):
 def fp32_tolerance(case, field):
     # Preserve the training example tolerances. The other fixtures use simple
     # FP32 arithmetic and allow small differences in backend rounding.
-    if case in STORAGE_CASES:
+    if case in STORAGE_CASES or case == "dtype_matrix":
         return 0, 0
     if case == "train_sgd":
         return 1e-5, 1e-6
@@ -239,7 +377,7 @@ def compare_tensor(case, field, actual, expected, device):
     compare_exact(expected["device"], "CPU", f"{path}.oracle_device")
     compare_exact(actual["device"], device, f"{path}.device")
     values, references = actual["values"], expected["values"]
-    if expected["dtype"] != "float32":
+    if expected["dtype"] not in ("float16", "bfloat16", "float32", "float64"):
         compare_exact(values, references, f"{path}.values")
         return
     count = math.prod(expected["shape"])
@@ -327,11 +465,14 @@ def main():
         with Context(DEV="CPU"):
             if args.reference_cases:
                 results = {name: reference_case(inputs, name) for name in REFERENCE_CASES}
+                results["dtype_matrix"] = dtype_matrix()
                 print(json.dumps(results, allow_nan=False, indent=2))
                 return 0
             failed = check_backend(inputs, "cpu", include_open=args.include_open)
+            check_dtype_matrix("cpu")
             if args.gpu:
                 failed |= check_backend(inputs, "gpu", include_open=args.include_open)
+                check_dtype_matrix("gpu")
     except (subprocess.CalledProcessError, Mismatch, ValueError) as error:
         parser.exit(1, f"{error}\n")
     return int(failed)

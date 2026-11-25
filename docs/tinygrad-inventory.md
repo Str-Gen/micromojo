@@ -1,6 +1,6 @@
 # tinygrad 0.14.0 behavior inventory
 
-The [tracked report](tinygrad-inventory.tsv) has 427 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 77 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 11 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
+The [tracked report](tinygrad-inventory.tsv) has 433 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 77 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 17 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
 
 ## Reproduce
 
@@ -21,9 +21,9 @@ Use `--write` after editing the inventory rules. Omit both flags to emit TSV on 
 ## Read the report
 
 - `milestone` is the first release responsible for the surface or behavior. Each invariant with different dtype or device requirements should get its own behavior row as it is specified. The report already splits empty reshape from general reshape and axis sum from whole-tensor sum.
-- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 250 rows, including 243 with exact test IDs.
+- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 255 rows, including 248 with exact test IDs.
 - `dtype_scope` and `device_scope` describe scope at the granularity currently known. For runtime and Tensor surface rows, the per-renderer and per-operation entries need expansion. Upstream dynamically filters dtypes by renderer, architecture, and emulation flags. For example, WebGPU has a restricted WGSL dtype set, and the native NV runtime provides the HEVC execution path. CUDA and NV have separate upstream runtime rows even though they can target the same hardware. [Base renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/__init__.py#L82) · [WGSL renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/wgsl.py#L114) · [NV allocator](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/runtime/ops_nv.py#L349)
-- `mojo` records an existing entry point where one is known. `local_test` identifies native or oracle coverage. `open` means evidence or behavior is incomplete, `unrun` means there is no run for that backend, and `blocked` means GPU verification was attempted and stopped at device initialization. `native-pass` means the named Mojo assertion passed. `oracle-pass` means the differential comparison against the CPU oracle passed within its tolerances. These statuses apply to the scoped local behavior only.
+- `mojo` records an existing entry point where one is known. `local_test` identifies native or oracle coverage. `open` means evidence or behavior is incomplete, `unrun` means there is no run for that backend, and `blocked` means GPU verification was attempted and stopped at device initialization. `native-pass` means the named Mojo assertion passed. `oracle-pass` means the differential comparison against the CPU oracle passed within its tolerances. `compile-pass` means the expected compiler outcome was observed without a runtime assertion. These statuses apply to the scoped local behavior only.
 
 ## Named differential fixtures
 
@@ -66,3 +66,15 @@ The baseline and negative controls passed on CPU. `--include-open` exited nonzer
 Native CPU assertions also covered INT32 buffer copies and alias writes, view bounds, singleton strides, empty gradients, and a matrix product with zero inner dimension. Both native test entry points compiled for `sm_120`. The v0.2 and v0.3 release gates remain open pending the RTX run.
 
 The typed buffer underlies the FP32 Tensor API. `Tensor.as_strided` creates an untracked view with nonnegative element strides and an offset relative to the source view. The fixture writes one element through the internal storage API. Tensor assignment and differentiation through strided views remain open.
+
+## Session 04 dtype evidence
+
+The CPU matrix compares concrete, materialized values, shapes, dtypes and placement against tinygrad 0.14.0. It uses exact comparisons for the chosen floating and discrete values.
+
+- All 13 supported dtypes exercise construction, fill, scalar and empty shapes, right-aligned add/subtract/multiply, weak scalar operands, and equal-width bitcasts. The matrix checks 169 cast pairs and 169 promotion pairs, with additional mixed-type arithmetic.
+- Boundary cases include INT8, UINT8, INT64 and UINT64 wraparound, floating truncation, FP16/BF16 rounding, FP16 overflow bits, signed zero, and byte splitting and joining. Integer ranges exercise both directions, INT8 limits and invalid bounds. Bitcasts exercise empty rows and reject indivisible rows and scalar width changes.
+- The CPU and `sm_120` builds reject FP8 E4M3 at compile time. The pinned CPU and PTX renderers exclude it from native support. This checks a renderer capability and a local diagnostic. FP8 emulation and CUDA renderers that support FP8 still need coverage. [CPU renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/cstyle.py#L300) [PTX renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/ptx.py#L232)
+
+The `sm_120` dtype matrix builds, and device initialization blocks its runtime assertions. Typed tensors stage operations through the host when using GPU buffers. The v0.2 through v0.4 gates remain open. The package version is 0.1.0.
+
+The typed path resolves weak results to concrete defaults at each eager operation. Upstream can defer that resolution across expressions. The typed path copies across dtype-changing bitcasts, canonicalizes bool bytes, and rejects floating values outside its integer conversion range. Deferred weak semantics, raw aliasing across bitcasts, FP8, additional creation APIs such as floating `arange`, `linspace` and `eye`, and backend-dependent extreme casts remain open. The autograd path uses FP32.
