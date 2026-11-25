@@ -1,4 +1,4 @@
-"""Stateful optimizers. Each instance owns one parameter and its update history."""
+"""Stateful optimizers with shared parameter handles and private update history."""
 
 from std.math import isfinite
 from .storage import _Array, MUL, AXPBY, DIV_SQRT, INV_NORM, MAT, MAT_AT, MAT_BT
@@ -63,6 +63,9 @@ struct AdamW:
     def parameter(self) -> Tensor:
         return self._p.copy()
 
+    def zero_grad(self):
+        self._p.zero_grad()
+
     def step(mut self) raises:
         ref p = self._p._node[]
         var g = p.gradient()
@@ -76,7 +79,7 @@ struct AdamW:
         var next = p.dense().binary[AXPBY](
             direction, 1 - self._lr * self._wd, -self._lr
         )
-        self._p = Tensor(next^, self._p.shape(), True)
+        self._p.assign(Tensor(next^, self._p.shape(), False))
         self._m = m^
         self._v = v^
         self._b1_power = bp1
@@ -143,6 +146,9 @@ struct Muon:
     def parameter(self) -> Tensor:
         return self._p.copy()
 
+    def zero_grad(self):
+        self._p.zero_grad()
+
     def step(mut self) raises:
         ref p = self._p._node[]
         var grad = p.gradient()
@@ -156,5 +162,5 @@ struct Muon:
         var next = p.dense().binary[AXPBY](
             update, 1 - self._lr * self._wd, -self._lr
         )
-        self._p = Tensor(next^, self._p.shape(), True)
+        self._p.assign(Tensor(next^, self._p.shape(), False))
         self._velocity = velocity^

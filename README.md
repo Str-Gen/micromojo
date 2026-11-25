@@ -32,7 +32,7 @@ def main() raises:
     print(loss.item())
 ```
 
-Each optimizer owns one parameter. Call `parameter()` in each forward pass to get the current tracked leaf. A successful `step()` installs a fresh leaf and retains the optimizer history. Earlier tensor handles still refer to their original values. Multiple backward calls on a leaf accumulate gradients until you call `zero_grad()` or use a fresh leaf.
+Each optimizer updates its registered leaf in place. Store the parameter in a layer or retrieve its handle with `parameter()`. Both handles see the same update. Call `zero_grad()` on the optimizer or parameter before the next independent training step. A step retains the accumulated gradient.
 
 - **Muon** accepts rank-two weights. Defaults match tinygrad 0.14.0 for learning rate (0.001), momentum (0.95), Nesterov momentum (enabled), weight decay (0.1), and Newton–Schulz iterations (5). Tall and wide weights both use the smaller Gram matrix.
 - **AdamW** accepts any supported shape, including scalar and vector parameters. Defaults are learning rate 0.001, betas 0.9 and 0.999, epsilon 1e-8, and decoupled weight decay 0.01.
@@ -44,7 +44,11 @@ Construct CPU tensors with `Tensor(value)` or `Tensor(flat_values, shape)`. Cons
 
 Both backends support broadcasting for `+`, `-`, `*`, and `/`, vector and batched matrix multiplication with `@`, `matmul()`, or `dot()`, `relu()`, and axis reductions. FP32 expressions can use `reciprocal()`, `sqrt()`, `rsqrt()`, `sin()`, `cos()`, `tan()`, `exp()`, `exp2()`, `log()`, and `log2()`. Mark leaves with `requires_grad=True` and call `backward()` on a scalar loss.
 
-Tensor copies share their graph node. The accessors `shape()`, `values()`, and `grad()` return independent lists. On GPU, `values()`, `grad()`, and `item()` synchronize and copy results to the host.
+Tensor copies share their graph node. Use `is_same(other)` to check node identity. The accessors `shape()`, `values()`, and `grad()` return independent lists. On GPU, `values()`, `grad()`, and `item()` synchronize and copy results to the host.
+
+For a nonscalar result, pass a same-shape, same-device seed to `backward(seed)`. Each call adds its contribution to the gradients of tracked leaves and intermediates. `grad_tensor()` returns a tensor handle that sees subsequent accumulation until `zero_grad()`. Use `output.gradient([x.copy()], seed)` for a differentiable result that leaves accumulated gradients untouched. Omit the seed for a scalar output.
+
+`detach()` returns an untracked alias of the same storage. `clone()` copies the values and preserves the gradient edge. `assign(source)` copies broadcast values into a leaf or an untracked view. Gradients through earlier expressions use the saved forward values.
 
 `Tensor.einsum(formula, operands)` accepts a list of FP32 tensors. It supports repeated labels for diagonals, ellipses for batch axes, and explicit or inferred output order. Matrix products and einsum support seeded backward through logical views. `qr()` returns full `(Q, R)`. `svd(full_matrices=False)` returns reduced `(U, S, Vt)`, and full factors are the default. QR and SVD require untracked finite FP32 input and compute on the host. GPU factors are copied back to the input device.
 

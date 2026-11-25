@@ -6,7 +6,7 @@ def train(x: Tensor, target: Tensor, weight: Tensor, bias: Tensor) raises:
     var weights = Muon(weight, lr=0.04, weight_decay=0.01)
     var biases = AdamW(bias, lr=0.02)
     for epoch in range(51):
-        var prediction = (x @ weights.parameter() + biases.parameter()).relu()
+        var prediction = (x @ weight + bias).relu()
         var error = prediction - target
         var loss = (error * error).mean()
         if epoch % 10 == 0:
@@ -14,8 +14,10 @@ def train(x: Tensor, target: Tensor, weight: Tensor, bias: Tensor) raises:
         loss.backward()
         weights.step()
         biases.step()
-    print("weight", weights.parameter().values())
-    print("bias", biases.parameter().values())
+        weights.zero_grad()
+        biases.zero_grad()
+    print("weight", weight.values())
+    print("bias", bias.values())
 
 
 def main() raises:

@@ -82,6 +82,38 @@ def test_saved_unary_input() raises:
     assert_almost_equal(x.grad()[0], Float32(0.6035534), atol=1e-6)
 
 
+def test_saved_unary_output() raises:
+    var x = Tensor(1, requires_grad=True)
+    var exponential = x.exp()
+    var positive = x.relu()
+    var expected = exponential.item()
+    exponential.detach().assign(Tensor(0))
+    positive.detach().assign(Tensor(0))
+    var loss = exponential + positive
+    loss.backward()
+    assert_almost_equal(x.grad()[0], expected + 1, atol=1e-6)
+    var first = loss.gradient([x.copy()])[0].copy()
+    assert_almost_equal(first.item(), expected + 1, atol=1e-6)
+    assert_almost_equal(
+        first.gradient([x.copy()])[0].item(), expected, atol=1e-6
+    )
+
+
+def test_strided_leaf_assignment() raises:
+    var base = Tensor([1, 2, 3, 4], [2, 2])
+    var leaf = Tensor.from_typed(
+        base.permute([1, 0]).as_typed(), requires_grad=True
+    )
+    var rhs = Tensor([10, 20], [2], requires_grad=True)
+    leaf.assign(rhs)
+    assert_equal(base.values(), [10, 10, 20, 20])
+    assert_equal(leaf.values(), [10, 20, 10, 20])
+    leaf.sum().backward()
+    assert_equal(leaf.grad(), [1, 1, 1, 1])
+    with assert_raises(contains="gradient is unavailable"):
+        _ = rhs.grad()
+
+
 def test_seeded_backward() raises:
     var x = Tensor([1, 2, 3, 4], [2, 2], requires_grad=True)
     var sums = x.sum(1)
@@ -93,6 +125,10 @@ def test_seeded_backward() raises:
     sums.backward(seed)
     sums.backward(seed)
     assert_equal(x.grad(), [4, 4, -6, -6])
+    var repeated = x + x
+    repeated.backward(x.grad_tensor())
+    assert_equal(repeated.grad(), [4, 4, -6, -6])
+    assert_equal(x.grad(), [12, 12, -18, -18])
     with assert_raises(contains="tracked output"):
         seed.backward(seed)
     var empty = Tensor([], [2, 0, 3], requires_grad=True)
@@ -225,6 +261,8 @@ def main() raises:
     test_graph_lifetime()
     test_relu_special_values()
     test_saved_unary_input()
+    test_saved_unary_output()
+    test_strided_leaf_assignment()
     test_seeded_backward()
     test_saved_reduction_weights()
     test_indexed_saved_positions()

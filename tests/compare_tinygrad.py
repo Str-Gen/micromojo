@@ -309,6 +309,104 @@ def stored_parameter(tensor):
             "same_handle": layer["weight"] is optimizer.params[0]}
 
 
+def gradient_seeds(tensor):
+    x = tensor("x").realize()
+    unused = tensor("unused")
+    square = x.square()
+    expected_error(lambda: square.gradient(x), AssertionError)
+    dx, missing, duplicate = square.gradient(x, unused, x, gradient=tensor("seed"))
+    # An unused target produces a deviceless constant in tinygrad.
+    missing = missing.clone(device=unused.device)
+    custom, = square.sum().gradient(x, gradient=tensor("scalar_seed"))
+    return {key: tensor_result(value) for key, value in {
+        "seeded": dx, "unused": missing, "duplicate": duplicate, "scalar_seeded": custom,
+    }.items()} | {"seed_error": "scalar_seed_required", "functional_is_pure": x.grad is None}
+
+
+def gradient_repeated(tensor):
+    x = tensor("x").realize()
+    shared = x.square()
+    loss = (shared.square() + shared).sum()
+    loss.backward()
+    first = x.grad
+    first_shared = shared.grad
+    result = {"first_leaf": tensor_result(first), "first_shared": tensor_result(first_shared)}
+    loss.backward()
+    result.update({"second_leaf": tensor_result(first), "second_shared": tensor_result(first_shared),
+                   "second_output": tensor_result(loss.grad), "same_leaf_grad": first is x.grad,
+                   "same_shared_grad": first_shared is shared.grad})
+    x.grad = None
+    loss.backward()
+    return result | {"reset_leaf": tensor_result(x.grad), "old_grad": tensor_result(first),
+                     "third_shared": tensor_result(first_shared), "reset_identity": x.grad is not first}
+
+
+def gradient_higher(tensor):
+    scalar = tensor("scalar").realize()
+    cubic, = (scalar ** 3).sum().gradient(scalar)
+    cubic_second, = cubic.sum().gradient(scalar)
+    x, seed = (tensor(name).realize() for name in ("matrix", "seed"))
+    first, = (x @ x).square().gradient(x, gradient=seed)
+    second, seed_grad = first.sum().gradient(x, seed)
+    values = tensor("product").realize()
+    dproduct, = values.prod(1).gradient(values, gradient=tensor("product_seed"))
+    ddproduct, = dproduct.sum().gradient(values)
+
+    signal = tensor("signal").realize()
+    # Reversal, padding, scan, and repeated reads contribute to both derivatives.
+    view = signal[::-1].pad((1, 0)).cumsum()
+    indexed = view[tensor("indices").int()]
+    dsignal, = indexed.square().sum().gradient(signal)
+    ddsignal, = dsignal.sum().gradient(signal)
+    return {key: tensor_result(value) for key, value in {
+        "cubic": cubic, "cubic_second": cubic_second,
+        "first": first, "second": second, "seed_grad": seed_grad, "dproduct": dproduct,
+        "ddproduct": ddproduct, "dsignal": dsignal, "ddsignal": ddsignal,
+    }.items()}
+
+
+def detach_assign(tensor):
+    x = tensor("x").realize()
+    detached = x.detach()
+    cloned = x.clone()
+    dx, dclone = (x * detached + cloned).sum().gradient(x, cloned)
+    dclone = dclone.clone(device=cloned.device)
+    Tensor.realize(dx, dclone, cloned)
+    result = {"dx": tensor_result(dx), "dclone": tensor_result(dclone),
+              "distinct_handle": detached is not x, "shared_storage": detached.uop.base is x.uop.base}
+    detached[:, 1:].assign(tensor("update")).realize()
+    result.update({"view_write": tensor_result(x), "clone_after_write": tensor_result(cloned),
+                   "self_assign": x.assign(x) is x})
+    x.assign(tensor("row")).realize()
+    return result | {"broadcast_write": tensor_result(x), "detached_after_write": tensor_result(detached)}
+
+
+def tied_parameter(tensor):
+    x, weight, target = (tensor(name).realize() for name in ("x", "weight", "target"))
+    optimizer = nn.optim.AdamW([weight], lr=0.02)
+    result = {"same_handle": weight is optimizer.params[0]}
+    with Context(TRAINING=1):
+        for step in range(3):
+            optimizer.zero_grad()
+            x.grad = None
+            output = x @ weight + weight @ x
+            loss = (output - target).square().sum()
+            loss.backward()
+            # Freeze the eager forward and its gradients before mutating the parameter.
+            Tensor.realize(output, loss, x.grad, weight.grad)
+            old_grad = weight.grad
+            expected_dx, expected_dw = tensor_result(x.grad), tensor_result(weight.grad)
+            optimizer.step()
+            result[f"retained_grad_{step}"] = weight.grad is old_grad
+            result[f"retained_weight_{step}"] = weight is optimizer.params[0]
+            result[f"replay_dx_{step}"] = expected_dx
+            result[f"replay_dw_{step}"] = expected_dw
+            for name, value in {"output": output, "loss": loss, "dx": x.grad,
+                                "dw": weight.grad, "weight": weight}.items():
+                result[f"{name}_{step}"] = tensor_result(value)
+    return result
+
+
 def elementwise_backward(tensor):
     x, y, weights = (tensor(name) for name in ("x", "y", "weights"))
     view = x[:, ::-1].permute(1, 0)
@@ -512,6 +610,11 @@ def svd(tensor):
 
 
 REFERENCE_CASES = {
+    "gradient_seeds": gradient_seeds,
+    "gradient_repeated": gradient_repeated,
+    "gradient_higher": gradient_higher,
+    "detach_assign": detach_assign,
+    "tied_parameter": tied_parameter,
     "matmul_vectors": matmul_vectors,
     "matmul_broadcast": matmul_broadcast,
     "matmul_empty": matmul_empty,
@@ -552,7 +655,9 @@ REDUCTION_CASES = ("axis_sum", "axis_reductions", "reduction_backward", "stable_
                    "typed_reductions", "scans_ordering")
 INDEX_CASES = ("indexed_reads", "gather_mask", "indexed_writes", "scatter_updates", "concat_split")
 LINALG_CASES = ("matmul_vectors", "matmul_broadcast", "matmul_empty", "einsum", "qr", "svd")
-OPEN_CASES = ("stored_parameter",)
+AUTOGRAD_CASES = ("stored_parameter", "gradient_seeds", "gradient_repeated", "gradient_higher",
+                  "detach_assign", "tied_parameter")
+OPEN_CASES = ()
 TENSOR_FIELDS = {"shape", "dtype", "device", "values"}
 
 
@@ -884,6 +989,15 @@ def fp32_tolerance(case, field):
         return 0, 0
     if case in ("matmul_vectors", "matmul_broadcast", "matmul_empty", "einsum"):
         return 0, 0  # Small binary fractions and integers throughout.
+    if case in ("gradient_seeds", "gradient_repeated", "detach_assign"):
+        return 0, 0
+    if case == "gradient_higher":
+        # Products include reciprocal rounding in the adjoint.
+        return (2e-6, 2e-7) if field in ("dproduct", "ddproduct") else (0, 0)
+    if case == "tied_parameter":
+        # Loss and gradient sums combine several rounded FP32 terms per update.
+        # Gradients can cancel to near zero even when individual terms are large.
+        return (2e-6, 1e-5) if field.startswith(("d", "replay_")) else (2e-6, 2e-6)
     if case == "svd":
         return 2e-5, 2e-6
     if case == "train_sgd":
@@ -1049,6 +1163,12 @@ def check_negative_controls(actual, expected, passed):
         require_rejection("QR factor norm", "qr.batch[0].orthogonality[0][0]",
                           lambda: compare_case("qr", wrong_q, expected["qr"], "CPU"))
 
+    if "tied_parameter" in passed:
+        missing_tied_path = deepcopy(actual["tied_parameter"])
+        missing_tied_path["dw_0"]["values"][0] *= 0.5
+        require_rejection("tied gradient", "tied_parameter.dw_0.values[0]", lambda: compare_case(
+            "tied_parameter", missing_tied_path, expected["tied_parameter"], "CPU"))
+
     layer_actual, layer_expected = actual["layer_relu_backward"], expected["layer_relu_backward"]
     wrong_dtype = deepcopy(layer_actual)
     wrong_dtype["loss"]["dtype"] = "float64"
@@ -1063,7 +1183,7 @@ def check_negative_controls(actual, expected, passed):
 
 def check_backend(inputs, backend, *, include_open):
     cases = (BASELINE[backend] + STORAGE_CASES + MOVEMENT_CASES + ("elementwise_backward",)
-             + REDUCTION_CASES + INDEX_CASES + LINALG_CASES + (OPEN_CASES if include_open else ()))
+             + REDUCTION_CASES + INDEX_CASES + LINALG_CASES + AUTOGRAD_CASES + (OPEN_CASES if include_open else ()))
     actual = run_mojo(backend, cases)
     expected = {name: reference_case(inputs, name) for name in cases}
     failed = False

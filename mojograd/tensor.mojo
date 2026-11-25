@@ -1,4 +1,4 @@
-from std.collections import Set
+from std.collections import Dict, Set
 from std.memory import ArcPointer
 
 
@@ -67,12 +67,15 @@ comptime _SCATTER = 31
 comptime _SCATTER_SUM = 32
 comptime _SCATTER_SUM_WITH_BASE = 33
 comptime _CAT = 34
+comptime _TAKE_BACK = 35
+comptime _CUMSUM_BACK = 36
+comptime _MASK = 37
 
 
 struct _Node:
     var data: _Array
     var layout: _Layout
-    var grad: Optional[_Array]
+    var grad: Optional[ArcPointer[Self]]
     var tracked: Bool
     var op: Int
     var parents: List[ArcPointer[Self]]
@@ -96,14 +99,24 @@ struct _Node:
         self.positions = []
 
     def accumulate(mut self, update: _Array) raises:
-        self.grad = self.gradient().binary[ADD](update)
+        if case .Some(grad) = self.grad:
+            ref data = grad[].data
+            data.buffer.copy_from(data.binary[ADD](update).buffer)
+        else:
+            self.grad = ArcPointer(
+                Self(
+                    update.saved_from(update),
+                    _Layout(self.layout.shape.copy(), self.layout.size),
+                    False,
+                )
+            )
 
     def dense(self) raises -> _Array:
         return self.data.dense(self.layout)
 
     def gradient(self) raises -> _Array:
         if case .Some(grad) = self.grad:
-            return grad.copy()
+            return grad[].data.copy()
         raise Error(
             "gradient is unavailable before backward or after zero_grad"
         )
@@ -196,6 +209,28 @@ struct Tensor(Copyable):
             other._node[].data.buffer
         )
 
+    def is_same(self, other: Self) -> Bool:
+        """Return whether both handles refer to the same tensor."""
+        return Pointer(to=self._node[]) == Pointer(to=other._node[])
+
+    def detach(self) -> Self:
+        """Share the allocation and layout without propagating gradients."""
+        ref node = self._node[]
+        return Self(
+            ArcPointer(_Node(node.data.copy(), node.layout.copy(), False))
+        )
+
+    def clone(self) raises -> Self:
+        """Copy logical values to independent storage and preserve the gradient edge.
+        """
+        ref node = self._node[]
+        return self._result(
+            _Array(node.data.buffer.dense(node.layout, copy=True)),
+            _Layout(self.shape(), node.layout.size),
+            _RESHAPE,
+            [self._node.copy()],
+        )
+
     def as_strided(
         self, var shape: List[Int], var strides: List[Int], offset: Int = 0
     ) raises -> Self:
@@ -217,6 +252,14 @@ struct Tensor(Copyable):
 
     def grad(self) raises -> List[Float32]:
         return self._node[].gradient().read()
+
+    def grad_tensor(self) raises -> Self:
+        """Return the shared accumulated gradient until the next zero_grad."""
+        if case .Some(grad) = self._node[].grad:
+            return Self(grad.copy())
+        raise Error(
+            "gradient is unavailable before backward or after zero_grad"
+        )
 
     def item(self) raises -> Float32:
         if self._node[].layout.size != 1:
@@ -296,7 +339,8 @@ struct Tensor(Copyable):
             comptime if op == SIN or op == COS or op == LOG or op == LOG2:
                 result._node[].saved = [input.saved_from(node.data)]
             else:
-                result._node[].saved = [result._node[].data.copy()]
+                ref output = result._node[].data
+                result._node[].saved = [output.saved_from(output)]
         return result^
 
     def reciprocal(self) raises -> Self:
@@ -702,8 +746,22 @@ struct Tensor(Copyable):
         return self._scatter[True, idx](axis, index, source, include_self)
 
     def assign(self, source: Self) raises:
-        """Write broadcast values through this untracked view."""
-        self.as_typed().assign(source._typed_view())
+        """Assign broadcast values to a leaf or through an untracked view."""
+        ref node = self._node[]
+        if self.is_same(source):
+            return
+        if node.tracked and node.op != _LEAF:
+            raise Error("assign requires a leaf or an untracked view")
+        ref src = source._node[]
+        if (
+            node.layout.shape == src.layout.shape
+            and node.layout.contiguous()
+            and node.layout.offset == 0
+            and node.layout.size == node.data.size()
+        ):
+            node.data.buffer.copy_from(src.dense().buffer)
+        else:
+            self._typed_view().assign(source._typed_view())
 
     def set_index[
         idx: DType
@@ -746,7 +804,8 @@ struct Tensor(Copyable):
         var result = self._result(data^, layout^, RELU, [self._node.copy()])
         if result._node[].tracked:
             # Positive outputs identify the same ReLU mask as positive inputs.
-            result._node[].saved = [result._node[].data.copy()]
+            ref output = result._node[].data
+            result._node[].saved = [output.saved_from(output)]
         return result^
 
     def _reduce[
@@ -767,10 +826,10 @@ struct Tensor(Copyable):
         var result = self._result(total^, kept^, graph_op, [self._node.copy()])
         if result._node[].tracked:
             comptime if op == _MUL_REDUCE:
+                ref output = result._node[].data
                 result._node[].saved = [
-                    _product_weights(
-                        input, result._node[].data, plan.kept, node.layout.shape
-                    )
+                    input.saved_from(node.data),
+                    output.saved_from(output),
                 ]
             elif op != _ADD_REDUCE:
                 var expanded = result._node[].data.remap[False](
@@ -815,13 +874,16 @@ struct Tensor(Copyable):
         return self.prod(axes=[axis], keepdim=keepdim)
 
     def cumsum(self, axis: Int = 0) raises -> Self:
+        return self._cumsum[False](axis)
+
+    def _cumsum[reverse: Bool](self, axis: Int) raises -> Self:
         ref node = self._node[]
         var lines = _AxisLines(node.layout.shape, axis, node.layout.size)
-        var data = node.dense().scan_sum(lines)
+        var data = node.dense().scan_sum[reverse](lines)
         var result = self._result(
             data^,
             _Layout(self.shape(), node.layout.size),
-            _CUMSUM,
+            _CUMSUM_BACK if reverse else _CUMSUM,
             [self._node.copy()],
         )
         if result._node[].tracked:
@@ -959,23 +1021,73 @@ struct Tensor(Copyable):
 
     def backward(self) raises:
         """Differentiate a tracked scalar with a unit seed."""
-        ref node = self._node[]
-        if node.layout.shape or not node.tracked:
+        if self._node[].layout.shape or not self._node[].tracked:
             raise Error("backward requires a tracked scalar output")
-        self._backward(node.data.filled(1, 1))
+        self._backward(self._unit_seed())
 
     def backward(self, gradient: Self) raises:
         """Accumulate gradients from an explicit seed of the output shape."""
-        ref node = self._node[]
-        ref seed = gradient._node[]
-        if not node.tracked:
+        if not self._node[].tracked:
             raise Error("backward requires a tracked output")
-        if node.layout.shape != seed.layout.shape:
-            raise Error("backward seed shape must match the output")
-        node.data.check_device(seed.data)
-        self._backward(seed.dense())
+        self._check_seed(gradient)
+        # A supplied seed can itself be a gradient that this pass accumulates.
+        self._backward(gradient.detach().clone())
 
-    def _backward(self, seed: _Array) raises:
+    def _backward(self, seed: Self) raises:
+        var order = self._gradient_order()
+        var gradients = self._differentiate(order, seed, False)
+        for tape_node in order:
+            ref node = tape_node[]
+            var key = Int(Pointer(to=node))
+            if key in gradients:
+                node.accumulate(gradients[key]._node[].dense())
+            else:
+                node.accumulate(node.data.filled(node.layout.size, 0))
+
+    def gradient(self, targets: List[Self]) raises -> List[Self]:
+        """Return gradients of a scalar with a unit seed."""
+        return self.gradient(targets, self._unit_seed())
+
+    def gradient(
+        self, targets: List[Self], gradient: Self
+    ) raises -> List[Self]:
+        """Return differentiable gradients without mutating accumulated gradients.
+        """
+        self._check_seed(gradient)
+        var gradients = self._differentiate(
+            self._gradient_order(), gradient, True
+        )
+        var results = List[Self](capacity=len(targets))
+        for target in targets:
+            ref node = target._node[]
+            var key = Int(Pointer(to=node))
+            if key in gradients:
+                results.append(gradients[key].copy())
+            else:
+                results.append(
+                    Self(
+                        node.data.filled(node.layout.size, 0),
+                        target.shape(),
+                        False,
+                    )
+                )
+        return results^
+
+    def _unit_seed(self) raises -> Self:
+        ref node = self._node[]
+        if node.layout.shape:
+            raise Error(
+                "a non-scalar output requires an explicit gradient seed"
+            )
+        return Self(node.data.filled(1, 1), [], False)
+
+    def _check_seed(self, seed: Self) raises:
+        ref node = self._node[]
+        if node.layout.shape != seed._node[].layout.shape:
+            raise Error("backward seed shape must match the output")
+        node.data.check_device(seed._node[].data)
+
+    def _gradient_order(self) -> List[ArcPointer[_Node]]:
         # Iterative postorder visits each tracked node once, even on shared paths.
         var seen = Set[Int]()
         var order = List[ArcPointer[_Node]]()
@@ -991,16 +1103,25 @@ struct Tensor(Copyable):
             if key in seen:
                 continue
             seen.add(key)
-            if node.op != _LEAF or not node.grad:
-                node.grad = node.data.filled(node.layout.size, 0)
             stack.append((entry[0].copy(), True))
             for parent in node.parents:
                 if parent[].tracked:
                     stack.append((parent.copy(), False))
 
-        self._node[].accumulate(seed)
+        return order^
+
+    def _differentiate(
+        self, order: List[ArcPointer[_Node]], seed: Self, record: Bool
+    ) raises -> Dict[Int, Self]:
+        var gradients = Dict[Int, Self]()
+        gradients[Int(Pointer(to=self._node[]))] = seed.copy()
         for i in reversed(range(len(order))):
-            _propagate(order[i][])
+            ref current = order[i][]
+            var key = Int(Pointer(to=current))
+            if key in gradients:
+                var incoming = gradients[key].copy()
+                _propagate(order[i], incoming, record, gradients)
+        return gradients^
 
     def zero_grad(self):
         self._node[].grad = None
@@ -1030,155 +1151,340 @@ def _append_fp32(mut output: List[Float32], values: List[Float64]):
         output.append(Float32(value))
 
 
-def _product_weights(
-    input: _Array, product: _Array, kept: List[Int], shape: List[Int]
-) raises -> _Array:
-    if input.size() == 0:
-        return input.copy()
-
-    var zeros = input.binary[EQUAL](input.filled(1, 0))
-    var safe_input = input.binary[ADD](zeros)
-    var zero_count = zeros.remap[True](kept, shape, product.size())
-    var nonzero_product = safe_input.remap[True, _MUL_REDUCE](
-        kept, shape, product.size()
-    )
-    # Exactly one zero receives the product of all other factors.
-    var at_zero = zero_count.binary[MASK_EQUAL](nonzero_product, s=1)
-    var zero_weights = zeros.binary[MASK_EQUAL](
-        at_zero.remap[False](kept, shape, input.size()), s=1
-    )
-    var quotient = product.remap[False](kept, shape, input.size()).binary[MUL](
-        safe_input.unary[RECIPROCAL]()
-    )
-    return zero_weights.binary[ADD](zeros.binary[MASK_EQUAL](quotient, s=0))
+def _add_gradient(
+    mut gradients: Dict[Int, Tensor], parent: ArcPointer[_Node], update: Tensor
+) raises:
+    var key = Int(Pointer(to=parent[]))
+    if key in gradients:
+        gradients[key] = gradients[key] + update
+    else:
+        gradients[key] = update.copy()
 
 
-def _propagate_take(node: _Node, grad: _Array) raises:
-    ref parent = node.parents[0][]
-    var update = List[Float32](length=parent.layout.size, fill=0)
-    var incoming = grad.read()
+def _saved_value(
+    data: _Array, shape: List[Int], original: ArcPointer[_Node], record: Bool
+) raises -> Tensor:
+    # The derivative uses the old values but still depends on the original node.
+    var value = Tensor(data.copy(), shape.copy(), record and original[].tracked)
+    if value._node[].tracked:
+        value._node[].op = _EXPAND
+        value._node[].parents = [original.copy()]
+    return value^
+
+
+def _kept_axes(kept: List[Int], full: List[Int]) -> List[Int]:
+    var axes = List[Int]()
+    var leading = len(full) - len(kept)
+    for axis in range(len(full)):
+        if axis < leading or kept[axis - leading] != full[axis]:
+            axes.append(axis)
+    return axes^
+
+
+def _unbroadcast(gradient: Tensor, shape: List[Int]) raises -> Tensor:
+    return gradient.sum(axes=_kept_axes(shape, gradient.shape())).reshape(
+        shape.copy()
+    )
+
+
+def _take_adjoint(
+    grad: Tensor, shape: List[Int], size: Int, positions: List[Int]
+) raises -> Tensor:
+    var update = List[Float32](length=size, fill=0)
+    var incoming = grad.values()
     for i in range(len(incoming)):
-        var position = node.positions[i]
+        var position = positions[i]
         if position >= 0:
             update[position] += incoming[i]
-    parent.accumulate(_Array(grad.buffer.from_host(update^)))
+    var result = grad._result(
+        _Array(grad._node[].data.buffer.from_host(update^)),
+        _Layout(shape.copy(), size),
+        _TAKE_BACK,
+        [grad._node.copy()],
+    )
+    if result._node[].tracked:
+        result._node[].positions = positions.copy()
+    return result^
 
 
-def _propagate_scatter(node: _Node, grad: _Array) raises:
-    ref base = node.parents[0][]
-    ref source = node.parents[1][]
-    if base.tracked and node.op == _SCATTER_SUM_WITH_BASE:
-        base.accumulate(grad)
-    if source.tracked or (base.tracked and node.op != _SCATTER_SUM_WITH_BASE):
-        var incoming = grad.read()
-        if source.tracked:
-            var updates = List[Float32](capacity=len(node.positions))
-            for position in node.positions:
-                updates.append(0 if position < 0 else incoming[position])
-            source.accumulate(_Array(grad.buffer.from_host(updates^)))
-        if base.tracked and node.op != _SCATTER_SUM_WITH_BASE:
+def _masked_value(value: Tensor, mask: _Array) raises -> Tensor:
+    ref node = value._node[]
+    var result = value._result(
+        mask.binary[MASK_EQUAL](node.dense(), s=1),
+        _Layout(value.shape(), node.layout.size),
+        _MASK,
+        [value._node.copy()],
+    )
+    if result._node[].tracked:
+        result._node[].saved = [mask.copy()]
+    return result^
+
+
+def _propagate_scatter(
+    node: _Node, grad: Tensor, mut gradients: Dict[Int, Tensor]
+) raises:
+    ref base = node.parents[0]
+    ref source = node.parents[1]
+    if source[].tracked:
+        _add_gradient(
+            gradients,
+            source,
+            grad._take(
+                _Selection(source[].layout.shape.copy(), node.positions.copy())
+            ),
+        )
+    if base[].tracked:
+        var update = grad.copy()
+        if node.op != _SCATTER_SUM_WITH_BASE:
+            var mask = List[Float32](length=node.layout.size, fill=1)
             for position in node.positions:
                 if position >= 0:
-                    incoming[position] = 0
-            base.accumulate(_Array(grad.buffer.from_host(incoming^)))
+                    mask[position] = 0
+            update = _masked_value(
+                grad, _Array(node.data.buffer.from_host(mask^))
+            )
+        _add_gradient(gradients, base, update)
 
 
-def _propagate_cat(node: _Node, grad: _Array) raises:
-    ref left = node.parents[0][]
-    ref right = node.parents[1][]
+def _propagate_cat(
+    node: _Node, grad: Tensor, mut gradients: Dict[Int, Tensor]
+) raises:
     var axis = node.axis
-    var sizes: List[Int] = [left.layout.shape[axis], right.layout.shape[axis]]
+    var sizes: List[Int] = [
+        node.parents[0][].layout.shape[axis],
+        node.parents[1][].layout.shape[axis],
+    ]
     var parts = _split_slices(node.layout.shape, sizes, axis)
-    var layout = _Layout(node.layout.shape.copy(), node.layout.size)
     for i in range(2):
-        ref parent = node.parents[i][]
-        if parent.tracked:
-            parent.accumulate(grad.dense(_slice(layout, parts[i]).forward))
+        if node.parents[i][].tracked:
+            _add_gradient(gradients, node.parents[i], grad.slice(parts[i]))
 
 
-def _propagate(node: _Node) raises:
+def _matrix_transpose(value: Tensor) raises -> Tensor:
+    var rank = len(value._node[].layout.shape)
+    var axes = _all_axes(rank)
+    axes[rank - 2] = rank - 1
+    axes[rank - 1] = rank - 2
+    return value.permute(axes)
+
+
+def _propagate_matmul(
+    node: _Node, grad: Tensor, record: Bool, mut gradients: Dict[Int, Tensor]
+) raises:
+    if not node.saved:
+        # An empty output or contraction contributes zero to both inputs.
+        return
+    ref a = node.parents[0]
+    ref b = node.parents[1]
+    if record:
+        if a[].tracked:
+            var right = _saved_value(node.saved[1], b[].layout.shape, b, True)
+            _add_gradient(gradients, a, grad @ _matrix_transpose(right))
+        if b[].tracked:
+            var left = _saved_value(node.saved[0], a[].layout.shape, a, True)
+            _add_gradient(gradients, b, _matrix_transpose(left) @ grad)
+        return
+
+    var rank = len(a[].layout.shape)
+    var m = a[].layout.shape[rank - 2]
+    var k = a[].layout.shape[rank - 1]
+    var n = b[].layout.shape[rank - 1]
+    var batches = node.layout.size // m // n
+    var incoming = grad._node[].dense()
+    if a[].tracked:
+        _add_gradient(
+            gradients,
+            a,
+            Tensor(
+                incoming.matmul[MAT_BT](node.saved[1], m, n, k, batches),
+                a[].layout.shape.copy(),
+                False,
+            ),
+        )
+    if b[].tracked:
+        _add_gradient(
+            gradients,
+            b,
+            Tensor(
+                node.saved[0].matmul[MAT_AT](incoming, k, m, n, batches),
+                b[].layout.shape.copy(),
+                False,
+            ),
+        )
+
+
+def _product_gradient(
+    node: ArcPointer[_Node], grad: Tensor, record: Bool
+) raises -> Tensor:
+    ref output = node[]
+    ref parent = output.parents[0]
+    ref shape = parent[].layout.shape
+    ref kept = output.layout.shape
+    var expanded = grad.expand(shape.copy())
+    if parent[].layout.size == 0:
+        return expanded^
+
+    var input = _saved_value(output.saved[0], shape, parent, record)
+    var product = _saved_value(output.saved[1], kept, node, record).expand(
+        shape.copy()
+    )
+    var axes = _kept_axes(kept, shape)
+    var zeros = output.saved[0].binary[EQUAL](output.saved[0].filled(1, 0))
+    var ones = zeros.filled(1, 1)
+    var nonzeros = ones.binary[SUB](zeros)
+    var safe = _masked_value(input, nonzeros) + Tensor(
+        zeros.copy(), shape.copy(), False
+    )
+    var count = zeros.remap[True](kept, shape, output.layout.size)
+    var single_zero = count.binary[EQUAL](ones).remap[False](
+        kept, shape, parent[].layout.size
+    )
+    var zero_weights = _masked_value(
+        safe.prod(axes=axes, keepdim=True).expand(shape.copy()),
+        single_zero.binary[MUL](zeros),
+    )
+    var nonzero_weights = _masked_value(product / safe, nonzeros)
+    return expanded * (zero_weights + nonzero_weights)
+
+
+def _propagate(
+    tape_node: ArcPointer[_Node],
+    grad: Tensor,
+    record: Bool,
+    mut gradients: Dict[Int, Tensor],
+) raises:
+    ref node = tape_node[]
     if node.op == _LEAF:
         return
-    ref a = node.parents[0][]
-    var grad = node.gradient()
-    if node.op == MAT:
-        if not node.saved:
-            # An empty output or contraction contributes zero to both inputs.
-            return
-        ref b = node.parents[1][]
-        var rank = len(a.layout.shape)
-        var m = a.layout.shape[rank - 2]
-        var k = a.layout.shape[rank - 1]
-        var n = b.layout.shape[rank - 1]
-        var batches = node.layout.size // m // n
-        if a.tracked:
-            a.accumulate(grad.matmul[MAT_BT](node.saved[1], m, n, k, batches))
-        if b.tracked:
-            b.accumulate(node.saved[0].matmul[MAT_AT](grad, k, m, n, batches))
-    elif node.op == _TAKE:
-        _propagate_take(node, grad)
-    elif _SCATTER <= node.op <= _SCATTER_SUM_WITH_BASE:
-        _propagate_scatter(node, grad)
-    elif node.op == _CAT:
-        _propagate_cat(node, grad)
-    elif len(node.parents) == 2:
-        for side in range(2):
-            ref parent = node.parents[side][]
-            if not parent.tracked:
-                continue
-            var update = grad.copy()
-            if node.op == MUL:
-                update = update.binary[MUL](node.saved[1 - side])
-            elif side == 1 and node.op == SUB:
-                update = update.scale(-1)
-            parent.accumulate(
-                update.remap[True](
-                    parent.layout.shape, node.layout.shape, parent.layout.size
-                )
+    ref a = node.parents[0]
+    match node.op:
+        case == MAT:
+            _propagate_matmul(node, grad, record, gradients)
+        case == _TAKE:
+            _add_gradient(
+                gradients,
+                a,
+                _take_adjoint(
+                    grad, a[].layout.shape, a[].layout.size, node.positions
+                ),
             )
-    elif node.op == _CUMSUM:
-        var lines = _AxisLines(a.layout.shape, node.axis, a.layout.size)
-        a.accumulate(grad.scan_sum[True](lines))
-    elif node.op == _SUM or node.op == _EXTREME or node.op == _PRODUCT:
-        if node.op == _EXTREME:
-            grad = grad.binary[MUL](node.saved[1])
-        var expanded = grad.remap[False](
-            node.layout.shape, a.layout.shape, a.layout.size
-        )
-        if node.op == _EXTREME or node.op == _PRODUCT:
-            expanded = expanded.binary[MUL](node.saved[0])
-        a.accumulate(expanded)
-    elif node.op == RELU:
-        a.accumulate(grad.binary[RELU_BACK](node.saved[0]))
-    elif RECIPROCAL <= node.op <= LOG2:
-        ref saved = node.saved[0]
-        var derivative: _Array
-        match node.op:
-            case == RECIPROCAL:
-                derivative = saved.binary[MUL](saved).scale(-1)
-            case == SQRT:
-                derivative = saved.unary[RECIPROCAL]().scale(0.5)
-            case == SIN:
-                derivative = saved.unary[COS]()
-            case == COS:
-                derivative = saved.unary[SIN]().scale(-1)
-            case == LOG:
-                derivative = saved.unary[RECIPROCAL]()
-            case == LOG2:
-                derivative = saved.unary[RECIPROCAL]().scale(1.4426950408889634)
-            case == EXP2:
-                derivative = saved.scale(0.6931471805599453)
-            case _:
-                derivative = saved.copy()
-        a.accumulate(grad.binary[MUL](derivative))
-    elif node.op == _MOVE:
-        if case .Some(inverse) = node.inverse:
-            a.accumulate(grad.dense(inverse))
-        else:
-            raise Error("movement gradient requires an inverse layout")
-    elif node.op == _EXPAND:
-        a.accumulate(
-            grad.remap[True](a.layout.shape, node.layout.shape, a.layout.size)
-        )
-    else:
-        a.accumulate(grad)
+        case == _TAKE_BACK:
+            _add_gradient(
+                gradients,
+                a,
+                grad._take(
+                    _Selection(a[].layout.shape.copy(), node.positions.copy())
+                ),
+            )
+        case == _SCATTER | == _SCATTER_SUM | == _SCATTER_SUM_WITH_BASE:
+            _propagate_scatter(node, grad, gradients)
+        case == _CAT:
+            _propagate_cat(node, grad, gradients)
+        case == ADD | == SUB | == MUL:
+            for side in range(2):
+                ref parent = node.parents[side]
+                if not parent[].tracked:
+                    continue
+                var update = grad.copy()
+                if node.op == MUL:
+                    update = update * _saved_value(
+                        node.saved[1 - side],
+                        node.layout.shape,
+                        node.parents[1 - side],
+                        record,
+                    )
+                elif side == 1 and node.op == SUB:
+                    update = -update
+                _add_gradient(
+                    gradients,
+                    parent,
+                    _unbroadcast(update, parent[].layout.shape),
+                )
+        case == _CUMSUM:
+            _add_gradient(gradients, a, grad._cumsum[True](node.axis))
+        case == _CUMSUM_BACK:
+            _add_gradient(gradients, a, grad.cumsum(node.axis))
+        case == _SUM:
+            _add_gradient(gradients, a, grad.expand(a[].layout.shape.copy()))
+        case == _EXTREME:
+            var ties = Tensor(
+                node.saved[1].copy(), node.layout.shape.copy(), False
+            )
+            var mask = Tensor(
+                node.saved[0].copy(), a[].layout.shape.copy(), False
+            )
+            _add_gradient(
+                gradients,
+                a,
+                (grad * ties).expand(a[].layout.shape.copy()) * mask,
+            )
+        case == _PRODUCT:
+            _add_gradient(
+                gradients, a, _product_gradient(tape_node, grad, record)
+            )
+        case == _MASK:
+            _add_gradient(gradients, a, _masked_value(grad, node.saved[0]))
+        case == RELU:
+            var one = node.saved[0].filled(1, 1)
+            _add_gradient(
+                gradients,
+                a,
+                _masked_value(grad, one.binary[RELU_BACK](node.saved[0])),
+            )
+        case == _MOVE:
+            if not node.inverse:
+                raise Error("movement gradient requires an inverse layout")
+            ref inverse = node.inverse.value()
+            var update: Tensor
+            if record and grad._node[].tracked:
+                var positions = List[Int](capacity=inverse.size)
+                for i in range(inverse.size):
+                    positions.append(inverse.position(i))
+                update = grad._take(
+                    _Selection(inverse.shape.copy(), positions^)
+                )
+            else:
+                update = Tensor(
+                    grad._node[].dense().dense(inverse),
+                    inverse.shape.copy(),
+                    False,
+                )
+            _add_gradient(gradients, a, update)
+        case == _EXPAND:
+            _add_gradient(gradients, a, _unbroadcast(grad, a[].layout.shape))
+        case == _RESHAPE:
+            _add_gradient(gradients, a, grad.reshape(a[].layout.shape.copy()))
+        case _:
+            _add_gradient(
+                gradients, a, grad * _unary_derivative(tape_node, record)
+            )
+
+
+def _unary_derivative(
+    tape_node: ArcPointer[_Node], record: Bool
+) raises -> Tensor:
+    ref node = tape_node[]
+    var from_input = (
+        node.op == SIN or node.op == COS or node.op == LOG or node.op == LOG2
+    )
+    var original = node.parents[0].copy() if from_input else tape_node.copy()
+    var saved = _saved_value(node.saved[0], node.layout.shape, original, record)
+    match node.op:
+        case == RECIPROCAL:
+            return -saved.square()
+        case == SQRT:
+            return saved.reciprocal()._scaled(0.5)
+        case == SIN:
+            return saved.cos()
+        case == COS:
+            return -saved.sin()
+        case == LOG:
+            return saved.reciprocal()
+        case == LOG2:
+            return saved.reciprocal()._scaled(1.4426950408889634)
+        case == EXP2:
+            return saved._scaled(0.6931471805599453)
+        case == EXP:
+            return saved^
+        case _:
+            raise Error("missing gradient rule")

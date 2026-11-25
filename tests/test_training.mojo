@@ -24,11 +24,12 @@ struct Factory:
 def check_optimizers(
     factory: Factory, shape: List[Int], expected: List[Float32]
 ) raises:
-    var weights = Muon(
-        factory.tensor([1, -2, 0.5, 3, -0.25, 0], shape.copy(), tracked=True),
-        lr=0.02,
+    var w = factory.tensor(
+        [1, -2, 0.5, 3, -0.25, 0], shape.copy(), tracked=True
     )
-    var biases = AdamW(factory.tensor([0.5, -1, 2], [3], tracked=True), lr=0.02)
+    var b = factory.tensor([0.5, -1, 2], [3], tracked=True)
+    var weights = Muon(w, lr=0.02)
+    var biases = AdamW(b, lr=0.02)
     with assert_raises(contains="backward"):
         weights.step()
     with assert_raises(contains="backward"):
@@ -39,19 +40,21 @@ def check_optimizers(
         [-1, 2, 0.25, 3, 7, -5],
     ]
     for g in grads:
-        var w = weights.parameter()
-        var b = biases.parameter()
         var loss = (w * factory.tensor(g.copy(), shape.copy())).sum() + (
             b * factory.tensor([g[0], g[1], g[2]], [3])
         ).sum()
         loss.backward()
         weights.step()
         biases.step()
+        weights.zero_grad()
+        biases.zero_grad()
+    assert_equal(w.is_same(weights.parameter()), True)
+    assert_equal(b.is_same(biases.parameter()), True)
     # Independent tinygrad 0.14.0 reference after three updates.
-    var actual = weights.parameter().values()
+    var actual = w.values()
     for i in range(len(actual)):
         assert_almost_equal(actual[i], expected[i], atol=2e-6)
-    var bias = biases.parameter().values()
+    var bias = b.values()
     var expected_bias: List[Float32] = [0.48572409, -1.03144872, 1.97139466]
     for i in range(3):
         assert_almost_equal(bias[i], expected_bias[i], atol=2e-6)

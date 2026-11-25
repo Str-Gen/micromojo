@@ -1,6 +1,6 @@
 # tinygrad 0.14.0 behavior inventory
 
-The [tracked report](tinygrad-inventory.tsv) has 463 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 77 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 47 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
+The [tracked report](tinygrad-inventory.tsv) has 468 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 77 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 52 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
 
 ## Reproduce
 
@@ -36,9 +36,9 @@ uv run --script tests/compare_tinygrad.py --include-open
 pixi run --locked mojo run -I . tests/run_fixtures.mojo tests/fixtures/tinygrad.tsv cpu stored_parameter
 ```
 
-Storage fixture values compare exactly. The layer and open-case FP32 values allow an absolute tolerance of `1e-6` for backend rounding. SGD retains the original relative tolerance of `1e-5` and absolute tolerance of `1e-6`. Muon and AdamW retain absolute tolerances of `2e-6` for losses and `1e-5` for parameters. Discrete fields use exact comparison.
+Storage fixture values compare exactly. The layer and stored-parameter FP32 values allow an absolute tolerance of `1e-6` for backend rounding. SGD retains the original relative tolerance of `1e-5` and absolute tolerance of `1e-6`. Muon and AdamW retain absolute tolerances of `2e-6` for losses and `1e-5` for parameters. Discrete fields use exact comparison.
 
-The named CPU replay rejects seven negative controls at specific fields. The native runner reduces the axis fixture on both axes so the comparator can reject the alternate output shape. The other controls swap tied top-k indices, replace a softmax NaN with zero, undercount a repeated gather gradient, scale a QR factor, change a dtype label, and flip a gradient sign. Four pointwise controls exercise signs and nonfinite values.
+The named CPU replay rejects eight negative controls at specific fields. The native runner reduces the axis fixture on both axes so the comparator can reject the alternate output shape. The other controls swap tied top-k indices, replace a softmax NaN with zero, undercount a repeated gather gradient, scale a QR factor, undercount a tied weight gradient, change a dtype label, and flip a gradient sign. Four pointwise controls exercise signs and nonfinite values.
 
 ## Session 02 evidence
 
@@ -152,3 +152,18 @@ The product and einsum fixtures compare exactly because their intermediates fit 
 The FP32 matrix kernel runs on the selected device. Broadcast inputs are materialized for nonempty products. Einsum multiplies aligned operands before reducing and uses host staging for diagonals on GPU storage. QR and SVD compute on the host with FP64 intermediates and return FP32 factors to the original device. SVD treats singular values at or below `1e-15` times the input Frobenius norm as numerically zero. Typed products, explicit accumulation dtypes, decomposition gradients, and broader ill-conditioned and nonfinite behavior remain open. See the [matmul benchmark](../benchmarks/README.md) for timing, memory and GPU replay commands.
 
 The named GPU runner and the MAX comparison benchmark compile for `sm_120`. NVML initialization fails with code 9 before any GPU assertions or timing. The v0.2 through v0.9 gates remain open and the package version stays at 0.1.0.
+
+## Session 10 autograd and mutation evidence
+
+| Fixture | CPU coverage against tinygrad 0.14.0 |
+| --- | --- |
+| `stored_parameter` | The formerly open AdamW case checks identity and values through a stored handle and the optimizer's handle. |
+| `gradient_seeds` | Explicit scalar and array seeds, rejection of a missing nonscalar seed, unused and duplicate targets, and an untouched accumulated gradient. |
+| `gradient_repeated` | Three calls through a shared intermediate. Leaf and intermediate gradient handles remain live through accumulation. Reset separates the old and new gradient handles. |
+| `gradient_higher` | Second derivatives of the upstream cubic case, a tied matrix product with a tracked seed, products with and without zeros, and a reversed, padded scan with repeated indexed reads. |
+| `detach_assign` | Gradient flow through clone and isolation through detach. Checks detached view writes, independent clone values, self-assignment and broadcast leaf assignment. |
+| `tied_parameter` | Three AdamW steps using the same matrix in both product operands. Checks output, loss, both gradients, weight values, and parameter and gradient identity after each update. A fresh backward pass on the old loss matches its original gradients exactly in Mojo. The oracle captures the gradients before each update. |
+
+Discrete observations and the integer-valued derivatives compare exactly. The product derivatives allow relative tolerance `2e-6` and absolute tolerance `2e-7` for reciprocal rounding. The tied training case allows `2e-6` relative tolerance and `2e-6` absolute tolerance for values and losses, with `1e-5` absolute tolerance for gradients that combine rounded terms. The oracle materializes deviceless constant gradients on the target's device for comparison. Native assertions also exercise writes through a strided tracked leaf and first and second derivatives after writes to unary outputs through detached aliases.
+
+The named runner builds for `sm_120`. NVML initialization fails with code 9 before any GPU assertion. Typed autograd, mutation through tracked expressions and indexed views, differentiation of accumulated `grad_tensor()` values, and implicit recording for untracked inputs remain open. The v0.2 through v0.10 gates remain open and the package stays at 0.1.0.

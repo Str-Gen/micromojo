@@ -2,7 +2,7 @@
 
 from std.sys import argv
 from std.math import inf, isnan, nan
-from std.testing import assert_raises
+from std.testing import assert_equal, assert_raises
 
 from mojograd import AdamW, GPU, Muon, Slice, Tensor, TypedTensor
 
@@ -167,6 +167,8 @@ def train_muon_adamw(fixture: Fixture) raises:
         loss.backward()
         weights.step()
         biases.step()
+        weights.zero_grad()
+        biases.zero_grad()
     fixture.emit("weight", weights.parameter())
     fixture.emit("bias", biases.parameter())
 
@@ -575,10 +577,144 @@ def stored_parameter(fixture: Fixture) raises:
     var registered = optimizer.parameter()
     fixture.emit("stored", stored)
     fixture.emit("registered", registered)
-    var same_handle = Pointer(to=stored._node[]) == Pointer(
-        to=registered._node[]
+    fixture.emit_bool("same_handle", stored.is_same(registered))
+
+
+def gradient_seeds(fixture: Fixture) raises:
+    var x = fixture.tensor("x", tracked=True)
+    var unused = fixture.tensor("unused", tracked=True)
+    var square = x.square()
+    with assert_raises(contains="explicit gradient seed"):
+        _ = square.gradient([x.copy()])
+    var gradients = square.gradient(
+        [x.copy(), unused.copy(), x.copy()], fixture.tensor("seed")
     )
-    fixture.emit_bool("same_handle", same_handle)
+    fixture.emit("seeded", gradients[0])
+    fixture.emit("unused", gradients[1])
+    fixture.emit("duplicate", gradients[2])
+    fixture.emit(
+        "scalar_seeded",
+        square.sum().gradient([x.copy()], fixture.tensor("scalar_seed"))[0],
+    )
+    fixture.emit_string("seed_error", "scalar_seed_required")
+    with assert_raises(contains="gradient is unavailable"):
+        _ = x.grad()
+    fixture.emit_bool("functional_is_pure", True)
+
+
+def gradient_repeated(fixture: Fixture) raises:
+    var x = fixture.tensor("x", tracked=True)
+    var shared = x.square()
+    var loss = (shared.square() + shared).sum()
+    loss.backward()
+    var first = x.grad_tensor()
+    var first_shared = shared.grad_tensor()
+    fixture.emit("first_leaf", first)
+    fixture.emit("first_shared", first_shared)
+    loss.backward()
+    fixture.emit("second_leaf", first)
+    fixture.emit("second_shared", first_shared)
+    fixture.emit("second_output", loss.grad_tensor())
+    fixture.emit_bool("same_leaf_grad", first.is_same(x.grad_tensor()))
+    fixture.emit_bool(
+        "same_shared_grad", first_shared.is_same(shared.grad_tensor())
+    )
+    x.zero_grad()
+    loss.backward()
+    fixture.emit("reset_leaf", x.grad_tensor())
+    fixture.emit("old_grad", first)
+    fixture.emit("third_shared", first_shared)
+    fixture.emit_bool("reset_identity", not first.is_same(x.grad_tensor()))
+
+
+def gradient_higher(fixture: Fixture) raises:
+    var scalar = fixture.tensor("scalar", tracked=True)
+    var cubic = (
+        (scalar.square() * scalar).sum().gradient([scalar.copy()])[0].copy()
+    )
+    fixture.emit("cubic", cubic)
+    fixture.emit("cubic_second", cubic.sum().gradient([scalar.copy()])[0])
+    var x = fixture.tensor("matrix", tracked=True)
+    var seed = fixture.tensor("seed", tracked=True)
+    var first = (x @ x).square().gradient([x.copy()], seed)[0].copy()
+    var second = first.sum().gradient([x.copy(), seed.copy()])
+    fixture.emit("first", first)
+    fixture.emit("second", second[0])
+    fixture.emit("seed_grad", second[1])
+
+    var values = fixture.tensor("product", tracked=True)
+    var dproduct = (
+        values.prod(1)
+        .gradient([values.copy()], fixture.tensor("product_seed"))[0]
+        .copy()
+    )
+    fixture.emit("dproduct", dproduct)
+    fixture.emit("ddproduct", dproduct.sum().gradient([values.copy()])[0])
+
+    var signal = fixture.tensor("signal", tracked=True)
+    var view = signal.slice([Slice(step=-1)]).pad([(1, 0)]).cumsum()
+    var indices = fixture.tensor("indices").as_typed().cast[.int32]()
+    var indexed = view.index([0], [indices^])
+    var dsignal = indexed.square().sum().gradient([signal.copy()])[0].copy()
+    fixture.emit("dsignal", dsignal)
+    fixture.emit("ddsignal", dsignal.sum().gradient([signal.copy()])[0])
+
+
+def detach_assign(fixture: Fixture) raises:
+    var x = fixture.tensor("x", tracked=True)
+    var detached = x.detach()
+    var cloned = x.clone()
+    var loss = (x * detached + cloned).sum()
+    fixture.emit_bool("distinct_handle", not detached.is_same(x))
+    fixture.emit_bool("shared_storage", detached.shares_storage(x))
+    detached.slice([Slice(), Slice(1)]).assign(fixture.tensor("update"))
+    var gradients = loss.gradient([x.copy(), cloned.copy()])
+    fixture.emit("dx", gradients[0])
+    fixture.emit("dclone", gradients[1])
+    fixture.emit("view_write", x)
+    fixture.emit("clone_after_write", cloned)
+    x.assign(x)
+    fixture.emit_bool("self_assign", x.is_same(x.copy()))
+    x.assign(fixture.tensor("row"))
+    fixture.emit("broadcast_write", x)
+    fixture.emit("detached_after_write", detached)
+
+
+def tied_parameter(fixture: Fixture) raises:
+    var x = fixture.tensor("x", tracked=True)
+    var weight = fixture.tensor("weight", tracked=True)
+    var target = fixture.tensor("target")
+    var optimizer = AdamW(weight, lr=0.02)
+    fixture.emit_bool("same_handle", weight.is_same(optimizer.parameter()))
+    for step in range(3):
+        optimizer.zero_grad()
+        x.zero_grad()
+        var output = x @ weight + weight @ x
+        var loss = (output - target).square().sum()
+        loss.backward()
+        var stored_grad = weight.grad_tensor()
+        var input_grad = x.grad_tensor()
+        optimizer.step()
+        fixture.emit(String(t"output_{step}"), output)
+        fixture.emit(String(t"loss_{step}"), loss)
+        fixture.emit(String(t"dx_{step}"), x.grad_tensor())
+        fixture.emit(String(t"dw_{step}"), weight.grad_tensor())
+        fixture.emit(String(t"weight_{step}"), weight)
+        fixture.emit_bool(
+            String(t"retained_grad_{step}"),
+            stored_grad.is_same(weight.grad_tensor()),
+        )
+        fixture.emit_bool(
+            String(t"retained_weight_{step}"),
+            weight.is_same(optimizer.parameter()),
+        )
+        optimizer.zero_grad()
+        x.zero_grad()
+        loss.backward()
+        assert_equal(weight.grad(), stored_grad.values())
+        assert_equal(x.grad(), input_grad.values())
+        fixture.emit(String(t"replay_dw_{step}"), weight.grad_tensor())
+        fixture.emit(String(t"replay_dx_{step}"), x.grad_tensor())
 
 
 def matmul_vectors(fixture: Fixture) raises:
@@ -766,6 +902,16 @@ def main() raises:
                 qr(fixture)
             case "svd":
                 svd(fixture)
+            case "gradient_seeds":
+                gradient_seeds(fixture)
+            case "gradient_repeated":
+                gradient_repeated(fixture)
+            case "gradient_higher":
+                gradient_higher(fixture)
+            case "detach_assign":
+                detach_assign(fixture)
+            case "tied_parameter":
+                tied_parameter(fixture)
             case "stored_parameter":
                 stored_parameter(fixture)
             case _:

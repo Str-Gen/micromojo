@@ -100,6 +100,17 @@ struct _Buffer[dtype: DType](Copyable):
             return Self.upload(device, data)
         return Self(data^)
 
+    def copy_from(self, source: Self) raises:
+        self.check_device(source)
+        if self.size != source.size:
+            raise Error("buffer copy requires equal sizes")
+        if self.size == 0 or self.shares_storage(source):
+            return
+        if case .Some(device) = self.device:
+            device._ctx[].enqueue_copy(self.resident()[], source.resident()[])
+        else:
+            self._allocation[].host = source._allocation[].host.copy()
+
     def write_positions(
         self, positions: List[Int], values: List[Scalar[Self.dtype]]
     ) raises:
