@@ -104,9 +104,9 @@ def run(folder):
             if receipt.exists() and thread and verified(base, branch, slot):
                 break
             cmd = ["codex", "-a", "never", "-c", 'default_permissions="roadmap"',
-                   "-c", 'permissions.roadmap.extends=":workspace"',
-                   "-c", 'permissions.roadmap.filesystem.":workspace_roots".".git"="write"',
-                   "-c", 'permissions.roadmap.network.enabled=true',
+                   "-c", 'permissions.roadmap={extends=":workspace",'
+                         'filesystem={":workspace_roots"={".git"="write"}},'
+                         'network={enabled=true}}',
                    "-c", 'model_reasoning_effort="medium"', "-c", 'service_tier="priority"',
                    "exec"]
             if thread:
