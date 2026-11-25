@@ -16,7 +16,7 @@ from statistics import fmean, pvariance
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from tinygrad import Tensor, dtypes, nn
+from tinygrad import Tensor, TinyJit, Variable, dtypes, nn
 from tinygrad.device import Device
 from tinygrad.dtype import least_upper_dtype, strong_dtype
 from tinygrad.helpers import Context, Target
@@ -1127,7 +1127,55 @@ def deferred_adjoint(tensor):
             dict(output=output, dx=dx, dm=dm, unused=zero).items()}
 
 
+def jit_replay(tensor):
+    jit = TinyJit(lambda x, scale: (x * scale - x).relu())
+    results = {}
+    for label, source in (("first", "first"), ("fresh", "second"), ("view", "second")):
+        x = tensor(source)
+        if label == "view":
+            x = x[::-1].contiguous()
+        results[label] = tensor_result(jit(x.realize(), tensor("scale").realize()))
+    jit.reset()
+    results["reset"] = tensor_result(jit(tensor("first").realize(), tensor("scale").realize()))
+    return results
+
+
+def jit_symbolic(tensor):
+    left, right = tensor("left").realize(), tensor("right").realize()
+    inner = Variable("inner", 1, 4)
+    multiply = TinyJit(lambda a, b: a @ b)
+    results = {}
+    for label, extent in (("size_2", 2), ("size_4", 4), ("size_3", 3), ("size_2_again", 2)):
+        bound = inner.bind(extent)
+        results[label] = tensor_result(multiply(left[:, :bound], right[:bound]))
+    return results
+
+
+def jit_training(tensor):
+    @TinyJit
+    def step(x, target, weight):
+        loss = ((x @ weight - target) ** 2).sum()
+        gradient, = loss.gradient(weight)
+        loss.realize(gradient)
+        weight.assign(weight - gradient * 0.125).realize()
+        return loss, gradient, weight
+
+    weight, target = tensor("weight").realize(), tensor("target").realize()
+    results = {"initial": tensor_result(weight)}
+    for label in ("first", "second", "third"):
+        loss, gradient, updated = step(tensor(label).realize(), target, weight)
+        for field, value in (("loss", loss), ("grad", gradient), ("weight", updated)):
+            results[f"{label}_{field}"] = tensor_result(value)
+    fresh_weight = tensor("weight").realize()
+    step(tensor("first").realize(), target, fresh_weight)
+    results["fresh_weight"] = tensor_result(fresh_weight)
+    return results
+
+
 REFERENCE_CASES = {
+    "jit_replay": jit_replay,
+    "jit_symbolic": jit_symbolic,
+    "jit_training": jit_training,
     "deferred_fusion": deferred_fusion,
     "deferred_training": deferred_training,
     "deferred_adjoint": deferred_adjoint,
@@ -1212,6 +1260,7 @@ NN_CASES = ("offline_classifier", "normalization_layers", "spatial_layers", "seq
 OPTIMIZER_CASES = ("optimizer_groups", "optimizer_muon", "optimizer_fused")
 DEFERRED_CASES = ("deferred_realization", "deferred_assignment", "deferred_views",
                   "deferred_fusion", "deferred_training", "deferred_adjoint")
+JIT_CASES = ("jit_replay", "jit_symbolic", "jit_training")
 OPEN_CASES = ()
 TENSOR_FIELDS = {"shape", "dtype", "device", "values"}
 
@@ -1539,7 +1588,7 @@ def fp32_tolerance(case, field):
         return (0, 0) if field == "after" else (2e-6, 3e-7)
     if case == "random_dropout":
         return (0, 0) if field == "after" else (1e-7, 0)
-    if case in STORAGE_CASES + MOVEMENT_CASES + INDEX_CASES + DEFERRED_CASES or case == "dtype_matrix":
+    if case in STORAGE_CASES + MOVEMENT_CASES + INDEX_CASES + DEFERRED_CASES + JIT_CASES or case == "dtype_matrix":
         return 0, 0
     if case == "elementwise":
         if field in ("double_log", "float_pow"):
@@ -1835,6 +1884,11 @@ def check_negative_controls(actual, expected, passed):
                           lambda: compare_case("deferred_assignment", wrong_version,
                                                expected["deferred_assignment"], "CPU"))
 
+    if "jit_replay" in passed:
+        stale = actual["jit_replay"] | {"fresh": actual["jit_replay"]["first"]}
+        require_rejection("stale captured input", "jit_replay.fresh.values[0]",
+                          lambda: compare_case("jit_replay", stale, expected["jit_replay"], "CPU"))
+
     if "deferred_training" in passed:
         stale_weight = deepcopy(actual["deferred_training"])
         stale_weight["weight"]["values"][1] = 2.0
@@ -1857,7 +1911,7 @@ def check_negative_controls(actual, expected, passed):
 def check_backend(inputs, backend, *, include_open):
     cases = (BASELINE[backend] + STORAGE_CASES + MOVEMENT_CASES + ("elementwise_backward",)
              + REDUCTION_CASES + INDEX_CASES + LINALG_CASES + AUTOGRAD_CASES + RANDOM_CASES + SPATIAL_CASES
-             + NN_CASES + OPTIMIZER_CASES + DEFERRED_CASES
+             + NN_CASES + OPTIMIZER_CASES + DEFERRED_CASES + JIT_CASES
              + (OPEN_CASES if include_open else ()))
     actual = run_mojo(backend, cases)
     expected = {name: reference_case(inputs, name) for name in cases}

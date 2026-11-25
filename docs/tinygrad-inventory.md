@@ -1,6 +1,6 @@
 # tinygrad 0.14.0 behavior inventory
 
-The [tracked report](tinygrad-inventory.tsv) has 501 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 77 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 85 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
+The [tracked report](tinygrad-inventory.tsv) has 504 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 77 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 88 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
 
 ## Reproduce
 
@@ -21,7 +21,7 @@ Use `--write` after editing the inventory rules. Omit both flags to emit TSV on 
 ## Read the report
 
 - `milestone` is the first release responsible for the surface or behavior. Each invariant with different dtype or device requirements should get its own behavior row as it is specified. The report already splits empty reshape from general reshape and axis sum from whole-tensor sum.
-- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 321 rows, including 314 with exact test IDs.
+- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 327 rows, including 320 with exact test IDs.
 - `dtype_scope` and `device_scope` describe scope at the granularity currently known. For runtime and Tensor surface rows, the per-renderer and per-operation entries need expansion. Upstream dynamically filters dtypes by renderer, architecture, and emulation flags. For example, WebGPU has a restricted WGSL dtype set, and the native NV runtime provides the HEVC execution path. CUDA and NV have separate upstream runtime rows even though they can target the same hardware. [Base renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/__init__.py#L82) · [WGSL renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/wgsl.py#L114) · [NV allocator](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/runtime/ops_nv.py#L349)
 - `mojo` records an existing entry point where one is known. `local_test` identifies native or oracle coverage. `open` means evidence or behavior is incomplete, `unrun` means there is no run for that backend, and `blocked` means GPU verification was attempted and stopped at device initialization. `native-pass` means the named Mojo assertion passed. `oracle-pass` means the differential comparison against the CPU oracle passed within its tolerances. `compile-pass` means the expected compiler outcome was observed without a runtime assertion. These statuses apply to the scoped local behavior only.
 
@@ -279,3 +279,21 @@ pixi run --locked mojo build -I . --target-accelerator sm_120 tests/run_fixtures
 ```
 
 GPU runtime evidence is pending because NVML initialization returned code 9. The v0.17 gate remains open. The scheduler handles linear regions of up to three pointwise operations, first-order FP32 differentiation and plain SGD. General fusion, stateful deferred optimizers, typed graphs and higher derivatives remain open.
+
+## Session 18 capture evidence
+
+| Case | CPU evidence |
+| --- | --- |
+| `jit_replay` | A three-operation pointwise function replays with fresh dense buffers and a reversed view. One plan serves all three calls. Reset forces a second plan. The oracle rejects substituting the first result for the fresh-buffer result. |
+| `jit_symbolic` | Both matmul operands bind the same inner extent. Calls at 2, 4, 3, and 2 match tinygrad exactly, with cumulative native plan counts of 1, 2, 3, and 3. Native assertions reject invalid bounds, rank, fixed extents, and inconsistent bindings without changing the plan count. |
+| `jit_training` | Three successive captured SGD steps match tinygrad's losses, gradients and weights. Old results survive subsequent writes. After reset, replay also rebinds a different weight buffer with the same shape. Native assertions reject duplicate or partial state slots, writes to read-only inputs and reads of capture arguments during recording. |
+
+```sh
+uv run --script tests/compare_tinygrad.py --include-open
+pixi run --locked mojo build -I . --target-accelerator sm_120 tests/run_fixtures.mojo -o /tmp/mojograd-fixtures-gpu
+/tmp/mojograd-fixtures-gpu tests/fixtures/tinygrad.tsv gpu deferred_fusion deferred_training deferred_adjoint jit_replay jit_symbolic jit_training
+```
+
+The `sm_120` runner built and passed all 61 named fixtures in CPU mode. NVML initialization returned code 9 before any GPU assertion. The v0.18 gate remains open and the package version stays at 0.1.0.
+
+The counter measures native schedule construction. The symbolic oracle exercises tinygrad's runtime shape bindings, while native capture specializes by concrete shape. The native builder accepts FP32 deferred expressions on one stream and explicit state slots. General symbolic expressions, kernels that replay across shape changes, differentiation through the function boundary, and native device graph capture remain open.

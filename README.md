@@ -84,6 +84,33 @@ Set `requires_grad=True` on deferred input snapshots to retain the graph for fir
 
 On a GPU, call `GPU.reset_execution_stats()` before realization and `GPU.execution_stats()` afterward to read kernel launches, copies, fills and peak live allocation bytes for that stream. Measure before calling `values()` to exclude readback. Peak live bytes count allocations owned by mojograd, including device metadata buffers. The count excludes host staging and GPU allocator or driver memory.
 
+## Captured FP32 functions
+
+`TinyJit` records a deferred graph from a Mojo function and reuses its schedule with fresh buffers. Declare fixed extents with `Dimension(size)` and bounded extents with `Dimension(name, minimum, maximum)`. Reuse a name to require equal extents across input axes. The bounds are inclusive.
+
+```mojo
+from mojograd import DeferredTensor, Dimension, Tensor, TinyJit
+
+def product(
+    inputs: List[DeferredTensor], state: List[DeferredTensor]
+) raises -> List[DeferredTensor]:
+    return [inputs[0] * inputs[1]]
+
+def main() raises:
+    var length = Dimension("length", 1, 8)
+    var product_jit = TinyJit[product]([[length.copy()], [length.copy()]])
+    var y = DeferredTensor(Tensor([2, 3], [2]))
+    var x = DeferredTensor(Tensor([4, 5], [2]))
+    print(product_jit([x^, y.copy()])[0].values())  # [8.0, 15.0]
+    var fresh = DeferredTensor(Tensor([6, 7], [2]))
+    print(product_jit([fresh^, y^])[0].values())      # [12.0, 21.0]
+    print(product_jit.compilation_count())          # 1
+```
+
+The builder records expressions from input metadata. Pass writable state as the second argument to the call. Each state slot uses a distinct deferred binding and covers its full backing shape. The builder can compute gradients and queue assignments through those slots. Replay publishes the new versions through the caller's state handles once the schedule succeeds. Each returned value is a realized snapshot of its call. Compute gradients that depend on function inputs inside the builder.
+
+Each concrete shape signature, set of watched inputs and state slots, and device stream gets its own schedule. `compilation_count()` counts cached schedule builds over the instance's lifetime. `reset()` drops cached schedules and triggers a fresh build on the next call. Replay uses the existing CPU or MAX execution path.
+
 ## Spatial operations
 
 FP32 `conv2d` and `conv_transpose2d` operate on tensors shaped `[batch, channels, spatial...]`. The weights use `[out_channels, in_channels / groups, kernel...]` for convolution and `[in_channels, out_channels / groups, kernel...]` for transposed convolution. Spatial options take a one-element list for a uniform value or one element per axis. Explicit 2D padding uses `[left, right, top, bottom]`, and negative padding crops.

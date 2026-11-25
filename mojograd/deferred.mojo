@@ -35,6 +35,7 @@ comptime _ASSIGN = 52
 comptime _REPLACE = 53
 comptime _FILL = 54
 comptime _VIEW_ADJOINT = 55
+comptime _ARGUMENT = 56
 
 
 @fieldwise_init
@@ -84,6 +85,18 @@ struct _Expression:
         self.keepdim = False
         self.value = None
 
+    def _with_inputs(
+        self, var inputs: List[Tuple[ArcPointer[Self], _Layout]]
+    ) -> Self:
+        var node = Self(self.op, inputs^, _Layout(self.shape.copy(), self.size))
+        node.tracked = self.tracked
+        node.fill = self.fill
+        node.projection = self.projection.copy()
+        node.sum_axes = self.sum_axes.copy()
+        node.keepdim = self.keepdim
+        node.value = self.value.copy()
+        return node^
+
     def key(self) -> Int:
         return Int(Pointer(to=self))
 
@@ -113,6 +126,8 @@ struct _Expression:
 
     def _execute(self, device: Optional[GPU]) raises -> Tensor:
         match self.op:
+            case == _ARGUMENT:
+                raise Error("cannot realize a capture argument while recording")
             case == ADD:
                 return self._operand(0) + self._operand(1)
             case == SUB:
@@ -215,6 +230,13 @@ struct DeferredTensor(Copyable):
     def is_realized(self) -> Bool:
         """Report whether the current backing expression has a cached value."""
         return Bool(self._binding[].current[].value)
+
+    def _full_backing(self) -> Bool:
+        return (
+            self._layout.contiguous()
+            and self._layout.offset == 0
+            and self._layout.size == self._binding[].current[].size
+        )
 
     def _capture(self) -> Tuple[ArcPointer[_Expression], _Layout]:
         return (self._binding[].current.copy(), self._layout.copy())
@@ -346,9 +368,7 @@ struct DeferredTensor(Copyable):
         var backing = _Layout(current.shape.copy(), current.size)
         var expr: _Expression
         if (
-            self._layout.contiguous()
-            and self._layout.offset == 0
-            and self._layout.size == backing.size
+            self._full_backing()
             and source._layout.shape == self._layout.shape
         ):
             expr = _Expression(_REPLACE, [source._capture()], backing)
@@ -403,11 +423,7 @@ struct DeferredTensor(Copyable):
             ref backing = target._binding[].current[]
             if not backing.tracked:
                 raise Error("gradient targets must be watched")
-            if (
-                not target._layout.contiguous()
-                or target._layout.offset != 0
-                or target._layout.size != backing.size
-            ):
+            if not target._full_backing():
                 raise Error(
                     "gradient targets must cover the full backing in order"
                 )
@@ -569,8 +585,8 @@ def _propagate(
 
 
 def _expression_order[
-    gradient: Bool
-](outputs: List[ArcPointer[_Expression]],) -> List[ArcPointer[_Expression]]:
+    gradient: Bool, include_values: Bool = False
+](outputs: List[ArcPointer[_Expression]]) -> List[ArcPointer[_Expression]]:
     var order = List[ArcPointer[_Expression]]()
     var seen = Set[Int]()
     var pending = List[Tuple[ArcPointer[_Expression], Bool]]()
@@ -585,7 +601,7 @@ def _expression_order[
         comptime if gradient:
             if not node.tracked:
                 continue
-        else:
+        elif not include_values:
             if node.value:
                 continue
         var key = node.key()
@@ -595,6 +611,9 @@ def _expression_order[
         pending.append((entry[0].copy(), True))
         comptime if gradient:
             if not node.differentiable():
+                continue
+        else:
+            if node.value:
                 continue
         for index in reversed(range(len(node.inputs))):
             pending.append((node.inputs[index][0].copy(), False))
@@ -660,6 +679,42 @@ def _execute_chain(chain: List[ArcPointer[_Expression]]) raises -> Tensor:
     )
 
 
+@fieldwise_init
+struct _FusionPlan:
+    var chains: Dict[Int, List[ArcPointer[_Expression]]]
+    var inlined: Set[Int]
+
+
+def _plan_fusion(
+    roots: List[ArcPointer[_Expression]],
+    order: List[ArcPointer[_Expression]],
+    fuse: Bool,
+) -> _FusionPlan:
+    var chains = Dict[Int, List[ArcPointer[_Expression]]]()
+    var inlined = Set[Int]()
+    if fuse:
+        var uses = Dict[Int, Int]()
+        for root in roots:
+            var key = root[].key()
+            uses[key] = uses.get(key, 0) + 1
+        for expression in order:
+            if expression[].value:
+                continue
+            for input in expression[].inputs:
+                var key = input[0][].key()
+                uses[key] = uses.get(key, 0) + 1
+        for i in reversed(range(len(order))):
+            var key = order[i][].key()
+            if order[i][].value or key in inlined:
+                continue
+            var chain = _pointwise_chain(order[i], uses)
+            if len(chain) > 1:
+                for j in range(1, len(chain)):
+                    inlined.add(chain[j][].key())
+                chains[key] = chain^
+    return _FusionPlan(chains^, inlined^)
+
+
 def realize_all(
     outputs: List[DeferredTensor], *, fuse: Bool = True
 ) raises -> ScheduleStats:
@@ -674,26 +729,7 @@ def realize_all(
         _check_device(device, output._binding[].device)
         roots.append(output._binding[].current.copy())
     var order = _expression_order[False](roots)
-    var chains = Dict[Int, List[ArcPointer[_Expression]]]()
-    var inlined = Set[Int]()
-    if fuse:
-        var uses = Dict[Int, Int]()
-        for root in roots:
-            var key = root[].key()
-            uses[key] = uses.get(key, 0) + 1
-        for expression in order:
-            for input in expression[].inputs:
-                var key = input[0][].key()
-                uses[key] = uses.get(key, 0) + 1
-        for i in reversed(range(len(order))):
-            var key = order[i][].key()
-            if key in inlined:
-                continue
-            var chain = _pointwise_chain(order[i], uses)
-            if len(chain) > 1:
-                for j in range(1, len(chain)):
-                    inlined.add(chain[j][].key())
-                chains[key] = chain^
+    var fusion = _plan_fusion(roots, order, fuse)
     # Pop ownership as work completes so the schedule itself cannot extend
     # the lifetime of materialized inputs beyond their final consumer.
     order.reverse()
@@ -701,10 +737,10 @@ def realize_all(
         var expression = order.pop()
         ref node = expression[]
         var key = node.key()
-        if key in inlined:
+        if key in fusion.inlined:
             continue
-        if key in chains:
-            var chain = chains.pop(key)
+        if key in fusion.chains:
+            var chain = fusion.chains.pop(key)
             node.value = _execute_chain(chain)
             stats.fused_regions += 1
             stats.fused_operations += len(chain)

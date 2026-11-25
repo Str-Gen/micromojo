@@ -187,6 +187,15 @@ MODULES = {
 # Scoped contracts where a partial implementation or a gap is already known.
 # Named differential fixtures and native assertion-only coverage are identified below.
 BEHAVIORS = [
+    ("jit_replay", 18, "TinyJit", "backend/test_jit::TestJit.test_simple_jit",
+     "TinyJit + TinyJit.reset", "tests/run_fixtures.mojo:jit_replay",
+     "oracle-pass", "blocked", "FP32 fresh buffers and reversed views replay a fused plan with explicit cache invalidation"),
+    ("jit_symbolic", 18, "TinyJit", "backend/test_symbolic_jit::TestSymbolicJit.test_matmul",
+     "Dimension + TinyJit", "tests/run_fixtures.mojo:jit_symbolic",
+     "oracle-pass", "blocked", "bounded shared matmul extent, one native schedule per concrete binding, invalid bindings rejected"),
+    ("jit_training", 18, "TinyJit", "backend/test_jit::TestJit.test_jit_assign",
+     "TinyJit + DeferredTensor.sgd_step", "tests/run_fixtures.mojo:jit_training",
+     "oracle-pass", "blocked", "captured FP32 loss, first-order gradient, rebound state and repeated SGD updates"),
     ("deferred_fusion", 17, "Tensor.realize", "backend/test_schedule::TestFusionOp.test_contiguous_add",
      "realize_all + GPU.execution_stats", "tests/run_fixtures.mojo:deferred_fusion",
      "oracle-pass", "blocked", "three FP32 pointwise operations in one scheduled region, eager fallback and shared roots"),
@@ -587,6 +596,10 @@ def inventory(upstream):
                 "nn.state.get_parameters": "get_parameters (tracked FP32 leaves)",
                 "nn.state.load_state_dict": "load_state_dict",
                 "Buffer": "_Buffer",
+                "TinyJit": "TinyJit (specialized FP32 schedules)",
+                "TinyJit.reset": "TinyJit.reset",
+                "function": "TinyJit graph-builder boundary",
+                "Variable": "Dimension (bounded input shapes)",
             }.get(api, NN_ENTRY_POINTS.get(api, "-"))
             yield (api, "api", target, source_location(path, name, definitions_by_name[name]),
                    find_test(upstream, api, target), "per operation", "per backend", mojo, "-", "open", "open", "-")

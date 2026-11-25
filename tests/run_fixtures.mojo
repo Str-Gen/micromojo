@@ -7,11 +7,13 @@ from std.testing import assert_equal, assert_false, assert_raises, assert_true
 from mojograd import Adam, AdamW, GPU, LAMB, LARS, Muon, OptimizerGroup, RNG
 from mojograd import (
     DeferredTensor,
+    Dimension,
     GPUExecutionStats,
     realize_all,
     SGD,
     Slice,
     Tensor,
+    TinyJit,
     TypedTensor,
 )
 from mojograd import (
@@ -1966,6 +1968,186 @@ def deferred_adjoint(fixture: Fixture) raises:
     fixture.emit("unused", gradients[2].to_tensor())
 
 
+def _captured_pointwise(
+    inputs: List[DeferredTensor], state: List[DeferredTensor]
+) raises -> List[DeferredTensor]:
+    return [(inputs[0] * inputs[1] - inputs[0]).relu()]
+
+
+def jit_replay(fixture: Fixture) raises:
+    var four = Dimension(4)
+    var jit = TinyJit[_captured_pointwise]([[four.copy()], [four.copy()]])
+    var first = DeferredTensor(fixture.tensor("first"))
+    var second = DeferredTensor(fixture.tensor("second"))
+    var scale = DeferredTensor(fixture.tensor("scale"))
+    if case .Some(device) = fixture.device:
+        device.reset_execution_stats()
+    var original = jit([first.copy(), scale.copy()])[0].copy()
+    var replayed = jit([second.copy(), scale.copy()])[0].copy()
+    assert_equal(jit.compilation_count(), 1)
+    if case .Some(device) = fixture.device:
+        var stats = device.execution_stats()
+        assert_equal(stats.kernel_launches, 2)
+        assert_equal(stats.host_to_device, 0)
+        assert_equal(stats.device_to_host, 0)
+        assert_equal(stats.device_to_device, 0)
+    var reversed = second.slice([Slice(step=-1)])
+    var from_view = jit([reversed.copy(), scale.copy()])[0].copy()
+    assert_equal(jit.compilation_count(), 1)
+    jit.reset()
+    assert_equal(jit.compilation_count(), 1)
+    var after_reset = jit([first.copy(), scale.copy()])[0].copy()
+    assert_equal(jit.compilation_count(), 2)
+    assert_equal(original.values(), after_reset.values())
+    fixture.emit("first", original.to_tensor())
+    fixture.emit("fresh", replayed.to_tensor())
+    fixture.emit("view", from_view.to_tensor())
+    fixture.emit("reset", after_reset.to_tensor())
+
+
+def _captured_matmul(
+    inputs: List[DeferredTensor], state: List[DeferredTensor]
+) raises -> List[DeferredTensor]:
+    return [inputs[0] @ inputs[1]]
+
+
+def jit_symbolic(fixture: Fixture) raises:
+    var inner = Dimension("inner", 1, 4)
+    var two = Dimension(2)
+    var jit = TinyJit[_captured_matmul](
+        [[two.copy(), inner.copy()], [inner.copy(), two.copy()]]
+    )
+    with assert_raises():
+        _ = Dimension("inner", 3, 2)
+    with assert_raises():
+        _ = TinyJit[_captured_matmul](
+            [[inner.copy(), Dimension("inner", 0, 4)]]
+        )
+    var left = DeferredTensor(fixture.tensor("left"))
+    var right = DeferredTensor(fixture.tensor("right"))
+    var small = left.slice([Slice(), Slice(stop=2)])
+    var bad = right.slice([Slice(stop=3)])
+    with assert_raises():
+        _ = jit([small.copy(), bad.copy()])
+    with assert_raises():
+        _ = jit([left.reshape([8]), right.copy()])
+    with assert_raises():
+        _ = jit([left.permute([1, 0]), right.copy()])
+    with assert_raises():
+        _ = jit(
+            [left.slice([Slice(), Slice(stop=0)]), right.slice([Slice(stop=0)])]
+        )
+    assert_equal(jit.compilation_count(), 0)
+    var extents = [2, 4, 3, 2]
+    var labels = ["size_2", "size_4", "size_3", "size_2_again"]
+    var compilations = [1, 2, 3, 3]
+    for i in range(len(extents)):
+        var a = left.slice([Slice(), Slice(stop=extents[i])])
+        var b = right.slice([Slice(stop=extents[i])])
+        var result = jit([a^, b^])[0].copy()
+        assert_equal(jit.compilation_count(), compilations[i])
+        fixture.emit(labels[i], result.to_tensor())
+    with assert_raises():
+        _ = jit([small.copy(), bad.copy()])
+    assert_equal(jit.compilation_count(), 3)
+
+
+def _captured_train_step(
+    inputs: List[DeferredTensor], state: List[DeferredTensor]
+) raises -> List[DeferredTensor]:
+    var prediction = inputs[0] @ state[0]
+    var error = prediction - inputs[1]
+    var loss = (error * error).sum()
+    var gradient = loss.gradient(state)[0].copy()
+    state[0].sgd_step(gradient, 0.125)
+    return [loss^, gradient^, state[0].copy()]
+
+
+def _assign_read_only_input(
+    inputs: List[DeferredTensor], state: List[DeferredTensor]
+) raises -> List[DeferredTensor]:
+    state[0].assign(state[0] + state[0])
+    inputs[0].assign(inputs[0] + inputs[0])
+    return []
+
+
+def _read_capture_argument(
+    inputs: List[DeferredTensor], state: List[DeferredTensor]
+) raises -> List[DeferredTensor]:
+    _ = inputs[0].values()
+    return []
+
+
+def jit_training(fixture: Fixture) raises:
+    var two = Dimension(2)
+    var one = Dimension(1)
+    var jit = TinyJit[_captured_train_step](
+        [[two.copy(), two.copy()], [two.copy(), one^]]
+    )
+    var weight = DeferredTensor(fixture.tensor("weight"), requires_grad=True)
+    var state: List[DeferredTensor] = [weight.copy()]
+    var target = DeferredTensor(fixture.tensor("target"))
+    var read_before = weight.clone()
+    var first = jit(
+        [DeferredTensor(fixture.tensor("first")), target.copy()], state
+    )
+    assert_equal(jit.compilation_count(), 1)
+    assert_equal(first[2].values(), weight.values())
+    var second = DeferredTensor(fixture.tensor("second"))
+    var repeated = jit([second.copy(), target.copy()], state)
+    assert_equal(jit.compilation_count(), 1)
+    assert_equal(repeated[2].values(), weight.values())
+    fixture.emit("initial", read_before.to_tensor())
+    # Read the first result after replay has updated the original state again.
+    fixture.emit("first_loss", first[0].to_tensor())
+    fixture.emit("first_grad", first[1].to_tensor())
+    fixture.emit("first_weight", first[2].to_tensor())
+    fixture.emit("second_loss", repeated[0].to_tensor())
+    fixture.emit("second_grad", repeated[1].to_tensor())
+    fixture.emit("second_weight", repeated[2].to_tensor())
+
+    with assert_raises():
+        _ = jit([second.copy(), target.copy()], [weight.copy(), weight.copy()])
+    with assert_raises():
+        _ = jit([second.copy(), target.copy()], [weight.slice([Slice(stop=1)])])
+    var invalid_write = TinyJit[_assign_read_only_input](
+        [[two.copy(), two.copy()]]
+    )
+    with assert_raises():
+        _ = invalid_write([second.copy()], state)
+    assert_equal(invalid_write.compilation_count(), 0)
+    assert_equal(weight.values(), repeated[2].values())
+    assert_equal(second.values(), fixture.tensor("second").values())
+    var invalid_read = TinyJit[_read_capture_argument](
+        [[two.copy(), two.copy()]]
+    )
+    var pending = second.clone()
+    with assert_raises():
+        _ = invalid_read([pending.copy()])
+    assert_false(pending.is_realized())
+    assert_equal(invalid_read.compilation_count(), 0)
+
+    jit.reset()
+    var third = jit(
+        [DeferredTensor(fixture.tensor("third")), target.copy()], state
+    )
+    assert_equal(jit.compilation_count(), 2)
+    assert_equal(third[2].values(), weight.values())
+    fixture.emit("third_loss", third[0].to_tensor())
+    fixture.emit("third_grad", third[1].to_tensor())
+    fixture.emit("third_weight", third[2].to_tensor())
+
+    var fresh = DeferredTensor(fixture.tensor("weight"), requires_grad=True)
+    var new_state = jit(
+        [DeferredTensor(fixture.tensor("first")), target.copy()], [fresh.copy()]
+    )
+    assert_equal(jit.compilation_count(), 2)
+    assert_equal(new_state[2].values(), first[2].values())
+    assert_equal(fresh.values(), new_state[2].values())
+    assert_equal(weight.values(), third[2].values())
+    fixture.emit("fresh_weight", fresh.to_tensor())
+
+
 def main() raises:
     var args = argv()
     if len(args) < 4:
@@ -1982,6 +2164,12 @@ def main() raises:
     for index in range(3, len(args)):
         fixture.name = String(args[index])
         match fixture.name:
+            case "jit_replay":
+                jit_replay(fixture)
+            case "jit_symbolic":
+                jit_symbolic(fixture)
+            case "jit_training":
+                jit_training(fixture)
             case "deferred_fusion":
                 deferred_fusion(fixture)
             case "deferred_training":
