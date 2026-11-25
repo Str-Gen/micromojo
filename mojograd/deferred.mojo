@@ -3,12 +3,14 @@
 from std.collections import Set
 from std.math import isfinite
 from std.memory import ArcPointer
+from std.time import perf_counter_ns
 
 from .layout import Slice, _Layout, _expand, _permute, _size, _slice
 from .pointwise import RECIPROCAL
 from .reduction import _Reduction, _all_axes
 from .storage import (
     GPU,
+    GPUExecutionStats,
     ADD,
     MAT,
     MUL,
@@ -22,6 +24,7 @@ from .storage import (
     _check_device,
 )
 from .tensor import (
+    CustomKernel,
     Tensor,
     _MatmulShape,
     _kept_axes,
@@ -36,6 +39,8 @@ comptime _REPLACE = 53
 comptime _FILL = 54
 comptime _VIEW_ADJOINT = 55
 comptime _ARGUMENT = 56
+comptime _CUSTOM_CALL = 57
+comptime _CUSTOM_ADJOINT = 58
 
 
 @fieldwise_init
@@ -46,6 +51,62 @@ struct ScheduleStats(Copyable):
     var expressions: Int
     var fused_regions: Int
     var fused_operations: Int
+
+
+@fieldwise_init
+struct GraphValue(Copyable):
+    """A logical view of a node in the current graph snapshot."""
+
+    var node: Int
+    var _layout: _Layout
+
+    def shape(self) -> List[Int]:
+        return self._layout.shape.copy()
+
+    def backing_position(self, index: Int) raises -> Int:
+        """Map a flat logical index to its backing element, or -1 for padding.
+        """
+        if index < 0 or index >= self._layout.size:
+            raise Error("graph view index is out of bounds")
+        return self._layout.position(index)
+
+
+@fieldwise_init
+struct GraphNode(Copyable):
+    var operation: String
+    var name: String
+    var shape: List[Int]
+    var inputs: List[GraphValue]
+    var realized: Bool
+    var tracked: Bool
+
+
+@fieldwise_init
+struct GraphSchedule(Copyable):
+    """A graph and its pending dispatch groups in dependency order.
+
+    Nodes have snapshot-local indices in topological order. A fused group
+    starts with its root and lists the operations it inlines.
+    """
+
+    var nodes: List[GraphNode]
+    var outputs: List[GraphValue]
+    var groups: List[List[Int]]
+
+
+@fieldwise_init
+struct ProfileStep(Copyable):
+    var name: String
+    var expressions: Int
+    var elapsed_ns: Int
+
+
+@fieldwise_init
+struct RealizationProfile(Copyable):
+    var schedule: ScheduleStats
+    var steps: List[ProfileStep]
+    var gpu_before: Optional[GPUExecutionStats]
+    var gpu_after: Optional[GPUExecutionStats]
 
 
 struct _Expression:
@@ -60,6 +121,8 @@ struct _Expression:
     var sum_axes: List[Int]
     var keepdim: Bool
     var value: Optional[Tensor]
+    var custom: Optional[CustomKernel]
+    var custom_input: Int
 
     def __init__(out self, var value: Tensor, tracked: Bool):
         self = Self(0, [], value._node[].layout)
@@ -84,6 +147,8 @@ struct _Expression:
         self.sum_axes = []
         self.keepdim = False
         self.value = None
+        self.custom = None
+        self.custom_input = -1
 
     def _with_inputs(
         self, var inputs: List[Tuple[ArcPointer[Self], _Layout]]
@@ -95,7 +160,53 @@ struct _Expression:
         node.sum_axes = self.sum_axes.copy()
         node.keepdim = self.keepdim
         node.value = self.value.copy()
+        node.custom = self.custom.copy()
+        node.custom_input = self.custom_input
         return node^
+
+    def operation(self) -> String:
+        if self.op == 0:
+            return "value"
+        if self.op == ADD:
+            return "add"
+        if self.op == SUB:
+            return "sub"
+        if self.op == MUL:
+            return "mul"
+        if self.op == MAT:
+            return "matmul"
+        if self.op == RECIPROCAL:
+            return "reciprocal"
+        if self.op == RELU:
+            return "relu"
+        if self.op == RELU_BACK:
+            return "relu_adjoint"
+        if self.op == _FILL:
+            return "fill"
+        if self.op == _VIEW_ADJOINT:
+            return "view_adjoint"
+        if self.op == _REPLACE:
+            return "replace"
+        if self.op == _SUM:
+            return "sum"
+        if self.op == _CLONE:
+            return "clone"
+        if self.op == _ASSIGN:
+            return "assign"
+        if self.op == _ARGUMENT:
+            return "argument"
+        if self.op == _CUSTOM_CALL:
+            return "custom"
+        if self.op == _CUSTOM_ADJOINT:
+            return "custom_adjoint"
+        return "unknown"
+
+    def name(self) -> String:
+        if case .Some(kernel) = self.custom:
+            if self.op == _CUSTOM_ADJOINT:
+                return String(t"{kernel.name}.adjoint[{self.custom_input}]")
+            return kernel.name.copy()
+        return self.operation()
 
     def key(self) -> Int:
         return Int(Pointer(to=self))
@@ -126,6 +237,26 @@ struct _Expression:
 
     def _execute(self, device: Optional[GPU]) raises -> Tensor:
         match self.op:
+            case == _CUSTOM_CALL | == _CUSTOM_ADJOINT:
+                if case .Some(kernel) = self.custom:
+                    var inputs = List[Tensor]()
+                    var count = len(self.inputs) - Int(
+                        self.op == _CUSTOM_ADJOINT
+                    )
+                    for i in range(count):
+                        inputs.append(self._operand(i))
+                    var output: Tensor
+                    if self.op == _CUSTOM_ADJOINT:
+                        output = kernel._adjoint(
+                            self.custom_input, self._operand(count), inputs
+                        )
+                    else:
+                        output = kernel.forward(inputs)
+                        kernel._check_result(output, inputs[0], self.shape)
+                    return Tensor(
+                        output._node[].dense(), self.shape.copy(), False
+                    )
+                raise Error("custom kernel descriptor is missing")
             case == _ARGUMENT:
                 raise Error("cannot realize a capture argument while recording")
             case == ADD:
@@ -260,6 +391,27 @@ struct DeferredTensor(Copyable):
             _Binding(ArcPointer(expr^), self._binding[].device.copy())
         )
         return Self(binding, layout^)
+
+    @staticmethod
+    def custom_kernel(
+        kernel: CustomKernel, inputs: List[Self], var shape: List[Int]
+    ) raises -> Self:
+        """Record a custom implementation for deferred execution and capture."""
+        if not kernel.name or not inputs:
+            raise Error("custom kernels require a name and at least one input")
+        ref first = inputs[0]
+        var operands = List[Tuple[ArcPointer[_Expression], _Layout]](
+            capacity=len(inputs)
+        )
+        for input in inputs:
+            _check_device(first._binding[].device, input._binding[].device)
+            operands.append(input._capture())
+        var size = _size(shape)
+        var layout = _Layout(shape^, size)
+        var expr = _Expression(_CUSTOM_CALL, operands^, layout)
+        expr.tracked = expr.tracked and Bool(kernel.backward)
+        expr.custom = kernel.copy()
+        return first._result(expr^, layout^)
 
     def _binary[op: Int](self, other: Self) raises -> Self:
         _check_device(self._binding[].device, other._binding[].device)
@@ -545,6 +697,14 @@ def _propagate(
             continue
         var update: DeferredTensor
         match node[].op:
+            case == _CUSTOM_CALL:
+                var operands = node[].inputs.copy()
+                operands.append(grad._capture())
+                var layout = _Layout(input[1].shape.copy(), input[1].size)
+                var adjoint = _Expression(_CUSTOM_ADJOINT, operands^, layout)
+                adjoint.custom = node[].custom.copy()
+                adjoint.custom_input = i
+                update = grad._result(adjoint^, layout^)
             case == ADD | == _CLONE:
                 update = grad.copy()
             case == SUB:
@@ -715,21 +875,96 @@ def _plan_fusion(
     return _FusionPlan(chains^, inlined^)
 
 
+def _roots(
+    outputs: List[DeferredTensor],
+) raises -> List[ArcPointer[_Expression]]:
+    var roots = List[ArcPointer[_Expression]](capacity=len(outputs))
+    if outputs:
+        ref device = outputs[0]._binding[].device
+        for output in outputs:
+            _check_device(device, output._binding[].device)
+            roots.append(output._binding[].current.copy())
+    return roots^
+
+
+def inspect_schedule(
+    outputs: List[DeferredTensor], *, fuse: Bool = True
+) raises -> GraphSchedule:
+    """Inspect pending work without evaluating it or retaining its buffers."""
+    var roots = _roots(outputs)
+    var order = _expression_order[False, True](roots)
+    var fusion = _plan_fusion(roots, order, fuse)
+    var nodes = List[GraphNode](capacity=len(order))
+    var slots = Dict[Int, Int]()
+    for expr in order:
+        ref node = expr[]
+        var inputs = List[GraphValue]()
+        if not node.value:
+            for operand in node.inputs:
+                inputs.append(
+                    GraphValue(slots[operand[0][].key()], operand[1].copy())
+                )
+        slots[node.key()] = len(nodes)
+        nodes.append(
+            GraphNode(
+                node.operation(),
+                node.name(),
+                node.shape.copy(),
+                inputs^,
+                Bool(node.value),
+                node.tracked,
+            )
+        )
+    var groups = List[List[Int]]()
+    for expr in order:
+        var key = expr[].key()
+        if expr[].value or key in fusion.inlined:
+            continue
+        var group: List[Int] = [slots[key]]
+        if key in fusion.chains:
+            ref chain = fusion.chains[key]
+            for i in range(1, len(chain)):
+                group.append(slots[chain[i][].key()])
+        groups.append(group^)
+    var results = List[GraphValue](capacity=len(outputs))
+    for i in range(len(outputs)):
+        results.append(
+            GraphValue(slots[roots[i][].key()], outputs[i]._layout.copy())
+        )
+    return GraphSchedule(nodes^, results^, groups^)
+
+
 def realize_all(
     outputs: List[DeferredTensor], *, fuse: Bool = True
 ) raises -> ScheduleStats:
-    """Realize outputs on one device, sharing their already computed dependencies.
+    """Realize outputs on one device, sharing their computed dependencies."""
+    return _realize_all[False](outputs, fuse).schedule.copy()
+
+
+def profile_realize(
+    outputs: List[DeferredTensor], *, fuse: Bool = True
+) raises -> RealizationProfile:
+    """Measure each pending dispatch with a host clock, synchronizing GPU work.
+
+    GPU counter snapshots cover the same realization and retain stream totals.
     """
-    var stats = ScheduleStats(0, 0, 0)
-    if not outputs:
-        return stats^
+    return _realize_all[True](outputs, fuse)
+
+
+def _realize_all[
+    profile: Bool
+](outputs: List[DeferredTensor], fuse: Bool) raises -> RealizationProfile:
+    var report = RealizationProfile(ScheduleStats(0, 0, 0), [], None, None)
+    var roots = _roots(outputs)
+    if not roots:
+        return report^
     var device = outputs[0]._binding[].device.copy()
-    var roots = List[ArcPointer[_Expression]](capacity=len(outputs))
-    for output in outputs:
-        _check_device(device, output._binding[].device)
-        roots.append(output._binding[].current.copy())
     var order = _expression_order[False](roots)
     var fusion = _plan_fusion(roots, order, fuse)
+    comptime if profile:
+        if case .Some(gpu) = device:
+            gpu._ctx[].synchronize()
+            report.gpu_before = gpu.execution_stats()
     # Pop ownership as work completes so the schedule itself cannot extend
     # the lifetime of materialized inputs beyond their final consumer.
     order.reverse()
@@ -739,16 +974,30 @@ def realize_all(
         var key = node.key()
         if key in fusion.inlined:
             continue
+        var start = 0
+        comptime if profile:
+            start = perf_counter_ns()
+        var expressions = 1
         if key in fusion.chains:
             var chain = fusion.chains.pop(key)
             node.value = _execute_chain(chain)
-            stats.fused_regions += 1
-            stats.fused_operations += len(chain)
+            expressions = len(chain)
+            report.schedule.fused_regions += 1
+            report.schedule.fused_operations += expressions
         else:
             node.value = node._execute(device)
-        stats.expressions += 1
+        comptime if profile:
+            if case .Some(gpu) = device:
+                gpu._ctx[].synchronize()
+            var elapsed = perf_counter_ns() - start
+            var name = "fused_pointwise" if expressions > 1 else node.name()
+            report.steps.append(ProfileStep(name^, expressions, elapsed))
+        report.schedule.expressions += 1
         if not node.differentiable():
             node.inputs.clear()
             node.sum_axes.clear()
             node.projection = None
-    return stats^
+    comptime if profile:
+        if case .Some(gpu) = device:
+            report.gpu_after = gpu.execution_stats()
+    return report^

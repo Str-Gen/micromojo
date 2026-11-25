@@ -16,11 +16,13 @@ from statistics import fmean, pvariance
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from tinygrad import Tensor, TinyJit, Variable, dtypes, nn
+from tinygrad import GlobalCounters, Tensor, TinyJit, UOp, Variable, dtypes, nn
 from tinygrad.device import Device
 from tinygrad.dtype import least_upper_dtype, strong_dtype
-from tinygrad.helpers import Context, Target
+from tinygrad.engine.realize import run_linear
+from tinygrad.helpers import Context, Target, cpu_profile
 from tinygrad.renderer.ptx import PTXRenderer
+from tinygrad.uop.ops import AxisType, KernelInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 INPUTS = ROOT / "tests/fixtures/tinygrad.tsv"
@@ -1172,7 +1174,99 @@ def jit_training(tensor):
     return results
 
 
+def _custom_gemm(out, left, right):
+    rows, columns = out.shape
+    i, j = UOp.range(rows, 0), UOp.range(columns, 1)
+    k = UOp.range(left.shape[1], 2, axis_type=AxisType.REDUCE)
+    acc = out[i, j].set(0.0)
+    acc = acc[i, j].set(acc.after(k)[i, j] + left[i, k] * right[k, j], end=k)
+    return acc.end(i, j).sink(arg=KernelInfo(name="custom_gemm", opts_to_apply=()))
+
+
+def _custom_gemm_grad(gradient, kernel):
+    _, left, right = kernel.src[1:]
+    return None, (Tensor(gradient) @ Tensor(right).T).uop, (Tensor(left).T @ Tensor(gradient)).uop
+
+
+def custom_gemm(tensor):
+    def step(left, right, seed):
+        dest = Tensor.empty(left.shape[0], right.shape[1])
+        out = dest.custom_kernel(left, right, fxn=_custom_gemm, grad_fxn=_custom_gemm_grad)[0]
+        dx, dw = out.gradient(left, right, gradient=seed)
+        out.realize(dx, dw)
+        return out, dx, dw
+
+    def args(name):
+        left = tensor("left" if name == "captured" else "fresh")
+        if name == "view":
+            left = left.flip(0).contiguous()
+        return left.realize(), tensor("right").realize(), tensor("seed").realize()
+
+    eager, dx, dw = step(*args("captured"))
+    results = dict(eager=eager, eager_dx=dx, eager_dw=dw)
+    captured = TinyJit(step)
+    for name in ("captured", "fresh", "view"):
+        out, dx, dw = captured(*args(name))
+        results[name] = tensor_result(out)
+        results[name + "_dw"] = tensor_result(dw)
+        if name == "captured":
+            results[name + "_dx"] = tensor_result(dx)
+    return {name: tensor_result(value) if isinstance(value, Tensor) else value for name, value in results.items()}
+
+
+def custom_inspection(tensor):
+    def add_one(inputs, name):
+        def kernel(dest, src):
+            dest, src = dest.flatten(), src.flatten()
+            i = UOp.range(dest.numel(), 0)
+            return dest[i].store(src[i] + 1).end(i).sink(arg=KernelInfo(name=name))
+        return Tensor.empty_like(inputs).custom_kernel(inputs, fxn=kernel)[0]
+
+    first = add_one(tensor("x").contiguous().realize(), "add_one_first")
+    second = add_one(first.reshape(2, 6), "add_one_second").reshape(3, 4)
+    pending = not first.uop.is_realized and not second.uop.is_realized
+    linear = second.schedule_linear()
+    names = [call.src[0].arg.name for call in linear.src]
+    assert names == ["add_one_first", "add_one_second"]
+    GlobalCounters.reset()
+    ranges = []
+    # The pinned CPU runtime has no device profile events. Measure its
+    # scheduled calls with the same host range API as test_cpu_profile.
+    for name, call in zip(names, linear.src, strict=True):
+        with cpu_profile(name, "CPU") as event:
+            run_linear(linear.replace(src=(call,)))
+        assert event.en >= event.st
+        ranges.append(event.name)
+    executed = GlobalCounters.kernel_count
+    output = tensor_result(second)
+    GlobalCounters.reset()
+    second.realize()
+    return dict(pending=pending, scheduled=len(linear.src), executed=executed,
+                ranges=ranges, output=output, reused=GlobalCounters.kernel_count)
+
+
+def variable_binding(tensor):
+    variable = Variable("scale", -4, 10, multiple_of=2)
+    positive, negative = variable.bind(2), variable.bind(-4)
+    unbound, value = positive.unbind()
+    assert unbound is variable and value == 2
+    assert "not in range" in expected_error(lambda: variable.bind(12), AssertionError)["message"]
+    assert "not divisible" in expected_error(lambda: variable.bind(3), AssertionError)["message"]
+    wide = Tensor(Variable("wide", 0, 1 << 40, dtype=dtypes.int64).bind(1 << 35))
+    scale = TinyJit(lambda x, v: (x * v).realize())
+    results = dict(name=unbound.expr, invalid_bounds="rejected", invalid_multiple="rejected",
+                   wide=typed_tensor_result(wide),
+                   scalar=typed_tensor_result(Tensor(positive, dtype=dtypes.float32)))
+    x = tensor("x").realize()
+    for name, binding in (("positive", positive), ("negative", negative), ("positive_again", positive)):
+        results[name] = tensor_result(scale(x, Tensor(binding, dtype=dtypes.float32).clone("CPU").realize()))
+    return results
+
+
 REFERENCE_CASES = {
+    "custom_gemm": custom_gemm,
+    "custom_inspection": custom_inspection,
+    "variable_binding": variable_binding,
     "jit_replay": jit_replay,
     "jit_symbolic": jit_symbolic,
     "jit_training": jit_training,
@@ -1261,6 +1355,7 @@ OPTIMIZER_CASES = ("optimizer_groups", "optimizer_muon", "optimizer_fused")
 DEFERRED_CASES = ("deferred_realization", "deferred_assignment", "deferred_views",
                   "deferred_fusion", "deferred_training", "deferred_adjoint")
 JIT_CASES = ("jit_replay", "jit_symbolic", "jit_training")
+CUSTOM_CASES = ("custom_gemm", "custom_inspection", "variable_binding")
 OPEN_CASES = ()
 TENSOR_FIELDS = {"shape", "dtype", "device", "values"}
 
@@ -1571,6 +1666,8 @@ def fp32_tolerance(case, field):
         # The channel-wise norm of two nearly equal values cancels terms in
         # its FP32 adjoint before those terms reach the convolution weights.
         return 1e-5, 4e-6
+    if case in CUSTOM_CASES:
+        return 0, 0
     if case in OPTIMIZER_CASES:
         # FP32 norm reductions, momentum and bias correction round at different points.
         return 3e-6, 8e-7
@@ -1889,6 +1986,16 @@ def check_negative_controls(actual, expected, passed):
         require_rejection("stale captured input", "jit_replay.fresh.values[0]",
                           lambda: compare_case("jit_replay", stale, expected["jit_replay"], "CPU"))
 
+    if "custom_gemm" in passed:
+        wrong = actual["custom_gemm"] | {"fresh_dw": actual["custom_gemm"]["captured_dw"]}
+        require_rejection("stale custom adjoint", "custom_gemm.fresh_dw.values[0]", lambda: compare_case(
+            "custom_gemm", wrong, expected["custom_gemm"], "CPU"))
+
+    if "custom_inspection" in passed:
+        wrong = actual["custom_inspection"] | {"executed": 1}
+        require_rejection("custom dispatch count", "custom_inspection.executed", lambda: compare_case(
+            "custom_inspection", wrong, expected["custom_inspection"], "CPU"))
+
     if "deferred_training" in passed:
         stale_weight = deepcopy(actual["deferred_training"])
         stale_weight["weight"]["values"][1] = 2.0
@@ -1911,7 +2018,7 @@ def check_negative_controls(actual, expected, passed):
 def check_backend(inputs, backend, *, include_open):
     cases = (BASELINE[backend] + STORAGE_CASES + MOVEMENT_CASES + ("elementwise_backward",)
              + REDUCTION_CASES + INDEX_CASES + LINALG_CASES + AUTOGRAD_CASES + RANDOM_CASES + SPATIAL_CASES
-             + NN_CASES + OPTIMIZER_CASES + DEFERRED_CASES + JIT_CASES
+             + NN_CASES + OPTIMIZER_CASES + DEFERRED_CASES + JIT_CASES + CUSTOM_CASES
              + (OPEN_CASES if include_open else ()))
     actual = run_mojo(backend, cases)
     expected = {name: reference_case(inputs, name) for name in cases}

@@ -6,6 +6,8 @@ from std.memory import ArcPointer
 from .storage import (
     GPU,
     _Array,
+    _BinaryKernel,
+    _launch_binary_custom,
     _broadcast_shape,
     ADD,
     EQUAL,
@@ -91,6 +93,51 @@ comptime _CAT = 34
 comptime _TAKE_BACK = 35
 comptime _CUMSUM_BACK = 36
 comptime _MASK = 37
+comptime _CUSTOM = -1  # Tape-only tag outside the scalar kernel opcodes.
+
+comptime _CustomForward = def(List[Tensor]) thin raises -> Tensor
+comptime _CustomBackward = def(Int, Tensor, List[Tensor]) thin raises -> Tensor
+
+
+struct CustomKernel(Copyable):
+    """Named FP32 forward and optional per-input adjoint implementations.
+
+    Callbacks are synchronous on the host and may enqueue device work.
+    Treat supplied tensors as read-only. The adjoint receives the operand
+    index, incoming gradient, and forward inputs in their original order.
+    """
+
+    var name: String
+    var forward: _CustomForward
+    var backward: Optional[_CustomBackward]
+
+    def __init__(
+        out self,
+        var name: String,
+        forward: _CustomForward,
+        backward: Optional[_CustomBackward] = None,
+    ):
+        self.name = name^
+        self.forward = forward
+        self.backward = backward
+
+    def _check_result(
+        self, result: Tensor, input: Tensor, shape: List[Int]
+    ) raises:
+        input._node[].data.check_device(result._node[].data)
+        if result._node[].layout.shape != shape:
+            raise Error(
+                t"custom kernel {self.name} returned an unexpected shape"
+            )
+
+    def _adjoint(
+        self, index: Int, grad: Tensor, inputs: List[Tensor]
+    ) raises -> Tensor:
+        if case .Some(backward) = self.backward:
+            var result = backward(index, grad, inputs)
+            self._check_result(result, inputs[index], inputs[index].shape())
+            return result^
+        raise Error(t"custom kernel {self.name} has no backward rule")
 
 
 struct _Node:
@@ -104,6 +151,7 @@ struct _Node:
     var saved: List[_Array]
     var axis: Int
     var positions: List[Int]
+    var custom: Optional[CustomKernel]
 
     def __init__(
         out self, var data: _Array, var layout: _Layout, tracked: Bool
@@ -118,6 +166,7 @@ struct _Node:
         self.saved = []
         self.axis = 0
         self.positions = []
+        self.custom = None
 
     def accumulate(mut self, update: _Array) raises:
         if case .Some(grad) = self.grad:
@@ -302,6 +351,67 @@ struct Tensor(Copyable):
             result._node[].op = op
             result._node[].parents = parents^
         return result^
+
+    @staticmethod
+    def custom_kernel(
+        kernel: CustomKernel, inputs: List[Self], shape: List[Int]
+    ) raises -> Self:
+        """Run a custom implementation and attach its explicit backward rule."""
+        if not kernel.name or not inputs:
+            raise Error("custom kernels require a name and at least one input")
+        _ = _size(shape)
+        var parents = List[ArcPointer[_Node]](capacity=len(inputs))
+        var operands = List[Tensor](capacity=len(inputs))
+        for input in inputs:
+            inputs[0]._node[].data.check_device(input._node[].data)
+            operands.append(input.detach())
+            if kernel.backward:
+                parents.append(input._node.copy())
+        var value = kernel.forward(operands)
+        kernel._check_result(value, inputs[0], shape)
+        var result = value._result(
+            value._node[].data.copy(),
+            value._node[].layout.copy(),
+            _CUSTOM,
+            parents^,
+        )
+        if result._node[].tracked:
+            result._node[].custom = kernel.copy()
+            for input in inputs:
+                var dense = input._node[].dense()
+                result._node[].saved.append(
+                    dense.saved_from(input._node[].data)
+                )
+        return result^
+
+    @staticmethod
+    def unsafe_launch_binary_kernel[
+        compute: _BinaryKernel
+    ](
+        lhs: Self,
+        rhs: Self,
+        var shape: List[Int],
+        parameters: Tuple[Int, Int] = (0, 0),
+    ) raises -> Self:
+        """Compute one scalar per output element from two dense FP32 inputs.
+
+        The callback receives the flat output index, two read-only pointers to
+        logical row-major input values, and two integer parameters. It must
+        keep reads in bounds and use the pointers only for the current call.
+        For GPU tensors it must compile for the device. Use custom_kernel to
+        attach a backward rule.
+        """
+        var size = _size(shape)
+        lhs._node[].data.check_device(rhs._node[].data)
+        if size == 0:
+            return Self(lhs._node[].data.filled(0, 0), shape^, False)
+        return Self(
+            _launch_binary_custom[compute](
+                lhs._node[].dense(), rhs._node[].dense(), size, parameters
+            ),
+            shape^,
+            False,
+        )
 
     def _binary[op: Int](self, other: Self) raises -> Self:
         ref a = self._node[]
@@ -1793,6 +1903,25 @@ def _propagate(
         return
     ref a = node.parents[0]
     match node.op:
+        case == _CUSTOM:
+            if case .Some(kernel) = node.custom:
+                var inputs = List[Tensor](capacity=len(node.parents))
+                for i in range(len(node.parents)):
+                    ref parent = node.parents[i]
+                    inputs.append(
+                        _saved_value(
+                            node.saved[i], parent[].layout.shape, parent, record
+                        )
+                    )
+                for i in range(len(node.parents)):
+                    if node.parents[i][].tracked:
+                        _add_gradient(
+                            gradients,
+                            node.parents[i],
+                            kernel._adjoint(i, grad, inputs),
+                        )
+            else:
+                raise Error("custom kernel descriptor is missing")
         case == MAT:
             _propagate_matmul(node, grad, record, gradients)
         case == _TAKE:

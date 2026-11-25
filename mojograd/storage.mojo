@@ -655,6 +655,74 @@ def _scan_sum_kernel[
         _scan_sum_line[reverse](line, src, dst, Int(length), Int(stride))
 
 
+comptime _KernelInput = ImmPointer[Float32, ImmUntrackedOrigin]
+comptime _BinaryKernel = def(
+    Int, _KernelInput, _KernelInput, Int, Int
+) thin -> Float32
+
+
+def _binary_custom_device[
+    compute: _BinaryKernel
+](
+    lhs: _KernelInput,
+    rhs: _KernelInput,
+    dst: MutPointer[Float32, MutUntrackedOrigin],
+    size: Int64,
+    first: Int64,
+    second: Int64,
+):
+    var index = global_idx.x
+    if index < Int(size):
+        dst[unsafe_offset=index] = compute(
+            index, lhs, rhs, Int(first), Int(second)
+        )
+
+
+def _launch_binary_custom[
+    compute: _BinaryKernel
+](
+    lhs: _Array, rhs: _Array, size: Int, parameters: Tuple[Int, Int]
+) raises -> _Array:
+    lhs.check_device(rhs)
+    if size == 0:
+        return lhs.filled(0, 0)
+    if lhs.size() == 0 or rhs.size() == 0:
+        raise Error("a nonempty custom launch requires nonempty inputs")
+    comptime if has_accelerator():
+        if case .Some(gpu) = lhs.buffer.device:
+            var result = _Array(gpu, size)
+            comptime kernel = _binary_custom_device[compute]
+            gpu._ctx[].enqueue_function[kernel](
+                lhs.buffer.resident()[],
+                rhs.buffer.resident()[],
+                result.buffer.resident()[],
+                Int64(size),
+                Int64(parameters[0]),
+                Int64(parameters[1]),
+                grid_dim=ceildiv(size, _BLOCK),
+                block_dim=_BLOCK,
+            )
+            gpu._stats[].kernel_launches += 1
+            return result^
+    ref left = lhs.buffer._allocation[].host
+    ref right = rhs.buffer._allocation[].host
+    var left_ptr: _KernelInput = left.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var right_ptr: _KernelInput = right.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var values = List[Float32](capacity=size)
+    for index in range(size):
+        values.append(
+            compute(index, left_ptr, right_ptr, parameters[0], parameters[1])
+        )
+    # The callback's untracked pointers are valid for these calls only.
+    _ = left
+    _ = right
+    return _Array(values^)
+
+
 struct _Array(Copyable):
     var buffer: _Buffer[.float32]
 

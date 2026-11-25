@@ -109,7 +109,7 @@ Tensor.cummax	tensor	7	tinygrad/mixin/op.py:801::OpMixin.cummax	test/backend/tes
 Tensor.cummin	tensor	7	tinygrad/mixin/op.py:819::OpMixin.cummin	test/backend/test_ops.py::TestOps.test_cummin	per operation	per backend	-	-	open	open	-
 Tensor.cumprod	tensor	7	tinygrad/mixin/op.py:787::OpMixin.cumprod	test/backend/test_ops.py::TestOps.test_cumprod	per operation	per backend	-	-	open	open	-
 Tensor.cumsum	tensor	7	tinygrad/mixin/op.py:773::OpMixin.cumsum	test/backend/test_ops.py::TestOps.test_cumsum	per operation	per backend	-	-	open	open	-
-Tensor.custom_kernel	tensor	19	tinygrad/tensor.py:390::Tensor.custom_kernel	test/backend/test_custom_kernel.py::TestCustomKernel.test_gemm_backward_custom	per operation	per backend	-	-	open	open	-
+Tensor.custom_kernel	tensor	19	tinygrad/tensor.py:390::Tensor.custom_kernel	test/backend/test_custom_kernel.py::TestCustomKernel.test_gemm_backward	per operation	per backend	Tensor.custom_kernel; DeferredTensor.custom_kernel (single FP32 output)	-	open	open	-
 Tensor.data	tensor	3	tinygrad/tensor.py:477::Tensor.data	test/unit/test_tensor_data.py::TestTensorData.test_data	per operation	per backend	-	-	open	open	-
 Tensor.decode_hevc_frame	tensor	22	tinygrad/tensor.py:737::Tensor.decode_hevc_frame	test/testextra/test_hevc.py::TestHevc.test_hevc_decode_compile	per operation	NV with HEVC	-	-	open	open	-
 Tensor.detach	tensor	10	tinygrad/mixin/elementwise.py:39::ElementwiseMixin.detach	test/unit/test_gradient.py::TestTensorGradient.test_gradient_through_clone_from_detached_src	per operation	per backend	Tensor.detach	-	open	open	-
@@ -247,7 +247,7 @@ Tensor.scaled_dot_product_attention	tensor	13	tinygrad/mixin/rand.py:298::RandMi
 Tensor.scaled_uniform	tensor	11	tinygrad/mixin/rand.py:176::RandMixin.scaled_uniform	test/unit/test_randomness.py::TestRandomness.test_scaled_uniform	per operation	per backend	-	-	open	open	-
 Tensor.scatter	tensor	8	tinygrad/mixin/op.py:1139::OpMixin.scatter	test/backend/test_ops.py::TestOps.test_scatter	per operation	per backend	Tensor.scatter; TypedTensor.scatter	-	open	open	-
 Tensor.scatter_reduce	tensor	8	tinygrad/mixin/op.py:1098::OpMixin.scatter_reduce	test/backend/test_ops.py::TestOps.test_scatter_reduce	per operation	per backend	Tensor.scatter_sum; TypedTensor.scatter_sum (sum)	-	open	open	-
-Tensor.schedule_linear	tensor	17	tinygrad/tensor.py:413::Tensor.schedule_linear	test/backend/test_schedule.py::TestFusionOp.test_contiguous_add	per operation	per backend	-	-	open	open	-
+Tensor.schedule_linear	tensor	17	tinygrad/tensor.py:413::Tensor.schedule_linear	test/backend/test_schedule.py::TestFusionOp.test_contiguous_add	per operation	per backend	inspect_schedule (deferred FP32)	-	open	open	-
 Tensor.selu	tensor	6	tinygrad/mixin/elementwise.py:984::ElementwiseMixin.selu	test/backend/test_ops.py::TestOps.test_selu	per operation	per backend	-	-	open	open	-
 Tensor.sequential	tensor	13	tinygrad/mixin/op.py:1246::OpMixin.sequential	-	per operation	per backend	-	-	open	open	-
 Tensor.shape	tensor	3	tinygrad/tensor.py:376::Tensor.shape	-	per operation	per backend	Tensor.shape	-	open	open	-
@@ -296,7 +296,7 @@ Tensor.unflatten	tensor	5	tinygrad/mixin/movement.py:362::MovementMixin.unflatte
 Tensor.unfold	tensor	5	tinygrad/mixin/movement.py:618::MovementMixin.unfold	test/backend/test_ops.py::TestOps.test_unfold	per operation	per backend	-	-	open	open	-
 Tensor.uniform	tensor	11	tinygrad/mixin/rand.py:158::RandMixin.uniform	test/unit/test_randomness.py::TestRandomness.test_uniform	per operation	per backend	-	-	open	open	-
 Tensor.unsqueeze	tensor	5	tinygrad/mixin/movement.py:309::MovementMixin.unsqueeze	test/backend/test_ops.py::TestOps.test_unsqueeze	per operation	per backend	Tensor.unsqueeze; TypedTensor.unsqueeze	-	open	open	-
-Tensor.uop	tensor	19	tinygrad/tensor.py:285::Tensor.uop	-	per operation	per backend	-	-	open	open	-
+Tensor.uop	tensor	19	tinygrad/tensor.py:285::Tensor.uop	-	per operation	per backend	inspect_schedule (deferred FP32 snapshot)	-	open	open	-
 Tensor.uprod	tensor	7	tinygrad/mixin/elementwise.py:37::ElementwiseMixin.uprod	-	per operation	per backend	-	-	open	open	-
 Tensor.usum	tensor	7	tinygrad/mixin/elementwise.py:36::ElementwiseMixin.usum	-	per operation	per backend	-	-	open	open	-
 Tensor.var	tensor	7	tinygrad/mixin/op.py:526::OpMixin.var	test/backend/test_ops.py::TestOps.test_var	per operation	per backend	-	-	open	open	-
@@ -363,10 +363,11 @@ llm.serve.LLMServer	api	21	tinygrad/llm/serve.py:164::LLMServer	-	per operation	
 TinyJit	api	18	tinygrad/engine/jit.py:298::TinyJit	test/backend/test_jit.py::TestJit.test_simple_jit	per operation	per backend	TinyJit (specialized FP32 schedules)	-	open	open	-
 TinyJit.reset	api	18	tinygrad/engine/jit.py:230::_TinyJit.reset	-	per operation	per backend	TinyJit.reset	-	open	open	-
 function	api	18	tinygrad/function.py:99::function	-	per operation	per backend	TinyJit graph-builder boundary	-	open	open	-
-UOp	api	19	tinygrad/uop/ops.py:235::UOp	-	per operation	per backend	-	-	open	open	-
-Variable	api	19	tinygrad/uop/ops.py:969::UOp.variable	test/backend/test_tensor_variable.py::TestTensorVariable.test_variable_mul_tensor	per operation	per backend	Dimension (bounded input shapes)	-	open	open	-
-UOp.bind	api	19	tinygrad/uop/ops.py:988::UOp.bind	-	per operation	per backend	-	-	open	open	-
-UOp.custom_kernel	api	19	tinygrad/uop/ops.py:1191::UOp.custom_kernel	-	per operation	per backend	-	-	open	open	-
+UOp	api	19	tinygrad/uop/ops.py:235::UOp	-	per operation	per backend	GraphSchedule + GraphNode + GraphValue (inspection)	-	open	open	-
+Variable	api	19	tinygrad/uop/ops.py:969::UOp.variable	test/backend/test_tensor_variable.py::TestTensorVariable.test_variable_mul_tensor	per operation	per backend	Variable (bounded integer); Dimension (bounded input shapes)	-	open	open	-
+UOp.bind	api	19	tinygrad/uop/ops.py:988::UOp.bind	-	per operation	per backend	Variable.bind (concrete integer)	-	open	open	-
+UOp.unbind	api	19	tinygrad/uop/ops.py:994::UOp.unbind	-	per operation	per backend	BoundVariable.unbind	-	open	open	-
+UOp.custom_kernel	api	19	tinygrad/uop/ops.py:1191::UOp.custom_kernel	-	per operation	per backend	CustomKernel + Tensor.unsafe_launch_binary_kernel	-	open	open	-
 Device	api	22	tinygrad/device.py:56::Device	-	per operation	per backend	-	-	open	open	-
 Buffer	api	22	tinygrad/device.py:102::Buffer	-	per operation	per backend	_Buffer	-	open	open	-
 Allocator	api	22	tinygrad/device.py:222::Allocator	-	per operation	per backend	-	-	open	open	-
@@ -378,10 +379,11 @@ least_upper_dtype	api	4	tinygrad/dtype.py:185::least_upper_dtype	-	per operation
 least_upper_float	api	4	tinygrad/dtype.py:187::least_upper_float	-	per operation	per backend	-	-	open	open	-
 sum_acc_dtype	api	4	tinygrad/dtype.py:212::sum_acc_dtype	-	per operation	per backend	-	-	open	open	-
 can_lossless_cast	api	4	tinygrad/dtype.py:194::can_lossless_cast	-	per operation	per backend	-	-	open	open	-
-GlobalCounters	api	19	tinygrad/helpers.py:298::GlobalCounters	-	per operation	per backend	-	-	open	open	-
+GlobalCounters	api	19	tinygrad/helpers.py:298::GlobalCounters	test/backend/test_custom_kernel.py::TestCustomKernel.test_simple_reshape	per operation	per backend	ScheduleStats + GPUExecutionStats (per-stream subsets)	-	open	open	-
 Context	api	19	tinygrad/helpers.py:167::Context	-	per operation	per backend	-	-	open	open	-
 fetch	api	19	tinygrad/helpers.py:467::fetch	-	per operation	per backend	-	-	open	open	-
 getenv	api	19	tinygrad/helpers.py:160::getenv	-	per operation	per backend	-	-	open	open	-
+cpu_profile	api	19	tinygrad/helpers.py:376::cpu_profile	test/backend/test_profiler.py::TestProfiler.test_cpu_profile	per operation	per backend	profile_realize (host dispatch timing)	-	open	open	-
 runtime.AMD	runtime	22	tinygrad/runtime/ops_amd.py:992::AMDDevice	test/device/test_amd_llvm.py::TestAMDLLVM.test_compiler	per renderer and architecture	AMD	-	-	open	open	discovery candidate; AMD GPUs via HCQ, device queues and transfers
 runtime.CL	runtime	22	tinygrad/runtime/ops_cl.py:91::CLDevice	test/device/test_ocl.py::TestCLError.test_unaligned_copy	per renderer and architecture	CL	-	-	open	open	discovery candidate; OpenCL buffers, execution and completion
 runtime.CPU	runtime	22	tinygrad/runtime/ops_cpu.py:195::CPUDevice	test/unit/test_cpu.py::TestCPU.test_arch_feats	per renderer and architecture	CPU	Tensor	-	open	open	discovery candidate; Native CPU code, host buffers and worker synchronization
@@ -415,6 +417,9 @@ dtype.float16	dtype	4	tinygrad/dtype.py:130::DTypes.float16	test/backend/test_dt
 dtype.bfloat16	dtype	4	tinygrad/dtype.py:131::DTypes.bfloat16	test/backend/test_dtype.py::TestBFloat16Type.test_casts_to	bfloat16	per renderer and architecture	-	-	open	open	16-bit scalar
 dtype.float32	dtype	4	tinygrad/dtype.py:132::DTypes.float32	test/backend/test_dtype.py::TestFloatDType.test_casts_to	float32	per renderer and architecture	-	-	open	open	32-bit scalar
 dtype.float64	dtype	4	tinygrad/dtype.py:133::DTypes.float64	test/backend/test_dtype.py::TestDoubleDType.test_casts_to	float64	per renderer and architecture	-	-	open	open	64-bit scalar
+custom_gemm	behavior	19	Tensor.custom_kernel	test/backend/test_custom_kernel.py::TestCustomKernel.test_gemm_backward	float32	CPU, RTX	CustomKernel + Tensor.unsafe_launch_binary_kernel + TinyJit	tests/run_fixtures.mojo:custom_gemm	oracle-pass	blocked	native FP32 GEMM with seeded input adjoints, eager saved values, capture and fresh-buffer and reversed-view replay
+custom_inspection	behavior	19	Tensor.schedule_linear	test/backend/test_custom_kernel.py::TestCustomKernel.test_simple_reshape	float32	CPU, RTX	inspect_schedule + profile_realize + GPU.execution_stats	tests/run_fixtures.mojo:custom_inspection	oracle-pass	blocked	pure graph inspection, two named custom dispatches across a reshape, host timing ranges and zero dispatches on reuse
+variable_binding	behavior	19	UOp.bind	test/backend/test_tensor_variable.py::TestTensorVariable.test_variable_tensor_dtype_arg	float32, int64	CPU, RTX	Variable.bind + BoundVariable.unbind + BoundVariable.tensor + TinyJit	tests/run_fixtures.mojo:variable_binding	oracle-pass	blocked	inclusive bounds and multiple checking, explicit FP32 and wide INT64 scalar conversion and fresh bindings under capture
 jit_replay	behavior	18	TinyJit	test/backend/test_jit.py::TestJit.test_simple_jit	float32	CPU, RTX	TinyJit + TinyJit.reset	tests/run_fixtures.mojo:jit_replay	oracle-pass	blocked	FP32 fresh buffers and reversed views replay a fused plan with explicit cache invalidation
 jit_symbolic	behavior	18	TinyJit	test/backend/test_symbolic_jit.py::TestSymbolicJit.test_matmul	float32	CPU, RTX	Dimension + TinyJit	tests/run_fixtures.mojo:jit_symbolic	oracle-pass	blocked	bounded shared matmul extent, one native schedule per concrete binding, invalid bindings rejected
 jit_training	behavior	18	TinyJit	test/backend/test_jit.py::TestJit.test_jit_assign	float32	CPU, RTX	TinyJit + DeferredTensor.sgd_step	tests/run_fixtures.mojo:jit_training	oracle-pass	blocked	captured FP32 loss, first-order gradient, rebound state and repeated SGD updates

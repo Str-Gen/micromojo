@@ -1,7 +1,19 @@
 from .optim import Adam, AdamW, LAMB, LARS, Muon, Optimizer, OptimizerGroup, SGD
 from .storage import GPU, GPUExecutionStats
-from .tensor import Tensor
-from .deferred import DeferredTensor, ScheduleStats, realize_all
+from .tensor import CustomKernel, Tensor
+from .deferred import (
+    DeferredTensor,
+    GraphNode,
+    GraphSchedule,
+    GraphValue,
+    ProfileStep,
+    RealizationProfile,
+    ScheduleStats,
+    inspect_schedule,
+    profile_realize,
+    realize_all,
+)
+from .variable import BoundVariable, Variable
 from .jit import Dimension, TinyJit
 from .dtype import promote_dtype
 from .typed_tensor import TypedTensor

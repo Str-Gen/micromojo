@@ -1,6 +1,6 @@
 # tinygrad 0.14.0 behavior inventory
 
-The [tracked report](tinygrad-inventory.tsv) has 504 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 77 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 88 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
+The [tracked report](tinygrad-inventory.tsv) has 509 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 79 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 91 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
 
 ## Reproduce
 
@@ -21,7 +21,7 @@ Use `--write` after editing the inventory rules. Omit both flags to emit TSV on 
 ## Read the report
 
 - `milestone` is the first release responsible for the surface or behavior. Each invariant with different dtype or device requirements should get its own behavior row as it is specified. The report already splits empty reshape from general reshape and axis sum from whole-tensor sum.
-- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 327 rows, including 320 with exact test IDs.
+- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 332 rows, including 325 with exact test IDs.
 - `dtype_scope` and `device_scope` describe scope at the granularity currently known. For runtime and Tensor surface rows, the per-renderer and per-operation entries need expansion. Upstream dynamically filters dtypes by renderer, architecture, and emulation flags. For example, WebGPU has a restricted WGSL dtype set, and the native NV runtime provides the HEVC execution path. CUDA and NV have separate upstream runtime rows even though they can target the same hardware. [Base renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/__init__.py#L82) · [WGSL renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/wgsl.py#L114) · [NV allocator](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/runtime/ops_nv.py#L349)
 - `mojo` records an existing entry point where one is known. `local_test` identifies native or oracle coverage. `open` means evidence or behavior is incomplete, `unrun` means there is no run for that backend, and `blocked` means GPU verification was attempted and stopped at device initialization. `native-pass` means the named Mojo assertion passed. `oracle-pass` means the differential comparison against the CPU oracle passed within its tolerances. `compile-pass` means the expected compiler outcome was observed without a runtime assertion. These statuses apply to the scoped local behavior only.
 
@@ -38,7 +38,7 @@ pixi run --locked mojo run -I . tests/run_fixtures.mojo tests/fixtures/tinygrad.
 
 Storage fixture values compare exactly. The layer and stored-parameter FP32 values allow an absolute tolerance of `1e-6` for backend rounding. SGD retains the original relative tolerance of `1e-5` and absolute tolerance of `1e-6`. Muon and AdamW retain absolute tolerances of `2e-6` for losses and `1e-5` for parameters. Discrete fields use exact comparison.
 
-The named CPU replay rejects thirteen negative controls at specific fields. They exercise the reduction axis, tied top-k indices, a softmax NaN, repeated gather gradients, QR factor normalization, tied weight gradients, dtype, gradient sign, RNG advancement, uniform distribution bias, pooling divisors, transposed convolution gradients, and running variance. Four pointwise controls exercise signs and nonfinite values.
+The named CPU replay rejects 19 negative controls at specific fields. These cover reduction and indexing behavior, gradients and optimizer state, RNG and distributions, deferred reads and updates, captured inputs and custom adjoints, and dispatch counts. Four more pointwise controls exercise signs and nonfinite values.
 
 ## Session 02 evidence
 
@@ -297,3 +297,29 @@ pixi run --locked mojo build -I . --target-accelerator sm_120 tests/run_fixtures
 The `sm_120` runner built and passed all 61 named fixtures in CPU mode. NVML initialization returned code 9 before any GPU assertion. The v0.18 gate remains open and the package version stays at 0.1.0.
 
 The counter measures native schedule construction. The symbolic oracle exercises tinygrad's runtime shape bindings, while native capture specializes by concrete shape. The native builder accepts FP32 deferred expressions on one stream and explicit state slots. General symbolic expressions, kernels that replay across shape changes, differentiation through the function boundary, and native device graph capture remain open.
+
+## Session 19 custom kernel and inspection evidence
+
+| Fixture | CPU comparison with tinygrad 0.14.0 |
+| --- | --- |
+| `custom_gemm` | Native FP32 GEMM and both seeded adjoints, plus fresh-buffer and reversed-view replay through one capture plan. Eager backward uses the saved forward inputs after assignment. Native checks reject a wrong forward or adjoint shape. |
+| `custom_inspection` | Two named custom operations remain pending during inspection. The schedule and host ranges follow dependency order through a reshape. Both dispatches execute once and reuse executes zero. Native checks also cover view indexing and fused versus unfused dispatch groups. |
+| `variable_binding` | Bind and unbind a signed integer, reject values outside the bounds or incompatible with the required multiple, materialize explicit FP32 and wide INT64 scalars, and replay different scalar values through one capture plan. |
+
+The custom scheduling fixture maps tinygrad's `GlobalCounters.kernel_count`
+to Mojo dispatch counts for a graph whose two custom operations each launch
+one kernel. The host ranges map to tinygrad's `cpu_profile` ranges around the
+same two calls. Only range names and counts compare across runtimes.
+Mojo records host-clock durations and provides per-stream GPU counter
+snapshots. A dispatch in other graphs can enqueue several device kernels.
+
+```sh
+pixi run --locked mojo build -I . --target-accelerator sm_120 tests/run_fixtures.mojo -o /tmp/mojograd-fixtures-gpu
+/tmp/mojograd-fixtures-gpu tests/fixtures/tinygrad.tsv gpu custom_gemm custom_inspection variable_binding
+```
+
+The v0.19 gate remains open pending GPU execution and broader UOp coverage.
+The native API covers one FP32 output per custom operation and first-order
+deferred adjoints. Mutable UOp construction and rewrites, symbolic
+expressions and weak scalar semantics, multi-output kernels, device traces
+and global operation and traffic estimates remain open.

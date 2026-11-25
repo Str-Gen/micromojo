@@ -111,6 +111,50 @@ The builder records expressions from input metadata. Pass writable state as the 
 
 Each concrete shape signature, set of watched inputs and state slots, and device stream gets its own schedule. `compilation_count()` counts cached schedule builds over the instance's lifetime. `reset()` drops cached schedules and triggers a fresh build on the next call. Replay uses the existing CPU or MAX execution path.
 
+## Custom FP32 kernels and inspection
+
+Provide a named `CustomKernel` with a forward function and an optional
+per-input adjoint. The same descriptor works with eager `Tensor.custom_kernel`
+and `DeferredTensor.custom_kernel` inside a `TinyJit` builder. Both take the
+output shape explicitly. Callbacks receive read-only tensor operands by
+contract. Without an adjoint, the output is untracked.
+
+```mojo
+from mojograd import CustomKernel, DeferredTensor, Tensor, inspect_schedule, profile_realize
+
+def forward(inputs: List[Tensor]) raises -> Tensor:
+    return inputs[0] * inputs[0]
+
+def adjoint(index: Int, seed: Tensor, inputs: List[Tensor]) raises -> Tensor:
+    var scaled = seed * inputs[0]
+    return scaled + scaled
+
+def main() raises:
+    var x = DeferredTensor(Tensor([2.0, 3.0], [2]), requires_grad=True)
+    var kernel = CustomKernel("square", forward, adjoint)
+    var y = DeferredTensor.custom_kernel(kernel, [x.copy()], x.shape())
+    var dx = y.sum().gradient([x.copy()])[0].copy()
+    var schedule = inspect_schedule([y.copy()])
+    print(schedule.nodes[schedule.groups[0][0]].name)
+    var profile = profile_realize([y.copy(), dx.copy()])
+    print(profile.schedule.expressions, y.values(), dx.values())
+```
+
+`Tensor.unsafe_launch_binary_kernel` compiles a scalar callback for CPU and GPU.
+It hands the callback two read-only pointers to dense logical inputs. The
+callback is responsible for bounds and returns one scalar per output element.
+The custom GEMM fixture shows a native launch paired with a tensor-based adjoint.
+
+`inspect_schedule` returns graph nodes, logical views, and groups in dispatch
+order before execution. `profile_realize` records elapsed host time per group,
+synchronizing GPU work around timed dispatches, and returns before and after
+GPU counter snapshots on GPU. A group can execute multiple device kernels.
+
+`Variable(name, minimum, maximum, multiple_of=...)` accepts signed integer
+bindings and validates their bounds and divisibility. A binding can be unbound
+or converted to an explicitly typed scalar with `binding.tensor[dtype]()`.
+Pass that scalar as an input to replay different values in one FP32 capture.
+
 ## Spatial operations
 
 FP32 `conv2d` and `conv_transpose2d` operate on tensors shaped `[batch, channels, spatial...]`. The weights use `[out_channels, in_channels / groups, kernel...]` for convolution and `[in_channels, out_channels / groups, kernel...]` for transposed convolution. Spatial options take a one-element list for a uniform value or one element per axis. Explicit 2D padding uses `[left, right, top, bottom]`, and negative padding crops.

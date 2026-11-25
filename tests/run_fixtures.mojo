@@ -6,15 +6,19 @@ from std.testing import assert_equal, assert_false, assert_raises, assert_true
 
 from mojograd import Adam, AdamW, GPU, LAMB, LARS, Muon, OptimizerGroup, RNG
 from mojograd import (
+    CustomKernel,
     DeferredTensor,
     Dimension,
     GPUExecutionStats,
+    inspect_schedule,
+    profile_realize,
     realize_all,
     SGD,
     Slice,
     Tensor,
     TinyJit,
     TypedTensor,
+    Variable,
 )
 from mojograd import (
     BatchNorm,
@@ -2148,6 +2152,266 @@ def jit_training(fixture: Fixture) raises:
     fixture.emit("fresh_weight", fresh.to_tensor())
 
 
+comptime _Input = ImmPointer[Float32, ImmUntrackedOrigin]
+
+
+def _gemm_element(
+    index: Int, lhs: _Input, rhs: _Input, inner: Int, columns: Int
+) -> Float32:
+    var row, column = divmod(index, columns)
+    var accum: Float32 = 0
+    for k in range(inner):
+        accum += (
+            lhs[unsafe_offset=row * inner + k]
+            * rhs[unsafe_offset=k * columns + column]
+        )
+    return accum
+
+
+def _gemm_forward(inputs: List[Tensor]) raises -> Tensor:
+    var left = inputs[0].shape()
+    var right = inputs[1].shape()
+    if len(left) != 2 or len(right) != 2 or left[1] != right[0]:
+        raise Error("custom GEMM requires compatible matrices")
+    if left[1] == 0:
+        return inputs[0] @ inputs[1]
+    return Tensor.unsafe_launch_binary_kernel[_gemm_element](
+        inputs[0], inputs[1], [left[0], right[1]], (left[1], right[1])
+    )
+
+
+def _gemm_backward(
+    index: Int, seed: Tensor, inputs: List[Tensor]
+) raises -> Tensor:
+    if index == 0:
+        return seed @ inputs[1].permute([1, 0])
+    return inputs[0].permute([1, 0]) @ seed
+
+
+def _captured_custom_gemm(
+    inputs: List[DeferredTensor], state: List[DeferredTensor]
+) raises -> List[DeferredTensor]:
+    var kernel = CustomKernel("custom_gemm", _gemm_forward, _gemm_backward)
+    var output = DeferredTensor.custom_kernel(
+        kernel,
+        [inputs[0].copy(), inputs[1].copy()],
+        [inputs[0].shape()[0], inputs[1].shape()[1]],
+    )
+    var result: List[DeferredTensor] = [output.copy()]
+    result.extend(
+        output.gradient([inputs[0].copy(), inputs[1].copy()], inputs[2])
+    )
+    return result^
+
+
+def _wrong_gemm_backward(
+    index: Int, seed: Tensor, inputs: List[Tensor]
+) raises -> Tensor:
+    return seed.copy()
+
+
+def custom_gemm(fixture: Fixture) raises:
+    var x = fixture.tensor("left", tracked=True)
+    var w = fixture.tensor("right", tracked=True)
+    var seed = fixture.tensor("seed")
+    var kernel = CustomKernel("custom_gemm", _gemm_forward, _gemm_backward)
+    var eager = Tensor.custom_kernel(kernel, [x.copy(), w.copy()], [2, 2])
+    var expected = x @ w
+    assert_equal(eager.values(), expected.values())
+    var eager_gradients = eager.gradient([x.copy(), w.copy()], seed)
+    var expected_gradients = expected.gradient([x.copy(), w.copy()], seed)
+    for i in range(2):
+        assert_equal(
+            eager_gradients[i].values(), expected_gradients[i].values()
+        )
+    var original = DeferredTensor(x, requires_grad=True)
+    var weight = DeferredTensor(w, requires_grad=True)
+    var upstream = DeferredTensor(seed)
+    # Mutate the eager input after forward. Its saved values still determine dw.
+    x.assign(fixture.tensor("fresh"))
+    eager.backward(seed)
+    assert_equal(x.grad(), expected_gradients[0].values())
+    assert_equal(w.grad(), expected_gradients[1].values())
+    fixture.emit("eager", eager)
+    fixture.emit_gradient("eager_dx", x)
+    fixture.emit_gradient("eager_dw", w)
+
+    with assert_raises():
+        _ = Tensor.custom_kernel(kernel, [], [2, 2])
+    with assert_raises():
+        _ = Tensor.custom_kernel(kernel, [x.copy(), w.copy()], [4])
+    var invalid = Tensor.custom_kernel(
+        CustomKernel("invalid_gradient", _gemm_forward, _wrong_gemm_backward),
+        [x.copy(), w.copy()],
+        [2, 2],
+    )
+    with assert_raises():
+        invalid.backward(seed)
+    assert_equal(w.grad(), expected_gradients[1].values())
+
+    var two = Dimension(2)
+    var three = Dimension(3)
+    var jit = TinyJit[_captured_custom_gemm](
+        [
+            [two.copy(), three.copy()],
+            [three.copy(), two.copy()],
+            [two.copy(), two.copy()],
+        ]
+    )
+    var first = jit([original.copy(), weight.copy(), upstream.copy()])
+    var fresh = DeferredTensor(x, requires_grad=True)
+    var second = jit([fresh.copy(), weight.copy(), upstream.copy()])
+    var flipped = fresh.slice([Slice(step=-1), Slice()])
+    var from_view = jit([flipped.copy(), weight.copy(), upstream.copy()])
+    assert_equal(jit.compilation_count(), 1)
+    assert_equal(first[0].values(), eager.values())
+    assert_equal(first[2].values(), w.grad())
+    fixture.emit("captured", first[0].to_tensor())
+    fixture.emit("captured_dx", first[1].to_tensor())
+    fixture.emit("captured_dw", first[2].to_tensor())
+    fixture.emit("fresh", second[0].to_tensor())
+    fixture.emit("fresh_dw", second[2].to_tensor())
+    fixture.emit("view", from_view[0].to_tensor())
+    fixture.emit("view_dw", from_view[2].to_tensor())
+    var invalid_graph = DeferredTensor.custom_kernel(
+        kernel, [fresh.copy(), weight.copy()], [4]
+    )
+    with assert_raises():
+        _ = invalid_graph.realize()
+    assert_false(invalid_graph.is_realized())
+
+
+def _add_one_element(
+    index: Int, lhs: _Input, rhs: _Input, first: Int, second: Int
+) -> Float32:
+    return lhs[unsafe_offset=index] + 1
+
+
+def _add_one(inputs: List[Tensor]) raises -> Tensor:
+    return Tensor.unsafe_launch_binary_kernel[_add_one_element](
+        inputs[0], inputs[0], inputs[0].shape()
+    )
+
+
+def custom_inspection(fixture: Fixture) raises:
+    var x = DeferredTensor(fixture.tensor("x"))
+    var first = DeferredTensor.custom_kernel(
+        CustomKernel("add_one_first", _add_one), [x.copy()], x.shape()
+    )
+    var reshaped = first.reshape([2, 6])
+    var second = DeferredTensor.custom_kernel(
+        CustomKernel("add_one_second", _add_one),
+        [reshaped.copy()],
+        reshaped.shape(),
+    )
+    var output = second.reshape([3, 4])
+    var roots: List[DeferredTensor] = [output.copy()]
+    var schedule = inspect_schedule(roots)
+    assert_false(first.is_realized())
+    assert_false(second.is_realized())
+    assert_equal(len(schedule.nodes), 3)
+    assert_equal(len(schedule.groups), 2)
+    assert_equal(schedule.groups[0], [1])
+    assert_equal(schedule.groups[1], [2])
+    assert_equal(schedule.nodes[1].inputs[0].node, 0)
+    assert_equal(schedule.nodes[2].operation, "custom")
+    assert_equal(schedule.nodes[2].inputs[0].node, 1)
+    assert_equal(schedule.nodes[2].inputs[0].shape(), [2, 6])
+    assert_equal(schedule.outputs[0].shape(), [3, 4])
+    assert_equal(schedule.outputs[0].backing_position(7), 7)
+    with assert_raises():
+        _ = schedule.outputs[0].backing_position(12)
+    var reversed_view = output.slice([Slice(step=-1), Slice()])
+    assert_equal(
+        inspect_schedule([reversed_view.copy()]).outputs[0].backing_position(0),
+        8,
+    )
+    var profile = profile_realize(roots)
+    assert_equal(profile.schedule.expressions, 2)
+    assert_equal(profile.schedule.fused_regions, 0)
+    assert_equal(len(profile.steps), 2)
+    for i in range(len(profile.steps)):
+        assert_equal(
+            profile.steps[i].name, schedule.nodes[schedule.groups[i][0]].name
+        )
+        assert_equal(profile.steps[i].expressions, 1)
+        assert_true(profile.steps[i].elapsed_ns >= 0)
+    if case .Some(before) = profile.gpu_before:
+        ref after = profile.gpu_after.value()
+        assert_equal(after.kernel_launches - before.kernel_launches, 2)
+        assert_equal(after.host_to_device, before.host_to_device)
+        assert_equal(after.device_to_host, before.device_to_host)
+        assert_equal(after.device_to_device, before.device_to_device)
+    else:
+        assert_false(Bool(profile.gpu_after))
+        assert_false(Bool(fixture.device))
+    assert_true(second.is_realized())
+    assert_equal(len(inspect_schedule(roots).groups), 0)
+    assert_equal(len(profile_realize(roots).steps), 0)
+    assert_equal(len(schedule.groups), 2)
+    fixture.emit_bool("pending", True)
+    print(t"{fixture.name}.scheduled\t{len(schedule.groups)}")
+    print(t"{fixture.name}.executed\t{profile.schedule.expressions}")
+    print(
+        t'{fixture.name}.ranges\t["{profile.steps[0].name}","{profile.steps[1].name}"]'
+    )
+    fixture.emit("output", output.to_tensor())
+    print(
+        t"{fixture.name}.reused\t{profile_realize(roots).schedule.expressions}"
+    )
+    var empty = fixture.tensor("empty")
+    assert_equal(_add_one([empty.copy()]).shape(), [0])
+    with assert_raises():
+        _ = Tensor.unsafe_launch_binary_kernel[_add_one_element](
+            empty, empty, [1]
+        )
+    var fused = (x + x).relu()
+    assert_equal(len(inspect_schedule([fused.copy()]).groups), 1)
+    assert_equal(len(inspect_schedule([fused.copy()], fuse=False).groups), 2)
+    var fused_profile = profile_realize([fused.copy()])
+    assert_equal(fused_profile.steps[0].name, "fused_pointwise")
+    assert_equal(fused_profile.steps[0].expressions, 2)
+
+
+def _captured_variable(
+    inputs: List[DeferredTensor], state: List[DeferredTensor]
+) raises -> List[DeferredTensor]:
+    return [inputs[0] * inputs[1]]
+
+
+def variable_binding(fixture: Fixture) raises:
+    var variable = Variable("scale", -4, 10, multiple_of=2)
+    var positive = variable.bind(2)
+    var negative = variable.bind(-4)
+    var unbound = positive.unbind()
+    assert_equal(unbound[0].bounds(), (-4, 10))
+    assert_equal(unbound[0].multiple_of(), 2)
+    assert_equal(unbound[1], positive.value())
+    fixture.emit_string("name", unbound[0].name())
+    with assert_raises():
+        _ = variable.bind(12)
+    with assert_raises():
+        _ = variable.bind(3)
+    fixture.emit_string("invalid_bounds", "rejected")
+    fixture.emit_string("invalid_multiple", "rejected")
+    var wide = Variable("wide", 0, 1 << 40).bind(1 << 35)
+    fixture.emit("wide", wide.tensor[.int64](device=fixture.device))
+    fixture.emit("scalar", positive.tensor[.float32](device=fixture.device))
+    var x = DeferredTensor(fixture.tensor("x"))
+    var jit = TinyJit[_captured_variable]([[Dimension(3)], []])
+    for i in range(3):
+        var binding = negative.copy() if i == 1 else positive.copy()
+        var scalar = DeferredTensor(
+            Tensor.from_typed(binding.tensor[.float32](device=fixture.device))
+        )
+        var result = jit([x.copy(), scalar^])
+        var label = "negative" if i == 1 else (
+            "positive" if i == 0 else "positive_again"
+        )
+        fixture.emit(label, result[0].to_tensor())
+    assert_equal(jit.compilation_count(), 1)
+
+
 def main() raises:
     var args = argv()
     if len(args) < 4:
@@ -2164,6 +2428,12 @@ def main() raises:
     for index in range(3, len(args)):
         fixture.name = String(args[index])
         match fixture.name:
+            case "custom_gemm":
+                custom_gemm(fixture)
+            case "custom_inspection":
+                custom_inspection(fixture)
+            case "variable_binding":
+                variable_binding(fixture)
             case "jit_replay":
                 jit_replay(fixture)
             case "jit_symbolic":

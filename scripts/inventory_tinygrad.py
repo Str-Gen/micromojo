@@ -91,7 +91,9 @@ DIRECT_TESTS = {
     "Tensor.clone": ("unit/test_gradient", "TestTensorGradient.test_gradient_through_clone_from_grad_src"),
     "Tensor.decode_hevc_frame": ("testextra/test_hevc", "TestHevc.test_hevc_decode_compile"),
     "Tensor.assign": ("unit/test_assign", "TestAssign.test_simple_assignment"),
-    "Tensor.custom_kernel": ("backend/test_custom_kernel", "TestCustomKernel.test_gemm_backward_custom"),
+    "Tensor.custom_kernel": ("backend/test_custom_kernel", "TestCustomKernel.test_gemm_backward"),
+    "GlobalCounters": ("backend/test_custom_kernel", "TestCustomKernel.test_simple_reshape"),
+    "cpu_profile": ("backend/test_profiler", "TestProfiler.test_cpu_profile"),
     "Tensor.from_blob": ("backend/test_tensor", "TestTinygrad.test_tensor_from_blob"),
     "Tensor.schedule_linear": ("backend/test_schedule", "TestFusionOp.test_contiguous_add"),
     "Tensor.T": ("backend/test_ops", "TestOps.test_permute"),
@@ -141,6 +143,8 @@ BASELINE_ENTRY_POINTS = {
     "full": "TypedTensor.full", "zeros": "TypedTensor.zeros", "ones": "TypedTensor.ones",
     "cast": "TypedTensor.cast", "bitcast": "TypedTensor.bitcast", "dtype": "TypedTensor.dtype",
     "arange": "TypedTensor.arange (integer)", "element_size": "TypedTensor.element_size",
+    "custom_kernel": "Tensor.custom_kernel; DeferredTensor.custom_kernel (single FP32 output)",
+    "schedule_linear": "inspect_schedule (deferred FP32)", "uop": "inspect_schedule (deferred FP32 snapshot)",
 }
 NN_ENTRY_POINTS = {
     f"nn.{name}": name for name in (
@@ -178,15 +182,24 @@ MODULES = {
     "llm.serve": (21, "LLMServer"),
     "engine.jit": (18, "TinyJit _TinyJit.reset"),
     "function": (18, "function"),
-    "uop.ops": (19, "UOp UOp.variable UOp.bind UOp.custom_kernel"),
+    "uop.ops": (19, "UOp UOp.variable UOp.bind UOp.unbind UOp.custom_kernel"),
     "device": (22, "Device Buffer Allocator Compiled canonicalize_device"),
     "dtype": (4, "DType dtypes least_upper_dtype least_upper_float sum_acc_dtype can_lossless_cast"),
-    "helpers": (19, "GlobalCounters Context fetch getenv"),
+    "helpers": (19, "GlobalCounters Context fetch getenv cpu_profile"),
 }
 
 # Scoped contracts where a partial implementation or a gap is already known.
 # Named differential fixtures and native assertion-only coverage are identified below.
 BEHAVIORS = [
+    ("custom_gemm", 19, "Tensor.custom_kernel", "backend/test_custom_kernel::TestCustomKernel.test_gemm_backward",
+     "CustomKernel + Tensor.unsafe_launch_binary_kernel + TinyJit", "tests/run_fixtures.mojo:custom_gemm",
+     "oracle-pass", "blocked", "native FP32 GEMM with seeded input adjoints, eager saved values, capture and fresh-buffer and reversed-view replay"),
+    ("custom_inspection", 19, "Tensor.schedule_linear", "backend/test_custom_kernel::TestCustomKernel.test_simple_reshape",
+     "inspect_schedule + profile_realize + GPU.execution_stats", "tests/run_fixtures.mojo:custom_inspection",
+     "oracle-pass", "blocked", "pure graph inspection, two named custom dispatches across a reshape, host timing ranges and zero dispatches on reuse"),
+    ("variable_binding", 19, "UOp.bind", "backend/test_tensor_variable::TestTensorVariable.test_variable_tensor_dtype_arg",
+     "Variable.bind + BoundVariable.unbind + BoundVariable.tensor + TinyJit", "tests/run_fixtures.mojo:variable_binding",
+     "oracle-pass", "blocked", "inclusive bounds and multiple checking, explicit FP32 and wide INT64 scalar conversion and fresh bindings under capture"),
     ("jit_replay", 18, "TinyJit", "backend/test_jit::TestJit.test_simple_jit",
      "TinyJit + TinyJit.reset", "tests/run_fixtures.mojo:jit_replay",
      "oracle-pass", "blocked", "FP32 fresh buffers and reversed views replay a fused plan with explicit cache invalidation"),
@@ -389,6 +402,7 @@ BEHAVIORS = [
      "native-pass", "blocked", "broadcast and reduce gradients, including repeated backward"),
 ]
 BEHAVIOR_DTYPES = {
+    "variable_binding": "float32, int64",
     "safetensors_exchange": "bool, int8-64, uint8-64, float16, bfloat16, float32, float64",
     "file_tensor_regions": "int32",
     "model_state_load": "float32, int64",
@@ -599,7 +613,13 @@ def inventory(upstream):
                 "TinyJit": "TinyJit (specialized FP32 schedules)",
                 "TinyJit.reset": "TinyJit.reset",
                 "function": "TinyJit graph-builder boundary",
-                "Variable": "Dimension (bounded input shapes)",
+                "Variable": "Variable (bounded integer); Dimension (bounded input shapes)",
+                "UOp.bind": "Variable.bind (concrete integer)",
+                "UOp.unbind": "BoundVariable.unbind",
+                "UOp": "GraphSchedule + GraphNode + GraphValue (inspection)",
+                "UOp.custom_kernel": "CustomKernel + Tensor.unsafe_launch_binary_kernel",
+                "GlobalCounters": "ScheduleStats + GPUExecutionStats (per-stream subsets)",
+                "cpu_profile": "profile_realize (host dispatch timing)",
             }.get(api, NN_ENTRY_POINTS.get(api, "-"))
             yield (api, "api", target, source_location(path, name, definitions_by_name[name]),
                    find_test(upstream, api, target), "per operation", "per backend", mojo, "-", "open", "open", "-")

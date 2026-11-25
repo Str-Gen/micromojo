@@ -186,3 +186,10 @@ jit_training.target	2,1	1,3
 jit_training.first	2,2	1,2,-1,0
 jit_training.second	2,2	-2,1,0,2
 jit_training.third	2,2	1,1,2,-1
+custom_gemm.left	2,3	1,2,-1,3,0,4
+custom_gemm.right	3,2	2,-1,3,4,1,2
+custom_gemm.seed	2,2	1,3,-2,4
+custom_gemm.fresh	2,3	-2,1,0,5,-3,2
+custom_inspection.x	3,4	0,1,2,3,4,5,6,7,8,9,10,11
+custom_inspection.empty	0	-
+variable_binding.x	3	1,-2,3
