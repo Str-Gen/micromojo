@@ -1,6 +1,6 @@
 # tinygrad 0.14.0 behavior inventory
 
-The [tracked report](tinygrad-inventory.tsv) has 425 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 77 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and nine scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
+The [tracked report](tinygrad-inventory.tsv) has 427 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 77 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 11 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
 
 ## Reproduce
 
@@ -21,7 +21,7 @@ Use `--write` after editing the inventory rules. Omit both flags to emit TSV on 
 ## Read the report
 
 - `milestone` is the first release responsible for the surface or behavior. Each invariant with different dtype or device requirements should get its own behavior row as it is specified. The report already splits empty reshape from general reshape and axis sum from whole-tensor sum.
-- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. This first pass links 248 rows, including 241 with exact test IDs.
+- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 250 rows, including 243 with exact test IDs.
 - `dtype_scope` and `device_scope` describe scope at the granularity currently known. For runtime and Tensor surface rows, the per-renderer and per-operation entries need expansion. Upstream dynamically filters dtypes by renderer, architecture, and emulation flags. For example, WebGPU has a restricted WGSL dtype set, and the native NV runtime provides the HEVC execution path. CUDA and NV have separate upstream runtime rows even though they can target the same hardware. [Base renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/__init__.py#L82) · [WGSL renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/wgsl.py#L114) · [NV allocator](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/runtime/ops_nv.py#L349)
 - `mojo` records an existing entry point where one is known. `local_test` identifies native or oracle coverage. `open` means evidence or behavior is incomplete, `unrun` means there is no run for that backend, and `blocked` means GPU verification was attempted and stopped at device initialization. `native-pass` means the named Mojo assertion passed. `oracle-pass` means the differential comparison against the CPU oracle passed within its tolerances. These statuses apply to the scoped local behavior only.
 
@@ -36,7 +36,7 @@ uv run --script tests/compare_tinygrad.py --include-open
 pixi run --locked mojo run -I . tests/run_fixtures.mojo tests/fixtures/tinygrad.tsv cpu stored_parameter
 ```
 
-The layer and open-case FP32 values allow an absolute tolerance of `1e-6` for backend rounding. SGD retains the original relative tolerance of `1e-5` and absolute tolerance of `1e-6`. Muon and AdamW retain absolute tolerances of `2e-6` for losses and `1e-5` for parameters. Discrete fields use exact comparison.
+Storage fixture values compare exactly. The layer and open-case FP32 values allow an absolute tolerance of `1e-6` for backend rounding. SGD retains the original relative tolerance of `1e-5` and absolute tolerance of `1e-6`. Muon and AdamW retain absolute tolerances of `2e-6` for losses and `1e-5` for parameters. Discrete fields use exact comparison.
 
 The CPU baseline also requires three negative controls to fail at specific fields. For the axis control, tinygrad reduces the same rectangular input on axis 0 instead of -1, changing the output shape. The other two controls change the dtype label and flip one gradient sign in independent copies of the successful Mojo layer result.
 
@@ -53,3 +53,16 @@ The CPU baseline also requires three negative controls to fail at specific field
 | `optim_adamw_state`, `optim_muon_shapes`, `broadcast_backward` | Existing Mojo assertions passed. | Mojo GPU detection blocked the native suite. |
 
 The baseline and negative controls passed on CPU. `--include-open` exited nonzero on the three known behavior gaps. The v0.2 gate is open pending the RTX replay. The inventory still needs individual overload variants, finer dtype and device scopes, and further upstream test and runtime mapping.
+
+
+## Session 03 storage evidence
+
+| Case | CPU evidence | RTX evidence |
+| --- | --- | --- |
+| `scalar_roundtrip` | A rank-zero value round-tripped through two singleton axes with the same allocation, shape, dtype, placement and exact value. | Device initialization blocked runtime verification. |
+| `empty_view` | A zero-element tensor round-tripped through a new shape and rejected reshape to rank zero because the element counts differ. | Device initialization blocked runtime verification. |
+| `transposed_offset_view` | A transposed slice shared storage and matched exact values before and after writes through each handle. | Device initialization blocked runtime verification. |
+
+Native CPU assertions also covered INT32 buffer copies and alias writes, view bounds, singleton strides, empty gradients, and a matrix product with zero inner dimension. Both native test entry points compiled for `sm_120`. The v0.2 and v0.3 release gates remain open pending the RTX run.
+
+The typed buffer underlies the FP32 Tensor API. `Tensor.as_strided` creates an untracked view with nonnegative element strides and an offset relative to the source view. The fixture writes one element through the internal storage API. Tensor assignment and differentiation through strided views remain open.

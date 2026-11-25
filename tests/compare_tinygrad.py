@@ -72,8 +72,31 @@ def axis_sum(tensor):
 def empty_view(tensor):
     x = tensor("x")
     y = x.reshape(7, 0)
+    error = expected_error(lambda: x.reshape(()), ValueError)
+    if "size mismatch" not in error["message"]:
+        raise AssertionError(f"unexpected reshape error: {error}")
     return {"input": tensor_result(x), "output": tensor_result(y),
-            "invalid_reshape": expected_error(lambda: x.reshape(()), ValueError)}
+            "restored": tensor_result(y.reshape(x.shape)), "invalid_reshape": "size_mismatch"}
+
+
+def scalar_roundtrip(tensor):
+    x = tensor("x").realize()
+    singleton = x.reshape(1, 1)
+    restored = singleton.reshape(()).realize()
+    return {"input": tensor_result(x), "singleton": tensor_result(singleton),
+            "output": tensor_result(restored), "shared_storage": restored.uop.base is x.uop.base}
+
+
+def transposed_offset_view(tensor):
+    x = tensor("x").realize()
+    view = x[:, 1:].T.realize()
+    results = {"input": tensor_result(x), "view": tensor_result(view),
+               "shared_storage": view.uop.base is x.uop.base}
+    view[1, 0].assign(13.).realize()
+    results["base_after_view_write"] = tensor_result(x)
+    x[1, 1].assign(-7.).realize()
+    results["view_after_base_write"] = tensor_result(view)
+    return results
 
 
 def stored_parameter(tensor):
@@ -124,6 +147,8 @@ REFERENCE_CASES = {
     "layer_relu_backward": layer_relu_backward,
     "axis_sum": axis_sum,
     "empty_view": empty_view,
+    "scalar_roundtrip": scalar_roundtrip,
+    "transposed_offset_view": transposed_offset_view,
     "stored_parameter": stored_parameter,
     "train_sgd": train_sgd,
     "train_muon_adamw": train_muon_adamw,
@@ -132,7 +157,8 @@ BASELINE = {
     "cpu": ("layer_relu_backward", "train_sgd", "train_muon_adamw"),
     "gpu": ("layer_relu_backward", "train_muon_adamw"),
 }
-OPEN_CASES = ("axis_sum", "empty_view", "stored_parameter")
+STORAGE_CASES = ("scalar_roundtrip", "empty_view", "transposed_offset_view")
+OPEN_CASES = ("axis_sum", "stored_parameter")
 TENSOR_FIELDS = {"shape", "dtype", "device", "values"}
 
 
@@ -196,6 +222,8 @@ def compare_keys(actual, expected, path):
 def fp32_tolerance(case, field):
     # Preserve the training example tolerances. The other fixtures use simple
     # FP32 arithmetic and allow small differences in backend rounding.
+    if case in STORAGE_CASES:
+        return 0, 0
     if case == "train_sgd":
         return 1e-5, 1e-6
     if case == "train_muon_adamw":
@@ -268,7 +296,7 @@ def check_negative_controls(inputs, layer_actual, layer_expected):
 
 
 def check_backend(inputs, backend, *, include_open):
-    cases = BASELINE[backend] + (OPEN_CASES if include_open else ())
+    cases = BASELINE[backend] + STORAGE_CASES + (OPEN_CASES if include_open else ())
     actual = run_mojo(backend, cases)
     expected = {name: reference_case(inputs, name) for name in cases}
     failed = False

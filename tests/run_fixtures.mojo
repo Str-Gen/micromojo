@@ -59,24 +59,37 @@ struct Fixture:
         name: String,
         shape: List[Int],
         values: List[Float32],
+        dtype: DType,
         on_gpu: Bool,
     ):
-        # FP32 is the element type of the native data and gradient buffers.
         var device = "GPU" if on_gpu else "CPU"
         print(
-            t'{self.name}.{name}\t{{"shape": {shape}, "dtype": "float32", '
+            t'{self.name}.{name}\t{{"shape": {shape}, "dtype": "{dtype}", '
             t'"device": "{device}", "values": {values}}}'
         )
 
     def emit(self, name: String, tensor: Tensor) raises:
         self.emit_tensor(
-            name, tensor.shape(), tensor.values(), Bool(tensor._node[].data.gpu)
+            name,
+            tensor.shape(),
+            tensor.values(),
+            tensor.dtype(),
+            tensor.is_gpu(),
         )
 
     def emit_gradient(self, name: String, tensor: Tensor) raises:
+        var grad = tensor._node[].gradient()
         self.emit_tensor(
-            name, tensor.shape(), tensor.grad(), Bool(tensor._node[].grad.gpu)
+            name,
+            tensor.shape(),
+            grad.read(),
+            grad.buffer.dtype,
+            Bool(grad.buffer.device),
         )
+
+    def emit_bool(self, name: String, value: Bool):
+        var encoded = "true" if value else "false"
+        print(t"{self.name}.{name}\t{encoded}")
 
 
 def layer_relu_backward(fixture: Fixture) raises:
@@ -131,22 +144,44 @@ def train_muon_adamw(fixture: Fixture) raises:
 
 
 def empty_view(fixture: Fixture) raises:
-    var x: Tensor
-    try:
-        x = fixture.tensor("x")
-    except error:
-        if (
-            String(error)
-            != "shape must have positive dimensions and fit in Int"
-        ):
-            raise error
-        print(
-            t'empty_view.construction_error\t"shape must have positive'
-            t' dimensions and fit in Int"'
-        )
-        return
+    var x = fixture.tensor("x")
     fixture.emit("input", x)
-    fixture.emit("output", x.reshape([7, 0]))
+    var view = x.reshape([7, 0])
+    fixture.emit("output", view)
+    fixture.emit("restored", view.reshape(x.shape()))
+    try:
+        _ = x.reshape([])
+    except error:
+        if String(error) != "data length does not match shape":
+            raise error
+        print('empty_view.invalid_reshape\t"size_mismatch"')
+        return
+    raise Error("empty reshape to scalar unexpectedly succeeded")
+
+
+def scalar_roundtrip(fixture: Fixture) raises:
+    var scalar = fixture.tensor("x")
+    var singleton = scalar.reshape([1, 1])
+    var restored = singleton.reshape([])
+    fixture.emit("input", scalar)
+    fixture.emit("singleton", singleton)
+    fixture.emit("output", restored)
+    fixture.emit_bool("shared_storage", scalar.shares_storage(restored))
+
+
+def transposed_offset_view(fixture: Fixture) raises:
+    var x = fixture.tensor("x")
+    var view = x.as_strided([2, 2], [1, 3], offset=1)
+    fixture.emit("input", x)
+    fixture.emit("view", view)
+    fixture.emit_bool("shared_storage", x.shares_storage(view))
+
+    ref view_node = view._node[]
+    view_node.data.write_element(view_node.layout, 2, 13)
+    fixture.emit("base_after_view_write", x)
+    ref base_node = x._node[]
+    base_node.data.write_element(base_node.layout, 4, -7)
+    fixture.emit("view_after_base_write", view)
 
 
 def stored_parameter(fixture: Fixture) raises:
@@ -161,8 +196,7 @@ def stored_parameter(fixture: Fixture) raises:
     var same_handle = Pointer(to=stored._node[]) == Pointer(
         to=registered._node[]
     )
-    var same_handle_json = "true" if same_handle else "false"
-    print(t"stored_parameter.same_handle\t{same_handle_json}")
+    fixture.emit_bool("same_handle", same_handle)
 
 
 def main() raises:
@@ -193,6 +227,10 @@ def main() raises:
                 )
             case "empty_view":
                 empty_view(fixture)
+            case "scalar_roundtrip":
+                scalar_roundtrip(fixture)
+            case "transposed_offset_view":
+                transposed_offset_view(fixture)
             case "stored_parameter":
                 stored_parameter(fixture)
             case _:

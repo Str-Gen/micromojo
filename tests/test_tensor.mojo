@@ -69,9 +69,13 @@ def test_graph_lifetime() raises:
 def test_errors() raises:
     with assert_raises(contains="data length"):
         _ = Tensor([1, 2], [1])
-    with assert_raises(contains="positive dimensions"):
-        _ = Tensor([], [0])
+    with assert_raises(contains="nonnegative"):
+        _ = Tensor([], [0, -1])
+    with assert_raises(contains="shape size exceeds Int"):
+        _ = Tensor([], [Int.MAX, 2])
     var a = Tensor([1, 2], [2], requires_grad=True)
+    with assert_raises(contains="untracked"):
+        _ = a.as_strided([2], [1])
     with assert_raises(contains="incompatible broadcast"):
         _ = a + Tensor([1, 2, 3], [3])
     with assert_raises(contains="matmul"):

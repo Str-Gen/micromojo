@@ -368,7 +368,7 @@ Variable	api	19	tinygrad/uop/ops.py:969::UOp.variable	test/backend/test_tensor_v
 UOp.bind	api	19	tinygrad/uop/ops.py:988::UOp.bind	-	per operation	per backend	-	-	open	open	-
 UOp.custom_kernel	api	19	tinygrad/uop/ops.py:1191::UOp.custom_kernel	-	per operation	per backend	-	-	open	open	-
 Device	api	22	tinygrad/device.py:56::Device	-	per operation	per backend	-	-	open	open	-
-Buffer	api	22	tinygrad/device.py:102::Buffer	-	per operation	per backend	_Array	-	open	open	-
+Buffer	api	22	tinygrad/device.py:102::Buffer	-	per operation	per backend	_Buffer	-	open	open	-
 Allocator	api	22	tinygrad/device.py:222::Allocator	-	per operation	per backend	-	-	open	open	-
 Compiled	api	22	tinygrad/device.py:343::Compiled	-	per operation	per backend	-	-	open	open	-
 canonicalize_device	api	22	tinygrad/device.py:59::canonicalize_device	-	per operation	per backend	-	-	open	open	-
@@ -417,7 +417,9 @@ dtype.float32	dtype	4	tinygrad/dtype.py:132::DTypes.float32	test/backend/test_dt
 dtype.float64	dtype	4	tinygrad/dtype.py:133::DTypes.float64	test/backend/test_dtype.py::TestDoubleDType.test_casts_to	float64	per renderer and architecture	-	-	open	open	64-bit scalar
 layer_relu_backward	behavior	10	Tensor.backward	test/unit/test_gradient.py::TestTensorGradient.test_broadcast_gradient	float32	CPU, RTX	Tensor.matmul + Tensor.__add__ + Tensor.relu + Tensor.mean + Tensor.backward	tests/run_fixtures.mojo:layer_relu_backward	oracle-pass	blocked	rectangular FP32 layer; scalar loss and all input/weight/bias gradients
 axis_sum	behavior	7	Tensor.sum	test/backend/test_ops.py::TestOps.test_sum	float32	CPU, RTX	Tensor.sum (whole-tensor only)	tests/run_fixtures.mojo:axis_sum (unsupported)	open	open	negative axis, keepdim, seeded gradient and invalid axis
-empty_view	behavior	3	Tensor.reshape	test/backend/test_tensor.py::TestZeroShapeTensor.test_reshape	float32	CPU, RTX	Tensor.reshape (positive dimensions only)	tests/run_fixtures.mojo:empty_view	open	open	reshape zero elements; invalid reshape to scalar
+empty_view	behavior	3	Tensor.reshape	test/backend/test_tensor.py::TestZeroShapeTensor.test_reshape	float32	CPU, RTX	Tensor.reshape	tests/run_fixtures.mojo:empty_view	oracle-pass	blocked	round-trip zero elements; reject reshape to scalar
+scalar_roundtrip	behavior	3	Tensor.reshape	test/backend/test_ops.py::TestOps.test_reshape	float32	CPU, RTX	Tensor.reshape + Tensor.shares_storage	tests/run_fixtures.mojo:scalar_roundtrip	oracle-pass	blocked	round-trip rank zero through singleton axes on shared storage
+transposed_offset_view	behavior	3	Tensor.permute	test/unit/test_assign.py::TestAssign.test_permuted_assignment	float32	CPU, RTX	Tensor.as_strided + Tensor.shares_storage	tests/run_fixtures.mojo:transposed_offset_view	oracle-pass	blocked	read transposed offset view; observe storage writes through both handles
 stored_parameter	behavior	14	nn.optim.AdamW	test/backend/test_optim.py::TestOptim.test_duped_weights	float32	CPU, RTX	AdamW.step + AdamW.parameter	tests/run_fixtures.mojo:stored_parameter	open	open	registered weight visible through a stored handle after step
 train_sgd	behavior	14	nn.optim.SGD	test/backend/test_optim.py::TestOptim.test_multistep_sgd	float32	CPU, RTX	Tensor.sgd	tests/run_fixtures.mojo:train_sgd	oracle-pass	unrun	five losses and two final scalar parameters; manual SGD update on each side
 train_muon_adamw	behavior	14	nn.optim.Muon	test/backend/test_optim.py::TestOptim.test_multistep_muon_momentum_wd	float32	CPU, RTX	Muon.step + AdamW.step	tests/run_fixtures.mojo:train_muon_adamw	oracle-pass	blocked	six losses and six final parameter values; fetched parameter each step

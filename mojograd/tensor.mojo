@@ -5,6 +5,8 @@ from std.memory import ArcPointer
 from .storage import (
     GPU,
     _Array,
+    _Layout,
+    _size,
     ADD,
     SUB,
     MUL,
@@ -22,15 +24,6 @@ comptime _MEAN = 7
 comptime _RESHAPE = 8
 
 
-def _size(shape: List[Int]) raises -> Int:
-    var size = 1
-    for dim in shape:
-        if dim <= 0 or size > Int.MAX // dim:
-            raise Error("shape must have positive dimensions and fit in Int")
-        size *= dim
-    return size
-
-
 def _broadcast_shape(a: List[Int], b: List[Int]) raises -> List[Int]:
     var rank = max(len(a), len(b))
     var shape = List[Int](length=rank, fill=1)
@@ -41,36 +34,49 @@ def _broadcast_shape(a: List[Int], b: List[Int]) raises -> List[Int]:
         var y = b[j] if j >= 0 else 1
         if x != y and x != 1 and y != 1:
             raise Error("incompatible broadcast shapes")
-        shape[axis] = max(x, y)
+        shape[axis] = y if x == 1 else x
     return shape^
 
 
 struct _Node:
     var data: _Array
-    var shape: List[Int]
-    var grad: _Array
+    var layout: _Layout
+    var grad: Optional[_Array]
     var tracked: Bool
     var op: Int
     var parents: List[ArcPointer[Self]]
 
     def __init__(
-        out self, var data: _Array, var shape: List[Int], tracked: Bool
+        out self, var data: _Array, var layout: _Layout, tracked: Bool
     ):
-        self.grad = _Array([])
+        self.grad = None
         self.data = data^
-        self.shape = shape^
+        self.layout = layout^
         self.tracked = tracked
         self.op = _LEAF
         self.parents = []
 
     def accumulate(mut self, update: _Array) raises:
-        self.grad = self.grad.binary[ADD](update)
+        self.grad = self.gradient().binary[ADD](update)
+
+    def dense(self) raises -> _Array:
+        return self.data.dense(self.layout)
+
+    def gradient(self) raises -> _Array:
+        if case .Some(grad) = self.grad:
+            return grad.copy()
+        raise Error(
+            "gradient is unavailable before backward or after zero_grad"
+        )
 
 
 struct Tensor(Copyable):
-    """An eager, row-major FP32 tensor. Copies refer to the same graph node."""
+    """An eager FP32 tensor. Copies refer to the same graph node."""
 
     var _node: ArcPointer[_Node]
+
+    def __init__(out self, var node: ArcPointer[_Node]):
+        self._node = node^
 
     def __init__(
         out self,
@@ -81,10 +87,13 @@ struct Tensor(Copyable):
     ) raises:
         if len(data) != _size(shape):
             raise Error("data length does not match shape")
-        self._node = ArcPointer(_Node(_Array(data^), shape^, requires_grad))
+        var layout = _Layout(shape^, len(data))
+        self._node = ArcPointer(_Node(_Array(data^), layout^, requires_grad))
 
     def __init__(out self, value: Float32, *, requires_grad: Bool = False):
-        self._node = ArcPointer(_Node(_Array([value]), [], requires_grad))
+        self._node = ArcPointer(
+            _Node(_Array([value]), _Layout([], 1), requires_grad)
+        )
 
     @staticmethod
     def on_gpu(
@@ -101,37 +110,63 @@ struct Tensor(Copyable):
     def __init__(
         out self, var storage: _Array, var shape: List[Int], tracked: Bool
     ):
-        self._node = ArcPointer(_Node(storage^, shape^, tracked))
+        var layout = _Layout(shape^, storage.size())
+        self._node = ArcPointer(_Node(storage^, layout^, tracked))
 
     def values(self) raises -> List[Float32]:
-        return self._node[].data.read()
+        return self._node[].dense().read()
 
     def shape(self) -> List[Int]:
-        return self._node[].shape.copy()
+        return self._node[].layout.shape.copy()
+
+    def dtype(self) -> DType:
+        return self._node[].data.buffer.dtype
+
+    def is_gpu(self) -> Bool:
+        return Bool(self._node[].data.buffer.device)
+
+    def shares_storage(self, other: Self) -> Bool:
+        return self._node[].data.buffer.shares_storage(
+            other._node[].data.buffer
+        )
+
+    def as_strided(
+        self, var shape: List[Int], var strides: List[Int], offset: Int = 0
+    ) raises -> Self:
+        """Create an untracked view with element strides and a relative offset.
+
+        Bounds apply to the backing allocation. Offsets and strides are nonnegative.
+        """
+        ref node = self._node[]
+        if node.tracked:
+            raise Error("as_strided requires an untracked tensor")
+        var capacity = node.data.size()
+        if offset < 0 or offset > capacity - node.layout.offset:
+            raise Error("view offset is outside storage")
+        var layout = _Layout(
+            shape^, strides^, node.layout.offset + offset, capacity
+        )
+        return Self(ArcPointer(_Node(node.data.copy(), layout^, False)))
 
     def grad(self) raises -> List[Float32]:
-        if self._node[].grad.size == 0:
-            raise Error(
-                "gradient is unavailable before backward or after zero_grad"
-            )
-        return self._node[].grad.read()
+        return self._node[].gradient().read()
 
     def item(self) raises -> Float32:
-        if self._node[].data.size != 1:
+        if self._node[].layout.size != 1:
             raise Error("item requires exactly one element")
         return self.values()[0]
 
     def _result(
         self,
         var data: _Array,
-        var shape: List[Int],
+        var layout: _Layout,
         op: Int,
         var parents: List[ArcPointer[_Node]],
     ) raises -> Self:
         var tracked = False
         for p in parents:
             tracked = tracked or p[].tracked
-        var result = Self(data^, shape^, tracked)
+        var result = Self(ArcPointer(_Node(data^, layout^, tracked)))
         if tracked:
             result._node[].op = op
             result._node[].parents = parents^
@@ -140,14 +175,17 @@ struct Tensor(Copyable):
     def _binary[op: Int](self, other: Self) raises -> Self:
         ref a = self._node[]
         ref b = other._node[]
-        var shape = _broadcast_shape(a.shape, b.shape)
+        var shape = _broadcast_shape(a.layout.shape, b.layout.shape)
         var size = _size(shape)
         a.data.check_device(b.data)
-        var left = a.data.remap[False](a.shape, shape, size)
-        var right = b.data.remap[False](b.shape, shape, size)
+        var left = a.dense().remap[False](a.layout.shape, shape, size)
+        var right = b.dense().remap[False](b.layout.shape, shape, size)
         var data = left.binary[op](right)
         return self._result(
-            data^, shape^, op, [self._node.copy(), other._node.copy()]
+            data^,
+            _Layout(shape^, size),
+            op,
+            [self._node.copy(), other._node.copy()],
         )
 
     def __add__(self, other: Self) raises -> Self:
@@ -162,37 +200,53 @@ struct Tensor(Copyable):
     def matmul(self, other: Self) raises -> Self:
         ref a = self._node[]
         ref b = other._node[]
-        if len(a.shape) != 2 or len(b.shape) != 2 or a.shape[1] != b.shape[0]:
+        if (
+            len(a.layout.shape) != 2
+            or len(b.layout.shape) != 2
+            or a.layout.shape[1] != b.layout.shape[0]
+        ):
             raise Error("matmul requires (m, k) and (k, n) matrices")
-        var m = a.shape[0]
-        var k = a.shape[1]
-        var n = b.shape[1]
+        var m = a.layout.shape[0]
+        var k = a.layout.shape[1]
+        var n = b.layout.shape[1]
         var shape: List[Int] = [m, n]
-        var data = a.data.matmul[MAT](b.data, m, k, n)
+        var data = a.dense().matmul[MAT](b.dense(), m, k, n)
+        var layout = _Layout(shape^, data.size())
         return self._result(
-            data^, shape^, MAT, [self._node.copy(), other._node.copy()]
+            data^, layout^, MAT, [self._node.copy(), other._node.copy()]
         )
 
     def __matmul__(self, other: Self) raises -> Self:
         return self.matmul(other)
 
     def reshape(self, var shape: List[Int]) raises -> Self:
-        if _size(shape) != self._node[].data.size:
+        ref node = self._node[]
+        var size = _size(shape)
+        if size != node.layout.size:
             raise Error("data length does not match shape")
+        var data: _Array
+        var offset = 0
+        if node.layout.contiguous:
+            data = node.data.copy()
+            offset = node.layout.offset
+        else:
+            data = node.dense()
         return self._result(
-            self._node[].data.copy(), shape^, _RESHAPE, [self._node.copy()]
+            data^, _Layout(shape^, size, offset), _RESHAPE, [self._node.copy()]
         )
 
     def relu(self) raises -> Self:
-        ref x = self._node[].data
+        var x = self._node[].dense()
         var data = x.binary[RELU](x)
-        return self._result(data^, self.shape(), RELU, [self._node.copy()])
+        var layout = _Layout(self.shape(), x.size())
+        return self._result(data^, layout^, RELU, [self._node.copy()])
 
     def _reduce[op: Int](self) raises -> Self:
-        var total = self._node[].data.total()
+        ref node = self._node[]
+        var total = node.dense().total()
         comptime if op == _MEAN:
-            total = total.scale(1 / Float32(self._node[].data.size))
-        return self._result(total^, [], op, [self._node.copy()])
+            total = total.scale(1 / Float32(node.layout.size))
+        return self._result(total^, _Layout([], 1), op, [self._node.copy()])
 
     def sum(self) raises -> Self:
         return self._reduce[_SUM]()
@@ -203,7 +257,7 @@ struct Tensor(Copyable):
     def backward(self) raises:
         """Differentiate a scalar output and accumulate gradients on tracked leaves.
         """
-        if self._node[].shape or not self._node[].tracked:
+        if self._node[].layout.shape or not self._node[].tracked:
             raise Error("backward requires a tracked scalar output")
 
         # Iterative postorder visits each tracked node once, even on shared paths.
@@ -221,8 +275,8 @@ struct Tensor(Copyable):
             if key in seen:
                 continue
             seen.add(key)
-            if node.op != _LEAF or node.grad.size == 0:
-                node.grad = node.data.filled(node.data.size, 0)
+            if node.op != _LEAF or not node.grad:
+                node.grad = node.data.filled(node.layout.size, 0)
             stack.append((entry[0].copy(), True))
             for parent in node.parents:
                 if parent[].tracked:
@@ -233,16 +287,16 @@ struct Tensor(Copyable):
             _propagate(order[i][])
 
     def zero_grad(self):
-        self._node[].grad = _Array([])
+        self._node[].grad = None
 
     def sgd(self, learning_rate: Float32) raises -> Self:
         """Return an updated parameter as a fresh leaf, preserving saved forward values.
         """
         ref node = self._node[]
-        if node.op != _LEAF or node.grad.size == 0:
+        if node.op != _LEAF or not node.grad:
             raise Error("sgd requires a leaf with a gradient")
         return Self(
-            node.data.binary[SUB](node.grad.scale(learning_rate)),
+            node.data.binary[SUB](node.gradient().scale(learning_rate)),
             self.shape(),
             True,
         )
@@ -252,38 +306,43 @@ def _propagate(node: _Node) raises:
     if node.op == _LEAF:
         return
     ref a = node.parents[0][]
+    var grad = node.gradient()
     if node.op == MAT:
         ref b = node.parents[1][]
-        var m = a.shape[0]
-        var k = a.shape[1]
-        var n = b.shape[1]
+        var m = a.layout.shape[0]
+        var k = a.layout.shape[1]
+        var n = b.layout.shape[1]
         if a.tracked:
-            a.accumulate(node.grad.matmul[MAT_BT](b.data, m, n, k))
+            a.accumulate(grad.matmul[MAT_BT](b.dense(), m, n, k))
         if b.tracked:
-            b.accumulate(a.data.matmul[MAT_AT](node.grad, k, m, n))
+            b.accumulate(a.dense().matmul[MAT_AT](grad, k, m, n))
     elif len(node.parents) == 2:
         for side in range(2):
             ref parent = node.parents[side][]
             if not parent.tracked:
                 continue
-            var update = node.grad.copy()
+            var update = grad.copy()
             if node.op == MUL:
                 ref other = node.parents[1 - side][]
-                var factor = other.data.remap[False](
-                    other.shape, node.shape, node.data.size
+                var factor = other.dense().remap[False](
+                    other.layout.shape, node.layout.shape, node.layout.size
                 )
                 update = update.binary[MUL](factor)
             elif side == 1 and node.op == SUB:
                 update = update.scale(-1)
             parent.accumulate(
-                update.remap[True](parent.shape, node.shape, parent.data.size)
+                update.remap[True](
+                    parent.layout.shape, node.layout.shape, parent.layout.size
+                )
             )
     elif node.op == _SUM or node.op == _MEAN:
-        var seed = node.grad.copy()
+        var seed = grad.copy()
         if node.op == _MEAN:
-            seed = seed.scale(1 / Float32(a.data.size))
-        a.accumulate(seed.remap[False](node.shape, a.shape, a.data.size))
+            seed = seed.scale(1 / Float32(a.layout.size))
+        a.accumulate(
+            seed.remap[False](node.layout.shape, a.layout.shape, a.layout.size)
+        )
     elif node.op == RELU:
-        a.accumulate(node.grad.binary[RELU_BACK](a.data))
+        a.accumulate(grad.binary[RELU_BACK](a.dense()))
     else:
-        a.accumulate(node.grad)
+        a.accumulate(grad)

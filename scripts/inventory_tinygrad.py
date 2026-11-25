@@ -157,7 +157,14 @@ BEHAVIORS = [
     ("axis_sum", 7, "Tensor.sum", "backend/test_ops::TestOps.test_sum",
      "Tensor.sum (whole-tensor only)", "tests/run_fixtures.mojo:axis_sum (unsupported)", "open", "open", "negative axis, keepdim, seeded gradient and invalid axis"),
     ("empty_view", 3, "Tensor.reshape", "backend/test_tensor::TestZeroShapeTensor.test_reshape",
-     "Tensor.reshape (positive dimensions only)", "tests/run_fixtures.mojo:empty_view", "open", "open", "reshape zero elements; invalid reshape to scalar"),
+     "Tensor.reshape", "tests/run_fixtures.mojo:empty_view", "oracle-pass", "blocked",
+     "round-trip zero elements; reject reshape to scalar"),
+    ("scalar_roundtrip", 3, "Tensor.reshape", "backend/test_ops::TestOps.test_reshape",
+     "Tensor.reshape + Tensor.shares_storage", "tests/run_fixtures.mojo:scalar_roundtrip", "oracle-pass", "blocked",
+     "round-trip rank zero through singleton axes on shared storage"),
+    ("transposed_offset_view", 3, "Tensor.permute", "unit/test_assign::TestAssign.test_permuted_assignment",
+     "Tensor.as_strided + Tensor.shares_storage", "tests/run_fixtures.mojo:transposed_offset_view", "oracle-pass", "blocked",
+     "read transposed offset view; observe storage writes through both handles"),
     ("stored_parameter", 14, "nn.optim.AdamW", "backend/test_optim::TestOptim.test_duped_weights",
      "AdamW.step + AdamW.parameter", "tests/run_fixtures.mojo:stored_parameter", "open", "open", "registered weight visible through a stored handle after step"),
     ("train_sgd", 14, "nn.optim.SGD", "backend/test_optim::TestOptim.test_multistep_sgd",
@@ -319,7 +326,7 @@ def inventory(upstream):
             if identifier == "uop.ops" and name == "UOp.variable":
                 api = "Variable"
             mojo = {"nn.optim.SGD": "Tensor.sgd", "nn.optim.AdamW": "AdamW",
-                    "nn.optim.Muon": "Muon", "Buffer": "_Array"}.get(api, "-")
+                    "nn.optim.Muon": "Muon", "Buffer": "_Buffer"}.get(api, "-")
             yield (api, "api", target, source_location(path, name, definitions_by_name[name]),
                    find_test(upstream, api, target), "per operation", "per backend", mojo, "-", "open", "open", "-")
 

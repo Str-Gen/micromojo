@@ -1,4 +1,4 @@
-"""Dense FP32 storage and numerical kernels shared by tensors and optimizers."""
+"""Typed buffer allocation and dense FP32 kernels."""
 
 from max.gpu import global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
@@ -35,9 +35,199 @@ struct GPU(Copyable):
 
 
 @fieldwise_init
-struct _Resident:
-    var device: GPU
-    var buf: DeviceBuffer[.float32]
+struct _Allocation[dtype: DType]:
+    var host: List[Scalar[Self.dtype]]
+    var device: Optional[ArcPointer[DeviceBuffer[Self.dtype]]]
+
+
+struct _Buffer[dtype: DType](Copyable):
+    """Shared allocation of typed elements, with independent device placement.
+    """
+
+    var size: Int
+    var device: Optional[GPU]
+    var _allocation: ArcPointer[_Allocation[Self.dtype]]
+
+    def __init__(out self, var data: List[Scalar[Self.dtype]]):
+        self.size = len(data)
+        self.device = None
+        self._allocation = ArcPointer(_Allocation[Self.dtype](data^, None))
+
+    def __init__(out self, device: GPU, size: Int) raises:
+        if size < 0:
+            raise Error("buffer size must be nonnegative")
+        self.size = size
+        self.device = device.copy()
+        # Keep the stream and shared identity even when no bytes are needed.
+        var allocation: Optional[ArcPointer[DeviceBuffer[Self.dtype]]] = None
+        if size > 0:
+            allocation = ArcPointer(
+                device._ctx[].enqueue_create_buffer[Self.dtype](size)
+            )
+        self._allocation = ArcPointer(_Allocation[Self.dtype]([], allocation^))
+
+    def resident(self) raises -> ArcPointer[DeviceBuffer[Self.dtype]]:
+        if case .Some(allocation) = self._allocation[].device:
+            return allocation.copy()
+        raise Error("expected a nonempty GPU buffer")
+
+    @staticmethod
+    def upload(device: GPU, data: List[Scalar[Self.dtype]]) raises -> Self:
+        var result = Self(device, len(data))
+        if data:
+            ref ctx = device._ctx[]
+            var staging = ctx.enqueue_create_host_buffer[Self.dtype](len(data))
+            for i in range(len(data)):
+                staging[i] = data[i]
+            ctx.enqueue_copy(result.resident()[], staging)
+        return result^
+
+    def read(self) raises -> List[Scalar[Self.dtype]]:
+        if self.size == 0:
+            return []
+        if case .Some(device) = self.device:
+            ref ctx = device._ctx[]
+            var staging = ctx.enqueue_create_host_buffer[Self.dtype](self.size)
+            ctx.enqueue_copy(staging, self.resident()[])
+            ctx.synchronize()
+            var data = List[Scalar[Self.dtype]](capacity=self.size)
+            for i in range(self.size):
+                data.append(staging[i])
+            return data^
+        return self._allocation[].host.copy()
+
+    def write_element(self, index: Int, value: Scalar[Self.dtype]) raises:
+        if index < 0 or index >= self.size:
+            raise Error("element index is outside storage")
+        comptime if has_accelerator():
+            if case .Some(device) = self.device:
+                comptime kernel = _write_element_kernel[Self.dtype]
+                device._ctx[].enqueue_function[kernel](
+                    self.resident()[],
+                    Int64(index),
+                    value,
+                    grid_dim=1,
+                    block_dim=1,
+                )
+                return
+        self._allocation[].host[index] = value
+
+    def shares_storage(self, other: Self) -> Bool:
+        return Pointer(to=self._allocation[]) == Pointer(to=other._allocation[])
+
+
+def _size(shape: List[Int]) raises -> Int:
+    var empty = False
+    for dim in shape:
+        if dim < 0:
+            raise Error("shape dimensions must be nonnegative")
+        empty = empty or dim == 0
+    if empty:
+        return 0
+    var size = 1
+    for dim in shape:
+        if size > Int.MAX // dim:
+            raise Error("shape size exceeds Int")
+        size *= dim
+    return size
+
+
+struct _Layout(Copyable):
+    var shape: List[Int]
+    var strides: List[Int]
+    var offset: Int
+    var size: Int
+    var contiguous: Bool
+
+    def __init__(out self, var shape: List[Int], size: Int, offset: Int = 0):
+        var strides = List[Int](length=len(shape), fill=0)
+        if size > 0:
+            var stride = 1
+            for axis in reversed(range(len(shape))):
+                strides[axis] = stride
+                stride *= shape[axis]
+        self.shape = shape^
+        self.strides = strides^
+        self.offset = offset
+        self.size = size
+        self.contiguous = True
+
+    def __init__(
+        out self,
+        var shape: List[Int],
+        var strides: List[Int],
+        offset: Int,
+        capacity: Int,
+    ) raises:
+        if len(shape) != len(strides):
+            raise Error("view requires one stride per axis")
+        var size = _size(shape)
+        if offset < 0 or offset > capacity or (size > 0 and offset == capacity):
+            raise Error("view offset is outside storage")
+        var available = capacity - offset - 1
+        var contiguous = True
+        var expected = 1
+        for axis in reversed(range(len(shape))):
+            var stride = strides[axis]
+            if stride < 0:
+                raise Error("view strides must be nonnegative")
+            if size > 0:
+                var extent = shape[axis] - 1
+                if extent > 0:
+                    if stride > available // extent:
+                        raise Error("view exceeds storage")
+                    available -= extent * stride
+                    contiguous = contiguous and stride == expected
+                expected *= shape[axis]
+        self.shape = shape^
+        self.strides = strides^
+        self.offset = offset
+        self.size = size
+        self.contiguous = contiguous
+
+    def metadata(self) -> List[Int64]:
+        var pairs = List[Int64](capacity=2 * len(self.shape))
+        for axis in range(len(self.shape)):
+            pairs.append(Int64(self.shape[axis]))
+            pairs.append(Int64(self.strides[axis]))
+        return pairs^
+
+
+def _position(
+    i: Int, dims: ImmPointer[Int64, _], rank: Int, offset: Int
+) -> Int:
+    var index = i
+    var position = offset
+    for axis in reversed(range(rank)):
+        var dim = Int(dims[unsafe_offset=2 * axis])
+        position += index % dim * Int(dims[unsafe_offset=2 * axis + 1])
+        index //= dim
+    return position
+
+
+def _gather_kernel(
+    src: ImmPointer[Float32, ImmUntrackedOrigin],
+    dims: ImmPointer[Int64, ImmUntrackedOrigin],
+    dst: MutPointer[Float32, MutUntrackedOrigin],
+    size: Int64,
+    rank: Int64,
+    offset: Int64,
+):
+    var i = global_idx.x
+    if i < Int(size):
+        dst[unsafe_offset=i] = src[
+            unsafe_offset=_position(i, dims, Int(rank), Int(offset))
+        ]
+
+
+def _write_element_kernel[
+    dtype: DType
+](
+    dst: MutPointer[Scalar[dtype], MutUntrackedOrigin],
+    index: Int64,
+    value: Scalar[dtype],
+):
+    dst[unsafe_offset=Int(index)] = value
 
 
 def _evaluate[
@@ -165,69 +355,91 @@ def _remap_kernel[
 
 
 struct _Array(Copyable):
-    var size: Int
-    var host: List[Float32]
-    var gpu: Optional[ArcPointer[_Resident]]
+    var buffer: _Buffer[.float32]
 
     def __init__(out self, var data: List[Float32]):
-        self.size = len(data)
-        self.host = data^
-        self.gpu = None
+        self.buffer = _Buffer[.float32](data^)
 
     def __init__(out self, device: GPU, size: Int) raises:
-        self.size = size
-        self.host = []
-        self.gpu = ArcPointer(
-            _Resident(
-                device.copy(),
-                device._ctx[].enqueue_create_buffer[.float32](size),
-            )
-        )
-
-    def resident(self) raises -> ArcPointer[_Resident]:
-        if case .Some(handle) = self.gpu:
-            return handle.copy()
-        raise Error("expected a GPU buffer")
+        self.buffer = _Buffer[.float32](device, size)
 
     @staticmethod
     def upload(device: GPU, data: List[Float32]) raises -> Self:
-        var result = Self(device, len(data))
-        var staging = device._ctx[].enqueue_create_host_buffer[.float32](
-            len(data)
-        )
-        for i in range(len(data)):
-            staging[i] = data[i]
-        device._ctx[].enqueue_copy(result.resident()[].buf, staging)
-        return result^
+        return Self(_Buffer[.float32].upload(device, data))
+
+    def __init__(out self, var buffer: _Buffer[.float32]):
+        self.buffer = buffer^
+
+    def size(self) -> Int:
+        return self.buffer.size
 
     def read(self) raises -> List[Float32]:
-        if case .Some(handle) = self.gpu:
-            ref ctx = handle[].device._ctx[]
-            var staging = ctx.enqueue_create_host_buffer[.float32](self.size)
-            ctx.enqueue_copy(staging, handle[].buf)
-            ctx.synchronize()
-            var data = List[Float32](capacity=self.size)
-            for i in range(self.size):
-                data.append(staging[i])
-            return data^
-        return self.host.copy()
+        return self.buffer.read()
 
-    def check_device(self, b: Self) raises:
-        if Bool(self.gpu) != Bool(b.gpu):
+    def dense(self, layout: _Layout) raises -> Self:
+        if (
+            layout.contiguous
+            and layout.offset == 0
+            and layout.size == self.size()
+        ):
+            return self.copy()
+        if layout.size == 0:
+            return self.filled(0, 0)
+
+        var dims = layout.metadata()
+        var rank = len(layout.shape)
+        comptime if has_accelerator():
+            if case .Some(device) = self.buffer.device:
+                ref ctx = device._ctx[]
+                # Supply a valid metadata pointer for rank-zero offset views.
+                if not dims:
+                    dims.append(0)
+                var metadata = _Buffer[.int64].upload(device, dims)
+                var result = Self(device, layout.size)
+                ctx.enqueue_function[_gather_kernel](
+                    self.buffer.resident()[],
+                    metadata.resident()[],
+                    result.buffer.resident()[],
+                    Int64(layout.size),
+                    Int64(rank),
+                    Int64(layout.offset),
+                    grid_dim=ceildiv(layout.size, _BLOCK),
+                    block_dim=_BLOCK,
+                )
+                return result^
+        ref data = self.buffer._allocation[].host
+        var values = List[Float32](capacity=layout.size)
+        for i in range(layout.size):
+            values.append(
+                data[_position(i, dims.unsafe_ptr(), rank, layout.offset)]
+            )
+        return Self(values^)
+
+    def write_element(self, layout: _Layout, index: Int, value: Float32) raises:
+        if index < 0 or index >= layout.size:
+            raise Error("element index is outside view")
+        var dims = layout.metadata()
+        self.buffer.write_element(
+            _position(
+                index, dims.unsafe_ptr(), len(layout.shape), layout.offset
+            ),
+            value,
+        )
+
+    def check_device(self, other: Self) raises:
+        if Bool(self.buffer.device) != Bool(other.buffer.device):
             raise Error("tensors must use the same device")
-        if case .Some(handle) = self.gpu:
-            var other = b.resident()
-            if Pointer(to=handle[].device._ctx[]) != Pointer(
-                to=other[].device._ctx[]
-            ):
-                raise Error("tensors must use the same GPU context")
+        if case .Some(device) = self.buffer.device:
+            if case .Some(other_device) = other.buffer.device:
+                if Pointer(to=device._ctx[]) != Pointer(to=other_device._ctx[]):
+                    raise Error("tensors must use the same GPU context")
 
     def filled(self, size: Int, value: Float32) raises -> Self:
-        comptime if has_accelerator():
-            if case .Some(handle) = self.gpu:
-                var outbuf = Self(handle[].device, size)
-                outbuf.resident()[].buf.enqueue_fill(value)
-                return outbuf^
+        if case .Some(device) = self.buffer.device:
+            var result = Self(device, size)
+            if size > 0:
+                result.buffer.resident()[].enqueue_fill(value)
+            return result^
         return Self(List[Float32](length=size, fill=value))
 
     def _run[
@@ -243,14 +455,16 @@ struct _Array(Copyable):
         t: Float32 = 1,
     ) raises -> Self:
         self.check_device(b)
+        if size == 0:
+            return self.filled(0, 0)
         comptime if has_accelerator():
-            if case .Some(handle) = self.gpu:
-                ref resident = handle[]
-                var result = Self(resident.device, size)
-                resident.device._ctx[].enqueue_function[_kernel[op]](
-                    resident.buf,
-                    b.resident()[].buf,
-                    result.resident()[].buf,
+            if case .Some(device) = self.buffer.device:
+                var result = Self(device, size)
+                comptime kernel = _kernel[op]
+                device._ctx[].enqueue_function[kernel](
+                    self.buffer.resident()[],
+                    b.buffer.resident()[],
+                    result.buffer.resident()[],
                     Int64(size),
                     Int64(n),
                     Int64(k),
@@ -266,8 +480,8 @@ struct _Array(Copyable):
             result.append(
                 _evaluate[op](
                     i,
-                    self.host.unsafe_ptr(),
-                    b.host.unsafe_ptr(),
+                    self.buffer._allocation[].host.unsafe_ptr(),
+                    b.buffer._allocation[].host.unsafe_ptr(),
                     n,
                     k,
                     m,
@@ -281,31 +495,39 @@ struct _Array(Copyable):
         op: Int
     ](self, b: Self, rows: Int, inner: Int, cols: Int) raises -> Self:
         comptime assert op == MAT or op == MAT_AT or op == MAT_BT
-        if rows > Int.MAX // cols:
+        if cols > 0 and rows > Int.MAX // cols:
             raise Error("matmul result size exceeds Int")
+        if inner == 0:
+            self.check_device(b)
+            return self.filled(rows * cols, 0)
         return self._run[op](b, rows * cols, cols, inner, rows)
 
     def binary[
         op: Int
     ](self, b: Self, s: Float32 = 1, t: Float32 = 1) raises -> Self:
-        return self._run[op](
-            b, max(self.size, b.size), self.size, b.size, s=s, t=t
+        var size = 0 if self.size() == 0 or b.size() == 0 else max(
+            self.size(), b.size()
         )
+        return self._run[op](b, size, self.size(), b.size(), s=s, t=t)
 
     def scale(self, value: Float32) raises -> Self:
         return self.binary[SCALE](self, value)
 
     def total(self) raises -> Self:
+        if self.size() == 0:
+            return self.filled(1, 0)
         var x = self.copy()
-        while x.size > 1:
-            x = x._run[SUM_CHUNK](x, ceildiv(x.size, _BLOCK), x.size, 0)
+        while x.size() > 1:
+            x = x._run[SUM_CHUNK](x, ceildiv(x.size(), _BLOCK), x.size(), 0)
         return x^
 
     def remap[
         reduce: Bool
     ](self, small: List[Int], large: List[Int], size: Int) raises -> Self:
-        if size == self.size:
+        if size == self.size():
             return self.copy()
+        if size == 0 or self.size() == 0:
+            return self.filled(size, 0)
         comptime if reduce:
             if size == 1:
                 return self.total()
@@ -315,21 +537,17 @@ struct _Array(Copyable):
             dims[rank - len(small) + i] = Int64(small[i])
         for i in range(rank):
             dims[rank + i] = Int64(large[i])
-        var repeats = self.size // size if reduce else 1
+        var repeats = self.size() // size if reduce else 1
         comptime if has_accelerator():
-            if case .Some(handle) = self.gpu:
-                ref resident = handle[]
-                ref ctx = resident.device._ctx[]
-                var metadata = ctx.enqueue_create_buffer[.int64](len(dims))
-                var staging = ctx.enqueue_create_host_buffer[.int64](len(dims))
-                for i in range(len(dims)):
-                    staging[i] = dims[i]
-                ctx.enqueue_copy(metadata, staging)
-                var result = Self(resident.device, size)
-                ctx.enqueue_function[_remap_kernel[reduce]](
-                    resident.buf,
-                    metadata,
-                    result.resident()[].buf,
+            if case .Some(device) = self.buffer.device:
+                ref ctx = device._ctx[]
+                var metadata = _Buffer[.int64].upload(device, dims)
+                var result = Self(device, size)
+                comptime kernel = _remap_kernel[reduce]
+                ctx.enqueue_function[kernel](
+                    self.buffer.resident()[],
+                    metadata.resident()[],
+                    result.buffer.resident()[],
                     Int64(size),
                     Int64(rank),
                     Int64(repeats),
@@ -341,7 +559,11 @@ struct _Array(Copyable):
         for i in range(size):
             data.append(
                 _remap[reduce](
-                    i, self.host.unsafe_ptr(), dims.unsafe_ptr(), rank, repeats
+                    i,
+                    self.buffer._allocation[].host.unsafe_ptr(),
+                    dims.unsafe_ptr(),
+                    rank,
+                    repeats,
                 )
             )
         return Self(data^)

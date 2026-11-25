@@ -50,7 +50,7 @@ struct AdamW:
             )
         self._p = p.copy()
         ref data = p._node[].data
-        self._m = data.filled(data.size, 0)
+        self._m = data.filled(data.size(), 0)
         self._v = self._m.copy()
         self._lr = lr
         self._wd = weight_decay
@@ -65,9 +65,7 @@ struct AdamW:
 
     def step(mut self) raises:
         ref p = self._p._node[]
-        ref g = p.grad
-        if g.size == 0:
-            raise Error("call backward before step")
+        var g = p.gradient()
         var bp1 = self._b1_power * self._b1
         var bp2 = self._b2_power * self._b2
         var m = self._m.binary[AXPBY](g, self._b1, 1 - self._b1)
@@ -127,7 +125,7 @@ struct Muon:
         nesterov: Bool = True,
     ) raises:
         _validate(p, lr, weight_decay)
-        if len(p._node[].shape) != 2:
+        if len(p._node[].layout.shape) != 2:
             raise Error("Muon requires a matrix parameter")
         if ns_steps < 0 or not (momentum >= 0 and momentum < 1):
             raise Error(
@@ -135,7 +133,7 @@ struct Muon:
             )
         self._p = p.copy()
         ref data = p._node[].data
-        self._velocity = data.filled(data.size, 0)
+        self._velocity = data.filled(data.size(), 0)
         self._lr = lr
         self._wd = weight_decay
         self._momentum = momentum
@@ -147,13 +145,14 @@ struct Muon:
 
     def step(mut self) raises:
         ref p = self._p._node[]
-        if p.grad.size == 0:
-            raise Error("call backward before step")
-        var velocity = self._velocity.binary[AXPBY](p.grad, self._momentum, 1)
+        var grad = p.gradient()
+        var velocity = self._velocity.binary[AXPBY](grad, self._momentum, 1)
         var update = velocity.copy()
         if self._nesterov:
-            update = p.grad.binary[AXPBY](velocity, 1, self._momentum)
-        update = _orthogonalize(update^, p.shape[0], p.shape[1], self._steps)
+            update = grad.binary[AXPBY](velocity, 1, self._momentum)
+        update = _orthogonalize(
+            update^, p.layout.shape[0], p.layout.shape[1], self._steps
+        )
         var next = p.data.binary[AXPBY](
             update, 1 - self._lr * self._wd, -self._lr
         )
