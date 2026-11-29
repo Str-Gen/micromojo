@@ -53,13 +53,17 @@ The loop keeps a GPU step asynchronous. `ArrayDataset` uploads the dataset once 
 
 FP32 GEMMs dominate training, and neither backend uses a vendor BLAS.
 
-- **GPU**: `mojograd/_gemm.mojo` is a register-blocked SGEMM. Each 256-thread block computes a 128×128 tile from 16-deep shared-memory slices, and each thread holds an 8×8 accumulator. Transposed operands (`Aᵀ·B`, `A·Bᵀ`) and batches are handled in the load path, so backward passes never materialize transposes. It reaches 48 TFLOPS at 4096³ on an RTX 5090.
-- **CPU**: products of at least 2¹⁸ multiply-adds use MAX's multithreaded `linalg` matmul (about 0.7 TFLOPS at 4096³ on a 16-core Ryzen 9 5950X). Smaller ones keep the sequential-K loop, which is faster at that size and preserves the reference rounding the tinygrad oracle checks.
+- **GPU**: `mojograd/_gemm.mojo` is a register-blocked SGEMM. Each 256-thread block computes a 128×128 tile from 16-deep shared-memory slices, and each thread holds an 8×8 accumulator. Transposed operands (`Aᵀ·B`, `A·Bᵀ`) and batches are handled in the load path, so backward passes never materialize transposes. It reaches 48 TFLOPS at 4096³ on an RTX 5090. Deep products with too few output tiles to fill the GPU, such as weight gradients over a large batch, split the reduction across blocks and sum the partials in a second pass.
+- **CPU**: products of at least 2¹⁸ multiply-adds use MAX's multithreaded `linalg` matmul (about 0.7 TFLOPS at 4096³ on a 16-core Ryzen 9 5950X). Smaller ones keep the sequential-K loop, which is faster at that size and preserves the reference rounding the tinygrad oracle checks. A weight gradient with a small output and a deep reduction gives MAX few tiles to parallelize, so it instead splits the reduction across threads as outer-product partials.
 - `linear` multiplies by the stored `[out, in]` weight with an `x·Wᵀ` GEMM. Its weight gradient comes straight from `Gᵀ·X`, so no transposed copy is made in either direction.
+- `conv2d` builds its im2col operand with a tiled take: the host plans one group of one sample and the device repeats it, so per-step host work and uploads don't grow with batch or channels. The batch folds into the GEMM rows, so the filters are never broadcast per sample. `max_pool2d` reduces windows in place, and its adjoint routes gradients through a per-plane inverse map. Neither direction materializes the windows.
+- Integer-label `cross_entropy` runs as one row kernel forward and one backward. `clip_grad_norm` uses one partial-sum launch per gradient and scales in place on the device.
+- GPU sums with many terms per output use block-parallel tree reductions, split across several blocks when there are few outputs (bias gradients). Reductions over trailing, leading or a middle run of kept axes use closed-form offsets on both backends.
+- Adding a bias-shaped operand broadcasts inside the kernel instead of expanding it first. On the CPU, simple strided views (permutes, broadcasts) are copied row by row.
 - AdamW and Adam update each dense parameter, first moment and second moment in one fused in-place pass on either backend.
 - Elementwise, broadcast, gather and reduction fallbacks on the CPU run on the MAX worker pool, and the common elementwise ops are SIMD-vectorized.
 
-`pixi run bench-step -- {cpu|gpu} [batch] [hidden] [steps]` times forward, backward and optimizer phases of a three-layer MLP step. On the RTX 5090, a 784→4096→4096→10 MLP at batch 2048 trains at about 205,000 samples/s (≈25 TFLOPS sustained) with the GPU at 99–100% utilization.
+`pixi run bench-step -- {cpu|gpu} [batch] [hidden] [steps] [mlp|cnn]` times the forward, backward and optimizer phases of a training step. On the RTX 5090, a 784→4096→4096→10 MLP at batch 2048 trains at about 315,000 samples/s (≈38 TFLOPS sustained). The MNIST CNN in `examples/train_mnist.mojo` (two 3×3 convolutions with max pooling) runs at about 200,000 samples/s on the GPU at batch 1024. Small models at small batch sizes are bound by per-op host overhead rather than GPU time.
 
 ## Train a layer
 

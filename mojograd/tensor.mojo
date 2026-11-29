@@ -1,10 +1,11 @@
 from std.collections import Dict, Set
 from std.math import inf
-from std.memory import ArcPointer
+from std.memory import ArcPointer, bitcast
 
 from .dtype import _width
 
 from .storage import (
+    _channel_pattern,
     GPU,
     _Array,
     _BinaryKernel,
@@ -98,6 +99,8 @@ comptime _MASK = 37
 comptime _CUSTOM = -1  # Tape-only tag outside the scalar kernel opcodes.
 comptime _TRANSFER = -2
 comptime _LINEAR_T = -3  # x @ W.T with W stored [out, in]; no transpose copy.
+comptime _WINDOW_MAX = -4  # max over tiled windows without materializing them
+comptime _CROSS_ENTROPY = -5  # per-row smoothed cross entropy, labels saved
 
 comptime _CustomForward = def(List[Tensor]) thin raises -> Tensor
 comptime _CustomBackward = def(Int, Tensor, List[Tensor]) thin raises -> Tensor
@@ -155,6 +158,8 @@ struct _Node:
     var saved: List[_Array]
     var axis: Int
     var positions: List[Int]
+    # Nonzero when `positions` is one tile repeated over blocks of this size.
+    var position_plane: Int
     var custom: Optional[CustomKernel]
 
     def __init__(
@@ -170,6 +175,7 @@ struct _Node:
         self.saved = []
         self.axis = 0
         self.positions = []
+        self.position_plane = 0
         self.custom = None
 
     def __deinit__(deinit self):
@@ -459,6 +465,31 @@ struct Tensor(Copyable):
         var shape = _broadcast_shape(a.layout.shape, b.layout.shape)
         var size = _size(shape)
         a.data.check_device(b.data)
+        comptime if op == ADD or op == SUB:
+            # Bias-like operands broadcast in the kernel instead of being
+            # expanded to the full shape first.
+            var a_full = a.layout.shape == shape
+            var b_full = b.layout.shape == shape
+            if a_full != b_full and size > 0:
+                var pattern = _channel_pattern(
+                    b.layout.shape, shape
+                ) if a_full else _channel_pattern(a.layout.shape, shape)
+                if pattern[0] > 0:
+                    var data: _Array
+                    if a_full:
+                        data = a.dense().binary_channel[op](
+                            b.dense(), pattern[0], pattern[1]
+                        )
+                    else:
+                        data = b.dense().binary_channel[op, swap=True](
+                            a.dense(), pattern[0], pattern[1]
+                        )
+                    return self._result(
+                        data^,
+                        _Layout(shape^, size),
+                        op,
+                        [self._node.copy(), other._node.copy()],
+                    )
         var left = a.dense().remap[False](a.layout.shape, shape, size)
         var right = b.dense().remap[False](b.layout.shape, shape, size)
         var data = left.binary[op](right)
@@ -693,25 +724,62 @@ struct Tensor(Copyable):
             dilation,
             padding,
         )
-        var windows = self._take(plan.selection([batch, channels]))
         var spatial_size = _size(plan.output)
-        var inner = _size([per_group, plan.kernel_size])
-        var samples = (
-            windows.reshape(
-                [batch, groups, per_group, spatial_size, plan.kernel_size]
-            )
-            .permute([0, 1, 3, 2, 4])
-            .reshape([batch, groups, spatial_size, inner])
+        var taps = plan.kernel_size
+        var inner = _size([per_group, taps])
+        # im2col for one group of one sample, already in [spatial, channel *
+        # tap] order: each window lists its taps for every group channel.
+        var tile = List[Int](capacity=_size([spatial_size, inner]))
+        for window in range(spatial_size):
+            var first = window * taps
+            for channel in range(per_group):
+                var base = channel * plan.plane_size
+                for tap in range(taps):
+                    var position = plan.positions[first + tap]
+                    tile.append(-1 if position < 0 else base + position)
+        var samples = self._take_tiled(
+            [batch, groups, spatial_size, inner],
+            tile,
+            _size([per_group, plan.plane_size]),
         )
-        var filters = weight.reshape([groups, outputs // groups, inner])
         var shape = List[Int](capacity=rank)
         shape.extend([batch, outputs])
         shape.extend(plan.output.copy())
-        var result = (
-            samples.matmul(filters.permute([0, 2, 1]))
-            .permute([0, 1, 3, 2])
-            .reshape(shape^)
-        )
+        # Fold the batch into the GEMM rows so each group runs one large
+        # product and the shared filters are never broadcast per sample.
+        var rows = _size([batch, spatial_size])
+        var per_output = outputs // groups
+        var result: Self
+        if groups == 1:
+            var flat = samples.reshape([rows, inner])
+            var filters = weight.reshape([outputs, inner]).contiguous()
+            ref w = filters._node[]
+            var product: Self
+            if w.layout.offset == 0 and w.layout.size == w.data.size():
+                product = flat._linear_t(filters)
+            else:
+                product = flat.matmul(filters.permute([1, 0]))
+            # Split the spatial axes first so the NCHW view is one strided
+            # map, which materializes row by row.
+            var nhwc = List[Int](capacity=rank)
+            nhwc.append(batch)
+            nhwc.extend(plan.output.copy())
+            nhwc.append(outputs)
+            var order: List[Int] = [0, rank - 1]
+            for axis in range(1, rank - 1):
+                order.append(axis)
+            result = product.reshape(nhwc^).permute(order)
+        else:
+            var stacked = samples.permute([1, 0, 2, 3]).reshape(
+                [groups, rows, inner]
+            )
+            var filters = weight.reshape([groups, per_output, inner])
+            result = (
+                stacked.matmul(filters.permute([0, 2, 1]))
+                .reshape([groups, batch, spatial_size, per_output])
+                .permute([1, 0, 3, 2])
+                .reshape(shape^)
+            )
         if case .Some(offset) = bias:
             var bias_shape = List[Int](length=rank, fill=1)
             bias_shape[1] = outputs
@@ -846,7 +914,59 @@ struct Tensor(Copyable):
         var plan = self._pool_plan(
             kernel_size, stride, dilation, padding, ceil_mode
         )
-        return self._pool_windows(plan, -inf[DType.float32]()).max(-1)
+        if plan.plane_size == 0 or plan.kernel_size == 0:
+            return self._pool_windows(plan, -inf[DType.float32]()).max(-1)
+        return self._window_max(plan)
+
+    def _cross_entropy_rows(
+        self, labels: _Array, smoothing: Float32
+    ) raises -> Self:
+        """Per-row `-(log_softmax(self, 1) * mixture).sum(1)` for dense
+        `[rows, classes]` logits and float class labels, in one kernel."""
+        ref node = self._node[]
+        var classes = node.layout.shape[1]
+        var input = node.dense()
+        var rows = input.cross_entropy_rows(labels, classes, smoothing)
+        var count = rows.size()
+        var result = self._result(
+            rows^, _Layout([count], count), _CROSS_ENTROPY, [self._node.copy()]
+        )
+        if result._node[].tracked:
+            ref out = result._node[]
+            out.saved = [input.saved_from(node.data), labels.copy()]
+            out.axis = Int(bitcast[DType.uint32](smoothing))
+        return result^
+
+    def _window_max(self, plan: _Windows) raises -> Self:
+        """`_pool_windows(plan, -inf).max(-1)` in one pass over the input."""
+        ref node = self._node[]
+        ref shape = node.layout.shape
+        var split = len(shape) - len(plan.output)
+        var output = List[Int](shape[:split])
+        output.extend(plan.output.copy())
+        var input = node.dense()
+        var reduced = input.window_max(
+            plan.positions, plan.kernel_size, plan.plane_size, -inf[DType.float32]()
+        )
+        var maxima = reduced[0].copy()
+        var size = maxima.size()
+        var result = self._result(
+            maxima.copy(),
+            _Layout(output^, size),
+            _WINDOW_MAX,
+            [self._node.copy()],
+        )
+        if result._node[].tracked:
+            ref out = result._node[]
+            out.saved = [
+                input.saved_from(node.data),
+                maxima^,
+                reduced[1].copy(),
+            ]
+            out.positions = plan.positions.copy()
+            out.position_plane = plan.plane_size
+            out.axis = plan.kernel_size
+        return result^
 
     def max_pool2d_with_indices(
         self,
@@ -899,7 +1019,12 @@ struct Tensor(Copyable):
     def _pool_windows(self, plan: _Windows, fill: Float32) raises -> Self:
         ref shape = self._node[].layout.shape
         var split = len(shape) - len(plan.output)
-        return self._take(plan.selection(List[Int](shape[:split])), fill)
+        var windows = List[Int](shape[:split])
+        windows.extend(plan.output.copy())
+        windows.append(plan.kernel_size)
+        if plan.plane_size == 0:
+            return self._take(plan.selection(List[Int](shape[:split])), fill)
+        return self._take_tiled(windows, plan.positions, plan.plane_size, fill)
 
     def max_unpool2d(
         self,
@@ -1248,6 +1373,28 @@ struct Tensor(Copyable):
         )
         if result._node[].tracked:
             result._node[].positions = selection.positions.copy()
+        return result^
+
+    def _take_tiled(
+        self, shape: List[Int], tile: List[Int], plane: Int, fill: Float32 = 0
+    ) raises -> Self:
+        """Read `tile` from each consecutive `plane`-element dense block.
+
+        Equivalent to `_take` with the tile repeated at offsets of `plane`,
+        but the host builds and uploads one tile instead of the full map.
+        """
+        var dense = self._node[].dense()
+        var data = dense.buffer.take_tiled(tile, plane, fill)
+        var size = data.size
+        var result = self._result(
+            _Array(data^),
+            _Layout(shape.copy(), size),
+            _TAKE,
+            [self._node.copy()],
+        )
+        if result._node[].tracked:
+            result._node[].positions = tile.copy()
+            result._node[].position_plane = plane
         return result^
 
     def gather[
@@ -1824,16 +1971,24 @@ def _unbroadcast(gradient: Tensor, shape: List[Int]) raises -> Tensor:
 
 
 def _take_adjoint(
-    grad: Tensor, shape: List[Int], size: Int, positions: List[Int]
+    grad: Tensor,
+    shape: List[Int],
+    size: Int,
+    positions: List[Int],
+    plane: Int = 0,
 ) raises -> Tensor:
+    var dense = grad._node[].dense()
     var result = grad._result(
-        grad._node[].dense().take_adjoint(size, positions),
+        dense.take_adjoint_tiled(
+            size, positions, plane
+        ) if plane else dense.take_adjoint(size, positions),
         _Layout(shape.copy(), size),
         _TAKE_BACK,
         [grad._node.copy()],
     )
     if result._node[].tracked:
         result._node[].positions = positions.copy()
+        result._node[].position_plane = plane
     return result^
 
 
@@ -1940,6 +2095,116 @@ def _propagate_linear_t(
                 False,
             ),
         )
+
+
+def _cross_entropy_composite(
+    logits: Tensor, labels: _Array, smoothing: Float32
+) raises -> Tensor:
+    """The unfused graph that `_cross_entropy_rows` computes."""
+    var rows = labels.size()
+    var classes = logits.shape()[1]
+    var shape: List[Int] = [rows, classes]
+    var size = rows * classes
+    var iota = List[Float32](capacity=classes)
+    for c in range(classes):
+        iota.append(Float32(c))
+    var class_values = _Array(logits._node[].data.buffer.from_host(iota^))
+    var left = labels.remap[False]([rows, 1], shape, size)
+    var right = class_values.remap[False]([classes], shape, size)
+    var targets = Tensor(left.binary[EQUAL](right), shape.copy(), False)
+    var smooth = logits._node[].data.filled(1, smoothing / Float32(classes))
+    var mixture = targets._scaled(1 - smoothing) + Tensor(smooth^, [], False)
+    return -(logits.log_softmax(1) * mixture).sum(1)
+
+
+def _propagate_cross_entropy(
+    node: _Node, grad: Tensor, record: Bool, mut gradients: Dict[Int, Tensor]
+) raises:
+    ref a = node.parents[0]
+    if not a[].tracked:
+        return
+    var smoothing = bitcast[DType.float32](UInt32(node.axis))
+    ref shape = a[].layout.shape
+    if record:
+        var logits = _saved_value(node.saved[0], shape, a, True)
+        var rows = _cross_entropy_composite(logits, node.saved[1], smoothing)
+        _add_gradient(gradients, a, rows.gradient([logits.copy()], grad)[0])
+        return
+    _add_gradient(
+        gradients,
+        a,
+        Tensor(
+            node.saved[0].cross_entropy_adjoint(
+                node.saved[1], grad._node[].dense(), shape[1], smoothing
+            ),
+            shape.copy(),
+            False,
+        ),
+    )
+
+
+def _propagate_window_max(
+    node: _Node, grad: Tensor, record: Bool, mut gradients: Dict[Int, Tensor]
+) raises:
+    ref a = node.parents[0]
+    if not a[].tracked:
+        return
+    var taps = node.axis
+    var plane = node.position_plane
+    ref input_shape = a[].layout.shape
+    var windows = len(node.positions) // taps
+    if record:
+        # Differentiable composite: the masked, tie-scaled window adjoint.
+        var x = _saved_value(node.saved[0], input_shape, a, False)
+        var shape = node.layout.shape.copy()
+        shape.append(taps)
+        var window_values = x._take_tiled(
+            shape, node.positions, plane, -inf[DType.float32]()
+        )
+        var expanded = node.saved[1].remap[False](
+            node.layout.shape + [1], shape, window_values._node[].layout.size
+        )
+        var mask = Tensor(
+            window_values._node[].data.binary[EQUAL](expanded),
+            shape.copy(),
+            False,
+        )
+        var ties = Tensor(
+            node.saved[2].copy(), node.layout.shape + [1], False
+        )
+        var routed = (grad.reshape(node.layout.shape + [1]) * ties).expand(
+            shape.copy()
+        ) * mask
+        _add_gradient(
+            gradients,
+            a,
+            _take_adjoint(
+                routed,
+                input_shape,
+                a[].layout.size,
+                node.positions,
+                plane,
+            ),
+        )
+        return
+    var incoming = grad._node[].dense()
+    _add_gradient(
+        gradients,
+        a,
+        Tensor(
+            node.saved[0].window_max_adjoint(
+                incoming,
+                node.saved[1],
+                node.saved[2],
+                node.positions,
+                taps,
+                plane,
+            ),
+            input_shape.copy(),
+            False,
+        ),
+    )
+    _ = windows
 
 
 def _propagate_matmul(
@@ -2062,17 +2327,25 @@ def _propagate(
                 gradients,
                 a,
                 _take_adjoint(
-                    grad, a[].layout.shape, a[].layout.size, node.positions
+                    grad,
+                    a[].layout.shape,
+                    a[].layout.size,
+                    node.positions,
+                    node.position_plane,
                 ),
             )
         case == _TAKE_BACK:
-            _add_gradient(
-                gradients,
-                a,
-                grad._take(
+            var update: Tensor
+            if node.position_plane:
+                # The forward input was the tiled output: one tile per plane.
+                update = grad._take_tiled(
+                    a[].layout.shape, node.positions, node.position_plane
+                )
+            else:
+                update = grad._take(
                     _Selection(a[].layout.shape.copy(), node.positions.copy())
-                ),
-            )
+                )
+            _add_gradient(gradients, a, update)
         case == _SCATTER | == _SCATTER_SUM | == _SCATTER_SUM_WITH_BASE:
             _propagate_scatter(node, grad, gradients)
         case == _CAT:
@@ -2119,15 +2392,32 @@ def _propagate(
             _add_gradient(
                 gradients, a, _product_gradient(tape_node, grad, record)
             )
+        case == _WINDOW_MAX:
+            _propagate_window_max(node, grad, record, gradients)
+        case == _CROSS_ENTROPY:
+            _propagate_cross_entropy(node, grad, record, gradients)
         case == _MASK:
             _add_gradient(gradients, a, _masked_value(grad, node.saved[0]))
         case == RELU:
-            var one = node.saved[0].filled(1, 1)
-            _add_gradient(
-                gradients,
-                a,
-                _masked_value(grad, one.binary[RELU_BACK](node.saved[0])),
-            )
+            if record:
+                var one = node.saved[0].filled(1, 1)
+                _add_gradient(
+                    gradients,
+                    a,
+                    _masked_value(grad, one.binary[RELU_BACK](node.saved[0])),
+                )
+            else:
+                # One pass: grad where the output is positive, else zero.
+                # Same values as selecting through the 0/1 mask.
+                _add_gradient(
+                    gradients,
+                    a,
+                    Tensor(
+                        grad._node[].dense().binary[RELU_BACK](node.saved[0]),
+                        a[].layout.shape.copy(),
+                        False,
+                    ),
+                )
         case == _MOVE:
             if not node.inverse:
                 raise Error("movement gradient requires an inverse layout")

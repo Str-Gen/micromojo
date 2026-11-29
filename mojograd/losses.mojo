@@ -115,6 +115,24 @@ def cross_entropy[
     reduction: String = "mean",
     label_smoothing: Float32 = 0,
 ) raises -> Tensor:
+    var shape = logits.shape()
+    if len(shape) == 2 and 0 < shape[1] < (1 << 24):
+        # Fused rows: one kernel forward and one backward instead of the
+        # one-hot, log-softmax and mixture graph, with the same loss values.
+        comptime assert (
+            idx.is_integral() and idx != .bool
+        ), "labels must be integers"
+        _check_smoothing(label_smoothing)
+        logits._node[].data.buffer.check_device(labels._buffer)
+        if labels.shape() != [shape[0]]:
+            raise Error("integer loss labels must match the non-class axes")
+        var label_values = _Array(
+            labels._buffer.dense(labels._layout).to_float32()
+        )
+        return _reduce_loss(
+            logits._cross_entropy_rows(label_values, label_smoothing),
+            reduction,
+        )
     return cross_entropy(
         logits,
         _one_hot(logits, labels, _class_axis(logits.shape())),

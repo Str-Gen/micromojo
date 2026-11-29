@@ -15,8 +15,9 @@ No vendor BLAS is involved on either backend.
 
 from max.algorithm import sync_parallelize
 from std.math import ceildiv
+from std.sys import num_logical_cores, simd_width_of
 from std.memory import stack_allocation
-from max.gpu import block_idx, thread_idx
+from max.gpu import block_idx, global_idx, thread_idx
 from max.gpu.memory import AddressSpace
 from max.gpu.sync import barrier
 from max.gpu.host import DeviceBuffer, DeviceContext
@@ -45,14 +46,21 @@ def _gemm_kernel[
     k: Int64,
     alpha: Float32,
     beta: Float32,
+    batches: Int64,
+    k_chunk: Int64,
 ):
     var rows = Int(m)
     var cols = Int(n)
     var depth = Int(k)
-    var batch = block_idx.z
+    # Grid z enumerates (split, batch). Split s covers depth
+    # [s * k_chunk, (s + 1) * k_chunk) and writes its own partial product.
+    var split = block_idx.z // Int(batches)
+    var batch = block_idx.z - split * Int(batches)
+    var k_start = split * Int(k_chunk)
+    var k_stop = min(depth, k_start + Int(k_chunk))
     var a_base = batch * rows * depth
     var b_base = batch * depth * cols
-    var c_base = batch * rows * cols
+    var c_base = block_idx.z * rows * cols
     var row0 = block_idx.y * BM
     var col0 = block_idx.x * BN
     var tid = thread_idx.x
@@ -72,7 +80,7 @@ def _gemm_kernel[
 
     var acc = SIMD[DType.float32, TM * TN](0)
 
-    for k0 in range(0, depth, BK):
+    for k0 in range(k_start, k_stop, BK):
         # Cooperative global -> shared loads. Consecutive threads touch
         # consecutive global addresses for whichever axis is contiguous.
         comptime for l in range(_A_LOADS):
@@ -90,7 +98,7 @@ def _gemm_kernel[
             var gr = row0 + i
             var gk = k0 + kk
             var value: Float32 = 0
-            if gr < rows and gk < depth:
+            if gr < rows and gk < k_stop:
                 comptime if transpose_a:
                     value = a[unsafe_offset=a_base + gk * rows + gr]
                 else:
@@ -111,7 +119,7 @@ def _gemm_kernel[
             var gc = col0 + j
             var gk = k0 + kk
             var value: Float32 = 0
-            if gc < cols and gk < depth:
+            if gc < cols and gk < k_stop:
                 comptime if transpose_b:
                     value = b[unsafe_offset=b_base + gc * depth + gk]
                 else:
@@ -158,6 +166,39 @@ def _gemm_kernel[
                     c[unsafe_offset=index] = value
 
 
+# Split the reduction when the output tiles alone cannot fill the GPU.
+comptime _SPLIT_TARGET_BLOCKS = 256
+comptime _SPLIT_MIN_DEPTH = 512
+
+
+def _split_sum_kernel(
+    partial: ImmPointer[Float32, ImmUntrackedOrigin],
+    c: MutPointer[Float32, MutUntrackedOrigin],
+    size: Int64,
+    splits: Int64,
+    alpha: Float32,
+    beta: Float32,
+):
+    var i = global_idx.x
+    if i < Int(size):
+        var total: Float32 = 0
+        for s in range(Int(splits)):
+            total += partial[unsafe_offset=s * Int(size) + i]
+        var value = alpha * total
+        if beta != 0:
+            value += beta * c[unsafe_offset=i]
+        c[unsafe_offset=i] = value
+
+
+def _split_count(m: Int, n: Int, k: Int, batches: Int) -> Int:
+    var tiles = ceildiv(n, BN) * ceildiv(m, BM) * batches
+    if tiles * 2 > _SPLIT_TARGET_BLOCKS or k < _SPLIT_MIN_DEPTH:
+        return 1
+    return max(
+        1, min(ceildiv(_SPLIT_TARGET_BLOCKS, tiles), k // (_SPLIT_MIN_DEPTH // 2))
+    )
+
+
 def gpu_gemm[
     transpose_a: Bool, transpose_b: Bool
 ](
@@ -172,20 +213,58 @@ def gpu_gemm[
     alpha: Float32 = 1,
     beta: Float32 = 0,
 ) raises:
-    """Enqueue `c = alpha * op(a) @ op(b) + beta * c` on `ctx`'s stream."""
+    """Enqueue `c = alpha * op(a) @ op(b) + beta * c` on `ctx`'s stream.
+
+    Deep products with few output tiles (weight gradients over a large batch)
+    split the reduction across blocks and sum the partials in a second pass.
+    """
     comptime kernel = _gemm_kernel[transpose_a, transpose_b]
+    var splits = _split_count(m, n, k, batches)
+    var k_chunk = ceildiv(ceildiv(k, splits), BK) * BK
+    splits = ceildiv(k, k_chunk)
+    if splits == 1:
+        ctx.enqueue_function[kernel](
+            a,
+            b,
+            c,
+            Int64(m),
+            Int64(n),
+            Int64(k),
+            alpha,
+            beta,
+            Int64(batches),
+            Int64(k),
+            grid_dim=(ceildiv(n, BN), ceildiv(m, BM), batches),
+            block_dim=GEMM_THREADS,
+        )
+        return
+    var size = batches * m * n
+    var partial = ctx.enqueue_create_buffer[DType.float32](splits * size)
     ctx.enqueue_function[kernel](
         a,
         b,
-        c,
+        partial,
         Int64(m),
         Int64(n),
         Int64(k),
-        alpha,
-        beta,
-        grid_dim=(ceildiv(n, BN), ceildiv(m, BM), batches),
+        Float32(1),
+        Float32(0),
+        Int64(batches),
+        Int64(k_chunk),
+        grid_dim=(ceildiv(n, BN), ceildiv(m, BM), splits * batches),
         block_dim=GEMM_THREADS,
     )
+    ctx.enqueue_function[_split_sum_kernel](
+        partial,
+        c,
+        Int64(size),
+        Int64(splits),
+        alpha,
+        beta,
+        grid_dim=ceildiv(size, 256),
+        block_dim=256,
+    )
+    _ = partial^
 
 
 def _transpose_into(
@@ -261,3 +340,66 @@ def cpu_gemm[
         else:
             _cpu_one[transpose_b](a_ptr, b_ptr, c_ptr, m, n, k)
     _ = scratch^
+
+
+# Skinny outputs with a deep reduction (weight gradients over a large batch)
+# leave MAX's output-tiled CPU matmul with only a few tiles to spread across
+# cores. These shapes split the reduction across threads instead.
+comptime _DEEP_MAX_OUTPUT = 1 << 15
+comptime _DEEP_MIN_DEPTH = 1 << 13
+comptime _DEEP_MIN_SPAN = 1 << 10
+
+
+def cpu_deep_gemm_shape(m: Int, n: Int, k: Int, batches: Int) -> Bool:
+    return batches == 1 and m * n <= _DEEP_MAX_OUTPUT and k >= _DEEP_MIN_DEPTH
+
+
+def cpu_deep_gemm_at(
+    a: ImmPointer[Float32, _],
+    b: ImmPointer[Float32, _],
+    c: MutPointer[Float32, _],
+    m: Int,
+    n: Int,
+    k: Int,
+):
+    """`c[m, n] = a[k, m].T @ b[k, n]` as per-thread outer-product partials
+    over slices of `k`, summed in slice order."""
+    comptime W = simd_width_of[DType.float32]()
+    var chunks = max(1, min(num_logical_cores(), k // _DEEP_MIN_SPAN))
+    var span = ceildiv(k, chunks)
+    var size = m * n
+    var partial = List[Float32](length=chunks * size, fill=0)
+    var acc_base = partial.unsafe_ptr()
+
+    def work(t: Int) {imm}:
+        var acc = acc_base.unsafe_offset(t * size)
+        for kk in range(t * span, min(k, (t + 1) * span)):
+            var a_row = a.unsafe_offset(kk * m)
+            var b_row = b.unsafe_offset(kk * n)
+            for i in range(m):
+                var av = a_row[unsafe_offset=i]
+                var c_row = acc.unsafe_offset(i * n)
+                var j = 0
+                while j + W <= n:
+                    var cv = c_row.unsafe_offset(j).unsafe_load[width=W]()
+                    var bv = b_row.unsafe_offset(j).unsafe_load[width=W]()
+                    c_row.unsafe_offset(j).unsafe_store(
+                        bv.fma(SIMD[DType.float32, W](av), cv)
+                    )
+                    j += W
+                while j < n:
+                    c_row[unsafe_offset=j] += av * b_row[unsafe_offset=j]
+                    j += 1
+
+    sync_parallelize(work, chunks)
+    var stride = ceildiv(size, num_logical_cores())
+
+    def reduce(r: Int) {imm}:
+        for e in range(r * stride, min(size, (r + 1) * stride)):
+            var total: Float32 = 0
+            for t in range(chunks):
+                total += acc_base[unsafe_offset=t * size + e]
+            c[unsafe_offset=e] = total
+
+    sync_parallelize(reduce, ceildiv(size, stride))
+    _ = partial^

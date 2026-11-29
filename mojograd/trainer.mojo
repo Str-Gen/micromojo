@@ -18,6 +18,7 @@ from .optim import OptimizerGroup
 from .random import RNG
 from .safetensors import SafeArchive
 from .state import StateDict, Stateful
+from .storage import _Array, clip_global_norm
 from .tensor import Tensor
 from .tracking import RunLogger
 
@@ -133,6 +134,25 @@ def clip_grad_norm(params: List[Tensor], max_norm: Float32) raises -> Tensor:
     """
     if not params:
         raise Error("clip_grad_norm requires parameters")
+    var grads = List[_Array](capacity=len(params))
+    var fused = True
+    for p in params:
+        var grad = p.grad_tensor()
+        ref node = grad._node[]
+        fused = fused and (
+            node.layout.contiguous()
+            and node.layout.offset == 0
+            and node.layout.size == node.data.size()
+        )
+        grads.append(node.data.copy())
+    if fused:
+        return Tensor(clip_global_norm(grads, max_norm), [], False)
+    return _clip_grad_norm_views(params, max_norm)
+
+
+def _clip_grad_norm_views(
+    params: List[Tensor], max_norm: Float32
+) raises -> Tensor:
     var grads = List[Tensor](capacity=len(params))
     for p in params:
         grads.append(p.grad_tensor())
