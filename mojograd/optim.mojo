@@ -4,6 +4,7 @@ from std.math import isfinite
 from std.memory import ArcPointer
 from .storage import (
     _Array,
+    _adam_update,
     SUB,
     MUL,
     AXPBY,
@@ -241,6 +242,28 @@ struct Optimizer(Copyable, Stateful):
             var correction1 = (one - bp1)._node[].data.unary[RECIPROCAL]()
             var correction2 = (one - bp2)._node[].data.unary[RECIPROCAL]()
             for i in range(len(weights)):
+                if not options.trust_ratio and _fusable(
+                    weights[i], state.first[i], state.second[i]
+                ):
+                    # One in-place pass per leaf; equivalent to assigning the
+                    # unfused results because every buffer here is a dense leaf.
+                    _adam_update(
+                        weights[i]._node[].data,
+                        state.first[i]._node[].data,
+                        state.second[i]._node[].data,
+                        gradients[i]._node[].dense(),
+                        correction1,
+                        correction2,
+                        options.b1,
+                        options.b2,
+                        options.eps,
+                        state.weight_decay,
+                        state.lr[],
+                    )
+                    next_params.append(weights[i].copy())
+                    next_first.append(state.first[i].copy())
+                    next_second.append(state.second[i].copy())
+                    continue
                 var weight = weights[i]._node[].dense()
                 var grad = gradients[i]._node[].dense()
                 var shape = weights[i].shape()
@@ -333,6 +356,30 @@ struct Optimizer(Copyable, Stateful):
         _assign_all(state.powers, next_powers)
 
 
+def _dense_leaf(tensor: Tensor) -> Bool:
+    ref node = tensor._node[]
+    return (
+        node.layout.contiguous()
+        and node.layout.offset == 0
+        and node.layout.size == node.data.size()
+    )
+
+
+def _fusable(weight: Tensor, first: Tensor, second: Tensor) -> Bool:
+    """Whether a fused in-place update matches the assign-based semantics."""
+    return (
+        _dense_leaf(weight)
+        and _dense_leaf(first)
+        and _dense_leaf(second)
+        and not weight._node[].data.buffer.shares_storage(
+            first._node[].data.buffer
+        )
+        and not weight._node[].data.buffer.shares_storage(
+            second._node[].data.buffer
+        )
+    )
+
+
 def _register_buffers(
     mut state: StateDict, prefix: String, name: String, buffers: List[Tensor]
 ) raises:
@@ -380,7 +427,7 @@ def _filled(anchor: _Array, shape: List[Int], value: Float32) raises -> Tensor:
     return Tensor(anchor.filled(_size(shape), value), shape.copy(), False)
 
 
-struct OptimizerGroup(Movable, Stateful):
+struct OptimizerGroup(Movable, Sized, Stateful):
     """Run optimizers in order with independently configured hyperparameters."""
 
     var _optimizers: List[Optimizer]

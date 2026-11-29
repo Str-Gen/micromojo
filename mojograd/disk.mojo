@@ -7,7 +7,7 @@ from std.sys.info import CompilationTarget
 
 from .dtype import _supported, _width
 from .layout import _Layout, _shrink, _size
-from .safetensors import _decode, _temporary_directory
+from .safetensors import _decode
 from .storage import GPU
 from .typed_tensor import TypedTensor, _bitcast_shape
 
@@ -260,3 +260,22 @@ def _remove_pending(pending: String, var directory: String):
     except:
         pass
     _ = external_call["rmdir", Int32](directory.as_c_string_span().ptr())
+
+
+def _temporary_directory(path: String) raises -> String:
+    # Put the temporary file alongside its destination so rename is atomic.
+    var source = path.as_bytes()
+    var parent_end = 0
+    for i in range(len(source)):
+        if source[i] == 0:
+            raise Error("safetensors output path contains a null byte")
+        if source[i] == 47:
+            parent_end = i + 1
+    var template = List[UInt8]()
+    template.extend(source[0:parent_end])
+    template.extend(String(".mojograd-save.XXXXXX").as_bytes())
+    template.append(0)
+    var result = external_call["mkdtemp", UInt](template.unsafe_ptr())
+    if result == 0:
+        raise Error(t"unable to create a temporary directory alongside {path}")
+    return String(from_utf8=Span(template)[0 : len(template) - 1])

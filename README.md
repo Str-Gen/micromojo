@@ -33,6 +33,34 @@ uv run --no-project --python 3.13 --with 'xmojo==0.0.2026111705.post1' --with ju
     jupyter lab examples/mnist.ipynb
 ```
 
+## Train a model with tracking
+
+`Trainer` runs a supervised classification loop on any `Model` (a `Stateful` struct with `forward`). It covers warmup plus cosine or linear learning-rate decay, global-norm gradient clipping, periodic evaluation, checkpoints and exact resume. `examples/train_mnist.mojo` trains an MLP or a small CNN on MNIST with it.
+
+```sh
+pixi run train-mnist -- --device gpu --epochs 5 --hidden 2048 --batch-size 512
+pixi run train-mnist -- --device cpu --model cnn --wandb offline
+pixi run train-mnist -- --resume runs/<name>/checkpoints/step_1170.safetensors
+```
+
+Each run writes `runs/<name>/config.json`, `metrics.jsonl` and `checkpoints/step_N.safetensors`. With `--wandb online` (the default) the same run also goes to Weights & Biases. It uses project `mojograd`, group `mnist-<model>` and tags for model, optimizer, device and dataset. Its config records every hyperparameter plus the git commit, branch, dirty flag, device and toolchain. Metrics share the `trainer/step` axis. `val/loss` and `val/accuracy` summarize as min and max, and each evaluation uploads its checkpoint as a new version of the run's `model` artifact, aliased `latest` and, when it improves, `best`. W&B's system panel shows GPU and CPU utilization next to `perf/samples_per_second`, `perf/step_ms` and `perf/tflops`.
+
+The W&B key is read from `WANDB_API_KEY` or from a `wandb.key` file in the working directory (`MOJOGRAD_WANDB_KEY_FILE` overrides the path). The file is gitignored. The key is only placed in the Python process environment and is never written to the run directory or `~/.netrc`. `--wandb offline` records locally for a later `wandb sync`; `--wandb disabled` skips W&B entirely.
+
+The loop keeps a GPU step asynchronous. `ArrayDataset` uploads the dataset once and `DataLoader` gathers each shuffled minibatch on the device, so a step only transfers the batch's row indices. The loss and gradient norm accumulate on the device and are read back only at logging and evaluation boundaries, and `clip_grad_norm` computes its coefficient on the device. Epoch *e* shuffles with `RNG(seed + e)`, so a resumed run replays the same batches. A checkpoint restores model, optimizer and RNG state, and the resumed loss matches the uninterrupted run bit for bit.
+
+## Performance
+
+FP32 GEMMs dominate training, and neither backend uses a vendor BLAS.
+
+- **GPU**: `mojograd/_gemm.mojo` is a register-blocked SGEMM. Each 256-thread block computes a 128×128 tile from 16-deep shared-memory slices, and each thread holds an 8×8 accumulator. Transposed operands (`Aᵀ·B`, `A·Bᵀ`) and batches are handled in the load path, so backward passes never materialize transposes. It reaches 48 TFLOPS at 4096³ on an RTX 5090.
+- **CPU**: products of at least 2¹⁸ multiply-adds use MAX's multithreaded `linalg` matmul (about 0.7 TFLOPS at 4096³ on a 16-core Ryzen 9 5950X). Smaller ones keep the sequential-K loop, which is faster at that size and preserves the reference rounding the tinygrad oracle checks.
+- `linear` multiplies by the stored `[out, in]` weight with an `x·Wᵀ` GEMM. Its weight gradient comes straight from `Gᵀ·X`, so no transposed copy is made in either direction.
+- AdamW and Adam update each dense parameter, first moment and second moment in one fused in-place pass on either backend.
+- Elementwise, broadcast, gather and reduction fallbacks on the CPU run on the MAX worker pool, and the common elementwise ops are SIMD-vectorized.
+
+`pixi run bench-step -- {cpu|gpu} [batch] [hidden] [steps]` times forward, backward and optimizer phases of a three-layer MLP step. On the RTX 5090, a 784→4096→4096→10 MLP at batch 2048 trains at about 205,000 samples/s (≈25 TFLOPS sustained) with the GPU at 99–100% utilization.
+
 ## Train a layer
 
 The example trains a two-output ReLU layer with Muon on the weight matrix and AdamW on the bias. Both backends use the same training loop. On GPU, tensor values, intermediate gradients, and optimizer state live in MAX device buffers. The host schedules operations and reads the loss at each reporting interval.
@@ -287,7 +315,7 @@ def main() raises:
 
 Save after a completed step and call `zero_grad()` before the next forward and backward. To resume into fresh objects, construct the same layers, optimizer algorithms and options, register them under the same names and in the same parameter order, and bind the RNG to the intended device. The checkpoint restores tensor buffers, learning rates, and CPU and GPU RNG stream positions. The caller supplies the architecture, static optimizer options, and data position.
 
-`SafeWriter.add(name, typed_tensor)` stores logical tensor values. `SafeWriter.save(path, metadata=...)` replaces the destination with a complete safetensors file. `SafeArchive(path)` reads only the header until `load[dtype](name, device=...)` materializes an entry. Both support the 13 concrete `TypedTensor` dtypes. `load_state_dict(model, archive)` loads model state from an archive, checks dtype and shape, and updates existing handles. Use `strict=False` for partial weights. `FileTensor[dtype](path, shape, offset=...)` opens a read-only little-endian byte region. Call `materialize()` to read it into a tensor on CPU or pass `device=gpu` for upload.
+Safetensors I/O is backed by the [`safetensors-mojo`](https://prefix.dev/channels/modular-community/packages/safetensors-mojo) package from the modular-community channel. `SafeWriter.add(name, typed_tensor)` stores logical tensor values. `SafeWriter.save(path, metadata=...)` validates the complete layout and atomically replaces the destination. `SafeArchive(path)` validates the header in the package's strict mode and reads no tensor bytes until `load[dtype](name, device=...)` materializes an entry. Both support the 13 concrete `TypedTensor` dtypes. `load_state_dict(model, archive)` loads model state from an archive, checks dtype and shape, and updates existing handles. Use `strict=False` for partial weights. `FileTensor[dtype](path, shape, offset=...)` opens a read-only little-endian byte region. Call `materialize()` to read it into a tensor on CPU or pass `device=gpu` for upload.
 
 Use `DiskTensor[dtype]` for shared mappings of raw files on Linux or macOS.
 `create(path, shape)` creates a zero-filled file at a new path. Open existing
@@ -478,7 +506,7 @@ Integral tensors support bitwise and shift methods. Boolean tensors support `bit
 
 ## Verification
 
-The lockfile targets Linux x86-64 with Mojo 1.2.0 and MAX Core 26.7.0. GPU execution has been tested on an NVIDIA GeForce RTX 5090.
+The lockfile targets Linux x86-64 with Mojo 1.2.0, MAX Core 26.7.0 and safetensors-mojo 0.9.1. safetensors-mojo ships a precompiled package built for exactly `mojo-compiler ==1.2.0`, so upgrade the compiler and safetensors-mojo together; prefix.dev lists the compiler each release was built against. GPU execution has been tested on an NVIDIA GeForce RTX 5090.
 
 ```sh
 pixi run test

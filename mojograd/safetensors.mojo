@@ -1,11 +1,24 @@
-"""Native safetensors interchange and read-only raw file tensors."""
+"""Safetensors interchange backed by the `safetensors-mojo` package.
+
+`SafeArchive` and `SafeWriter` keep mojograd's tensor-level API while the
+`safetensors` package (modular-community `safetensors-mojo`) owns header
+parsing, validation and atomic writes. `FileTensor` reads raw regions of any
+file and does not depend on the format.
+"""
 
 from std.collections import Dict
-from std.ffi import external_call
 from std.io import FileHandle
-from std.os import SEEK_END, unlink
+from std.os import SEEK_END
 
-from ._safe_header import _HeaderReader, _json_quote
+from safetensors import (
+    SafeDType,
+    SafeTensorData,
+    SafeTensorMetadata,
+    SafeTensorReader,
+    open_safetensors,
+    save_safetensors,
+)
+
 from .dtype import _supported, _width
 from .layout import _size
 from .storage import GPU
@@ -81,162 +94,93 @@ struct FileTensor[dtype: DType](Movable):
 
 
 comptime _TYPES = (
-    (DType.bool, "BOOL"),
-    (DType.int8, "I8"),
-    (DType.uint8, "U8"),
-    (DType.int16, "I16"),
-    (DType.uint16, "U16"),
-    (DType.int32, "I32"),
-    (DType.uint32, "U32"),
-    (DType.int64, "I64"),
-    (DType.uint64, "U64"),
-    (DType.float16, "F16"),
-    (DType.bfloat16, "BF16"),
-    (DType.float32, "F32"),
-    (DType.float64, "F64"),
+    (DType.bool, SafeDType.BOOL),
+    (DType.int8, SafeDType.I8),
+    (DType.uint8, SafeDType.U8),
+    (DType.int16, SafeDType.I16),
+    (DType.uint16, SafeDType.U16),
+    (DType.int32, SafeDType.I32),
+    (DType.uint32, SafeDType.U32),
+    (DType.int64, SafeDType.I64),
+    (DType.uint64, SafeDType.U64),
+    (DType.float16, SafeDType.F16),
+    (DType.bfloat16, SafeDType.BF16),
+    (DType.float32, SafeDType.F32),
+    (DType.float64, SafeDType.F64),
 )
 
 
-@fieldwise_init
-struct _Entry(Copyable):
-    var dtype: DType
-    var shape: List[Int]
-    var start: Int
-    var end: Int
-
-
-def _entry(mut json: _HeaderReader, payload: Int) raises -> _Entry:
-    json.expect(123)
-    var tag: Optional[String] = None
-    var shape: Optional[List[Int]] = None
-    var offsets: Optional[List[Int]] = None
-    while True:
-        var field = json.string()
-        json.expect(58)
-        if field == "dtype" and not tag:
-            tag = json.string()
-        elif field == "shape" and not shape:
-            shape = json.integers()
-        elif field == "data_offsets" and not offsets:
-            offsets = json.integers()
-        else:
-            raise Error("unknown or duplicate safetensors tensor field")
-        if json.take(125):
-            break
-        json.expect(44)
-    if not tag or not shape or not offsets:
-        raise Error("missing safetensors tensor field")
-    ref bounds = offsets.value()
-    if len(bounds) != 2 or bounds[0] > bounds[1] or bounds[1] > payload:
-        raise Error("invalid safetensors tensor offsets")
-    var count = _size(shape.value())
+def _runtime_dtype(tag: SafeDType) raises -> DType:
     comptime for index in range(len(_TYPES)):
         comptime pair = _TYPES[index]
-        if tag.value() == pair[1]:
-            comptime width = _width[pair[0]]()
-            var span = bounds[1] - bounds[0]
-            if span % width != 0 or span // width != count:
-                raise Error("safetensors shape and byte count disagree")
-            return _Entry(pair[0], shape.value().copy(), bounds[0], bounds[1])
-    raise Error(t"unsupported safetensors dtype {tag.value()}")
+        if tag == pair[1]:
+            return pair[0]
+    raise Error(t"unsupported safetensors dtype {tag}")
 
 
-def _validate_payload(entries: Dict[String, _Entry], length: Int) raises:
-    var ends = Dict[Int, Int]()
-    for item in entries.items():
-        ref entry = item.value
-        if entry.start != entry.end:
-            if entry.start in ends:
-                raise Error("overlapping safetensors tensor ranges")
-            ends[entry.start] = entry.end
-    var boundary = 0
-    var visited = 0
-    while boundary in ends:
-        boundary = ends[boundary]
-        visited += 1
-    if boundary != length or visited != len(ends):
-        raise Error("safetensors payload has gaps or overlaps")
-    for item in entries.items():
-        ref entry = item.value
-        if (
-            entry.start == entry.end
-            and entry.start != length
-            and entry.start not in ends
-        ):
-            raise Error("empty safetensors tensor is off a payload boundary")
+def _wire_dtype(dtype: DType) raises -> SafeDType:
+    comptime for index in range(len(_TYPES)):
+        comptime pair = _TYPES[index]
+        if dtype == pair[0]:
+            return pair[1]
+    raise Error(t"dtype {dtype} has no safetensors encoding")
+
+
+def _shape(dims: List[UInt64]) raises -> List[Int]:
+    var shape = List[Int](capacity=len(dims))
+    for dim in dims:
+        if dim > UInt64(Int.MAX):
+            raise Error("safetensors dimension exceeds Int")
+        shape.append(Int(dim))
+    return shape^
 
 
 struct SafeArchive(Movable):
-    """Open a safetensors file and validate its header before reading any payload.
+    """A validated safetensors file opened for random-access tensor reads.
+
+    Opening reads and checks only the header, in the package's strict mode:
+    canonical boundary whitespace, a closed descriptor schema and complete,
+    non-overlapping payload coverage. Tensor bytes are read on `load`.
     """
 
-    var _file: FileHandle
-    var _entries: Dict[String, _Entry]
-    var _metadata: Dict[String, String]
-    var _data_start: Int
+    var _reader: SafeTensorReader
+    var _metadata: SafeTensorMetadata
 
     def __init__(out self, path: String) raises:
-        var file = open(path, "r")
-        var size = _file_size(file)
-        var prefix = _read_at(file, 0, 8)
-        var header_size: UInt64 = 0
-        for byte in reversed(prefix):
-            header_size = (header_size << 8) | UInt64(byte)
-        if (
-            header_size < 2
-            or header_size > 100_000_000
-            or header_size > UInt64(size - 8)
-        ):
-            raise Error("invalid safetensors header length")
-        var data_start = 8 + Int(header_size)
-        var header = _read_at(file, 8, Int(header_size))
-        if header[0] != 123:
-            raise Error("safetensors header must start with an object")
-        var json = _HeaderReader(header^, 0)
-        var entries = Dict[String, _Entry]()
-        var metadata: Optional[Dict[String, String]] = None
-        json.expect(123)
-        if not json.take(125):
-            while True:
-                var name = json.string()
-                json.expect(58)
-                if name == "__metadata__":
-                    if metadata:
-                        raise Error("duplicate safetensors metadata")
-                    metadata = json.metadata()
-                else:
-                    if name in entries:
-                        raise Error("duplicate safetensors tensor name")
-                    entries[name^] = _entry(json, size - data_start)
-                if json.take(125):
-                    break
-                json.expect(44)
-        _ = json.peek()
-        if json.cursor != len(json.data):
-            raise Error("trailing data in safetensors header")
-        _validate_payload(entries, size - data_start)
-        self._file = file^
-        self._entries = entries^
-        self._metadata = (metadata^).or_else(Dict[String, String]())
-        self._data_start = data_start
+        try:
+            self._reader = open_safetensors(path, strict=True)
+        except error:
+            raise Error(t"invalid safetensors file {path}: {error}")
+        self._metadata = self._reader.metadata()
+        # Reject archives that mojograd cannot represent up front.
+        for name in self._metadata.names():
+            _ = _runtime_dtype(self._info_dtype(name))
+
+    def _info_dtype(self, name: String) raises -> SafeDType:
+        try:
+            return self._metadata.info(name).dtype
+        except error:
+            raise Error(t"safetensors archive has no tensor {name}: {error}")
 
     def names(self) -> List[String]:
-        var names = List[String](capacity=len(self._entries))
-        for name in self._entries:
-            names.append(name)
-        return names^
+        return self._metadata.names()
 
     def metadata(self) -> Dict[String, String]:
-        return self._metadata.copy()
+        return self._metadata.user_metadata()
 
     def contains(self, name: String) -> Bool:
-        return name in self._entries
+        return self._metadata.contains(name)
 
     def dtype(self, name: String) raises -> DType:
-        return self._entries[name].dtype
+        return _runtime_dtype(self._info_dtype(name))
 
     def shape(self, name: String) raises -> List[Int]:
-        return self._entries[name].shape.copy()
+        var dims: List[UInt64]
+        try:
+            dims = self._metadata.info(name).shape.copy()
+        except error:
+            raise Error(t"safetensors archive has no tensor {name}: {error}")
+        return _shape(dims)
 
     def load[
         dtype: DType
@@ -244,37 +188,26 @@ struct SafeArchive(Movable):
         mut self, name: String, *, device: Optional[GPU] = None
     ) raises -> TypedTensor[dtype]:
         """Materialize one named tensor, requiring an exact dtype match."""
-        ref entry = self._entries[name]
-        if entry.dtype != dtype:
+        if self.dtype(name) != dtype:
             raise Error(t"safetensors dtype mismatch for {name}")
-        return _decode[dtype](
-            _read_at(
-                self._file,
-                self._data_start + entry.start,
-                entry.end - entry.start,
-            ),
-            entry.shape,
-            device,
-        )
-
-
-@fieldwise_init
-struct _SavedTensor(Copyable):
-    var descriptor: String
-    var bytes: List[UInt8]
+        var bytes: List[UInt8]
+        try:
+            bytes = self._reader.load_tensor(name)
+        except error:
+            raise Error(t"unable to read safetensors tensor {name}: {error}")
+        return _decode[dtype](bytes^, self.shape(name), device)
 
 
 struct SafeWriter(Movable):
-    """Collect logical tensor values and write a safetensors file."""
+    """Collect logical tensor values and write one safetensors file atomically.
+    """
 
-    var _entries: List[_SavedTensor]
+    var _tensors: List[SafeTensorData]
     var _names: Dict[String, Bool]
-    var _size: Int
 
     def __init__(out self):
-        self._entries = []
+        self._tensors = []
         self._names = Dict[String, Bool]()
-        self._size = 0
 
     def add[
         dtype: DType, //
@@ -282,91 +215,22 @@ struct SafeWriter(Movable):
         if name == "__metadata__" or name in self._names:
             raise Error(t"reserved or duplicate safetensors tensor name {name}")
         var shape = source.shape()
-        var count = _size(shape)
-        if count > (Int.MAX - self._size) // _width[dtype]():
-            raise Error("safetensors payload exceeds Int")
-        var dims = List[String](capacity=len(shape))
+        var dims = List[UInt64](capacity=len(shape))
         for dim in shape:
-            dims.append(String(dim))
+            dims.append(UInt64(dim))
         # Read in logical order before flattening, including noncontiguous views.
-        var flat = TypedTensor[dtype](source.values(), [count])
+        var flat = TypedTensor[dtype](source.values(), [_size(shape)])
         var bytes = flat.bitcast[.uint8]().values()
-        var end = self._size + len(bytes)
-        var tag = String()
-        comptime for index in range(len(_TYPES)):
-            comptime pair = _TYPES[index]
-            comptime if pair[0] == dtype:
-                tag = String(pair[1])
-        var descriptor = String(
-            t'{_json_quote(name)}:{{"dtype":"{tag}","shape":[{",".join(dims)}],'
-            t'"data_offsets":[{self._size},{end}]}}'
+        self._tensors.append(
+            SafeTensorData(name, _wire_dtype(dtype), dims^, bytes^)
         )
-        self._entries.append(_SavedTensor(descriptor^, bytes^))
         self._names[name] = True
-        self._size = end
 
     def save(
         self, var path: String, *, metadata: Dict[String, String] = {}
     ) raises:
-        var members = List[String](capacity=len(self._entries) + 1)
-        if metadata:
-            var pairs = List[String](capacity=len(metadata))
-            for item in metadata.items():
-                pairs.append(
-                    String(t"{_json_quote(item.key)}:{_json_quote(item.value)}")
-                )
-            members.append(String(t'"__metadata__":{{{",".join(pairs)}}}'))
-        for entry in self._entries:
-            members.append(entry.descriptor)
-        var header = String(t'{{{",".join(members)}}}')
-        while len(header.as_bytes()) % 8:
-            header += " "
-        var size = len(header.as_bytes())
-        if size > 100_000_000:
-            raise Error("safetensors header exceeds the supported size")
-        var prefix = List[UInt8](capacity=8)
-        for i in range(8):
-            prefix.append(UInt8(UInt64(size) >> UInt64(8 * i)))
-        var temporary = _temporary_directory(path)
-        var pending = temporary + "/archive"
+        """Validate the full layout, then atomically replace `path`."""
         try:
-            var file = open(pending, "w")
-            file.write_bytes(prefix)
-            file.write_bytes(header.as_bytes())
-            for entry in self._entries:
-                file.write_bytes(entry.bytes)
-            file.close()
-            var status = external_call["rename", Int32](
-                pending.as_c_string_span().ptr(), path.as_c_string_span().ptr()
-            )
-            if status != 0:
-                raise Error(t"unable to replace safetensors file {path}")
+            save_safetensors(path, self._tensors, metadata)
         except error:
-            try:
-                unlink(pending)
-            except:
-                pass
-            _ = external_call["rmdir", Int32](
-                temporary.as_c_string_span().ptr()
-            )
-            raise error
-        _ = external_call["rmdir", Int32](temporary.as_c_string_span().ptr())
-
-
-def _temporary_directory(path: String) raises -> String:
-    # Put the temporary file alongside its destination so rename is atomic.
-    var source = path.as_bytes()
-    var parent_end = 0
-    for i in range(len(source)):
-        if source[i] == 0:
-            raise Error("safetensors output path contains a null byte")
-        if source[i] == 47:
-            parent_end = i + 1
-    var template = List[UInt8]()
-    template.extend(source[0:parent_end])
-    template.extend(String(".mojograd-save.XXXXXX").as_bytes())
-    template.append(0)
-    var result = external_call["mkdtemp", UInt](template.unsafe_ptr())
-    if result == 0:
-        raise Error(t"unable to create a temporary directory alongside {path}")
-    return String(from_utf8=Span(template)[0 : len(template) - 1])
+            raise Error(t"unable to write safetensors file {path}: {error}")

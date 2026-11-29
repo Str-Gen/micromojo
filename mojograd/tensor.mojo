@@ -97,6 +97,7 @@ comptime _CUMSUM_BACK = 36
 comptime _MASK = 37
 comptime _CUSTOM = -1  # Tape-only tag outside the scalar kernel opcodes.
 comptime _TRANSFER = -2
+comptime _LINEAR_T = -3  # x @ W.T with W stored [out, in]; no transpose copy.
 
 comptime _CustomForward = def(List[Tensor]) thin raises -> Tensor
 comptime _CustomBackward = def(Int, Tensor, List[Tensor]) thin raises -> Tensor
@@ -175,14 +176,14 @@ struct _Node:
         # Make destruction explicit for the recursively owned ArcPointer fields.
         pass
 
-    def accumulate(mut self, update: _Array) raises:
+    def accumulate(mut self, var update: _Array, *, adopt: Bool = False) raises:
         if case .Some(grad) = self.grad:
             ref data = grad[].data
             data.buffer.copy_from(data.binary[ADD](update).buffer)
         else:
             self.grad = ArcPointer(
                 Self(
-                    update.saved_from(update),
+                    update^ if adopt else update.saved_from(update),
                     _Layout(self.layout.shape.copy(), self.layout.size),
                     False,
                 )
@@ -612,6 +613,39 @@ struct Tensor(Copyable):
             result._node[].saved = [left^, right^]
         if plan.a_vector or plan.b_vector:
             return result.reshape(plan.output.copy())
+        return result^
+
+    def _linear_t(self, weight: Self) raises -> Self:
+        """Return `self @ weight.T` for a dense `[out, in]` leaf weight.
+
+        The transpose is folded into the GEMM, so neither the forward pass nor
+        the weight gradient materializes a transposed copy.
+        """
+        ref w = weight._node[]
+        ref x = self._node[]
+        x.data.check_device(w.data)
+        var shape = x.layout.shape.copy()
+        var k = shape[len(shape) - 1]
+        var n = w.layout.shape[0]
+        if w.layout.shape[1] != k:
+            raise Error("linear input features do not match the weight")
+        var rows = x.layout.size // k
+        var left = x.dense()
+        var right = w.data.copy()
+        var data = left.matmul[MAT_BT](right, rows, k, n)
+        shape[len(shape) - 1] = n
+        var result = self._result(
+            data^,
+            _Layout(shape^, rows * n),
+            _LINEAR_T,
+            [self._node.copy(), weight._node.copy()],
+        )
+        if result._node[].tracked:
+            if w.tracked:
+                left = left.saved_from(x.data)
+            if x.tracked:
+                right = right.saved_from(w.data)
+            result._node[].saved = [left^, right^]
         return result^
 
     def conv2d(
@@ -1590,13 +1624,25 @@ struct Tensor(Copyable):
     def _backward(self, seed: Self) raises:
         var order = self._gradient_order()
         var gradients = self._differentiate(order, seed, False)
+        # A gradient buffer handed to exactly one node in this pass can become
+        # that node's .grad without a copy; shared buffers are copied.
+        var handed = Set[Int]()
         for tape_node in order:
             ref node = tape_node[]
             var key = Int(Pointer(to=node))
             if key in gradients:
-                node.accumulate(gradients[key]._node[].dense())
+                var update = gradients[key]._node[].dense()
+                var identity = Int(Pointer(to=update.buffer._allocation[]))
+                var adopt = (
+                    identity not in handed
+                    and not update.buffer.shares_storage(node.data.buffer)
+                )
+                handed.add(identity)
+                node.accumulate(update^, adopt=adopt)
             else:
-                node.accumulate(node.data.filled(node.layout.size, 0))
+                node.accumulate(
+                    node.data.filled(node.layout.size, 0), adopt=True
+                )
 
     def gradient(self, targets: List[Self]) raises -> List[Self]:
         """Return gradients of a scalar with a unit seed."""
@@ -1852,6 +1898,50 @@ def _matrix_transpose(value: Tensor) raises -> Tensor:
     return value.permute(axes)
 
 
+def _propagate_linear_t(
+    node: _Node, grad: Tensor, record: Bool, mut gradients: Dict[Int, Tensor]
+) raises:
+    ref x = node.parents[0]
+    ref w = node.parents[1]
+    var n = w[].layout.shape[0]
+    var k = w[].layout.shape[1]
+    var rows = node.layout.size // n
+    if record:
+        if x[].tracked:
+            var weight = _saved_value(node.saved[1], w[].layout.shape, w, True)
+            _add_gradient(gradients, x, grad @ weight)
+        if w[].tracked:
+            var input = _saved_value(node.saved[0], x[].layout.shape, x, True)
+            _add_gradient(
+                gradients,
+                w,
+                _matrix_transpose(grad.reshape([rows, n]))
+                @ input.reshape([rows, k]),
+            )
+        return
+    var incoming = grad._node[].dense()
+    if x[].tracked:
+        _add_gradient(
+            gradients,
+            x,
+            Tensor(
+                incoming.matmul[MAT](node.saved[1], rows, n, k),
+                x[].layout.shape.copy(),
+                False,
+            ),
+        )
+    if w[].tracked:
+        _add_gradient(
+            gradients,
+            w,
+            Tensor(
+                incoming.matmul[MAT_AT](node.saved[0], n, rows, k),
+                [n, k],
+                False,
+            ),
+        )
+
+
 def _propagate_matmul(
     node: _Node, grad: Tensor, record: Bool, mut gradients: Dict[Int, Tensor]
 ) raises:
@@ -1965,6 +2055,8 @@ def _propagate(
                 raise Error("custom kernel descriptor is missing")
         case == MAT:
             _propagate_matmul(node, grad, record, gradients)
+        case == _LINEAR_T:
+            _propagate_linear_t(node, grad, record, gradients)
         case == _TAKE:
             _add_gradient(
                 gradients,

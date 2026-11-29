@@ -2,3 +2,10 @@
 __pycache__/
 
 .vscode/
+
+# Secrets and experiment tracking
+wandb.key
+wandb/
+artifacts/
+runs/
+build/

@@ -7,6 +7,10 @@ from std.math import ceildiv, sqrt
 from std.memory import ArcPointer
 from std.sys import has_accelerator, size_of
 
+from max.algorithm import sync_parallelize
+from std.sys import num_logical_cores, simd_width_of
+
+from ._gemm import cpu_gemm, gpu_gemm
 from .layout import _Layout, _layout_position
 from .pointwise import _float_unary, RECIPROCAL, LOG2, SIGMOID, TANH
 from .reduction import (
@@ -36,6 +40,150 @@ comptime MASK_EQUAL = 27
 comptime LARS_RATIO = 40
 comptime LAMB_RATIO = 41
 comptime _BLOCK = 128
+# CPU matmuls below this many multiply-adds use the sequential-K loop.
+comptime _CPU_GEMM_MIN_WORK = 1 << 18
+# Below this many elements a CPU loop stays on the calling thread.
+comptime _PARALLEL_GRAIN = 1 << 14
+
+
+def _host_copy[
+    dtype: DType
+](source: List[Scalar[dtype]]) -> List[Scalar[dtype]]:
+    """Parallel copy of a host buffer."""
+    var size = len(source)
+    var result = List[Scalar[dtype]](unsafe_uninit_length=size)
+    var src = source.unsafe_ptr()
+    var dst = result.unsafe_ptr()
+
+    def element(i: Int) {imm}:
+        dst[unsafe_offset=i] = src[unsafe_offset=i]
+
+    _parallel_for(size, element)
+    return result^
+
+
+def _host_fill[
+    dtype: DType
+](size: Int, value: Scalar[dtype]) -> List[Scalar[dtype]]:
+    """Parallel constant fill, so worker threads first-touch their pages."""
+    var result = List[Scalar[dtype]](unsafe_uninit_length=size)
+    var dst = result.unsafe_ptr()
+
+    def element(i: Int) {imm}:
+        dst[unsafe_offset=i] = value
+
+    _parallel_for(size, element)
+    return result^
+
+
+def _cpu_chunks(size: Int, cost: Int = 1) -> Int:
+    """Number of parallel work items for `size` iterations of `cost` work."""
+    var work = size * max(cost, 1)
+    if size < 2 or work < 2 * _PARALLEL_GRAIN:
+        return 1
+    return min(num_logical_cores() * 4, size, ceildiv(work, _PARALLEL_GRAIN))
+
+
+comptime _SIMD_WIDTH = simd_width_of[DType.float32]()
+
+
+def _simd_op[op: Int]() -> Bool:
+    return (
+        op == ADD
+        or op == SUB
+        or op == MUL
+        or op == SCALE
+        or op == RELU
+        or op == RELU_BACK
+        or op == AXPBY
+        or op == DIV_SQRT
+    )
+
+
+@inline(.always)
+def _simd_evaluate[
+    op: Int, w: Int
+](x: SIMD[DType.float32, w], y: SIMD[DType.float32, w], s: Float32, t: Float32) -> SIMD[
+    DType.float32, w
+]:
+    # Mirrors `_evaluate` exactly, including NaN and signed-zero handling.
+    comptime if op == ADD:
+        return x + y
+    elif op == SUB:
+        return x - y
+    elif op == MUL:
+        return x * y
+    elif op == SCALE:
+        return x * s
+    elif op == RELU:
+        return x.gt(0).select(x, 0)
+    elif op == RELU_BACK:
+        return y.gt(0).select(x, 0)
+    elif op == AXPBY:
+        return s * x + t * y
+    else:
+        comptime assert op == DIV_SQRT
+        return x / (sqrt(y) + s)
+
+
+def _simd_elementwise[
+    op: Int
+](
+    a: ImmPointer[Float32, _],
+    b: ImmPointer[Float32, _],
+    dst: MutPointer[Float32, _],
+    size: Int,
+    n: Int,
+    k: Int,
+    s: Float32,
+    t: Float32,
+):
+    """Vectorized, parallel `_evaluate[op]` for full-size or scalar operands."""
+    comptime W = _SIMD_WIDTH
+    var a_scalar = n == 1
+    var b_scalar = k == 1
+    var chunks = _cpu_chunks(size)
+    var chunk = ceildiv(ceildiv(size, chunks), W) * W
+
+    def work(c: Int) {imm}:
+        var start = c * chunk
+        var stop = min(start + chunk, size)
+        var i = start
+        while i + W <= stop:
+            var x = SIMD[DType.float32, W](
+                a[unsafe_offset=0]
+            ) if a_scalar else a.unsafe_offset(i).unsafe_load[width=W]()
+            var y = SIMD[DType.float32, W](
+                b[unsafe_offset=0]
+            ) if b_scalar else b.unsafe_offset(i).unsafe_load[width=W]()
+            dst.unsafe_offset(i).unsafe_store(_simd_evaluate[op, W](x, y, s, t))
+            i += W
+        while i < stop:
+            var x = a[unsafe_offset=0 if a_scalar else i]
+            var y = b[unsafe_offset=0 if b_scalar else i]
+            dst[unsafe_offset=i] = _simd_evaluate[op, 1](x, y, s, t)
+            i += 1
+
+    sync_parallelize(work, ceildiv(size, chunk))
+
+
+def _parallel_for[F: def(Int) -> None](size: Int, f: F, cost: Int = 1):
+    """Run `f(i)` for every `i` in `[0, size)` across the CPU worker pool.
+
+    Iterations must be independent. Small loops stay on the calling thread.
+    """
+    var chunks = _cpu_chunks(size, cost)
+    if chunks == 1:
+        for i in range(size):
+            f(i)
+        return
+    var chunk = ceildiv(size, chunks)
+
+    def work(c: Int) {imm}:
+        for i in range(c * chunk, min((c + 1) * chunk, size)):
+            f(i)
+
+    sync_parallelize(work, chunks)
 
 
 @fieldwise_init
@@ -216,7 +364,7 @@ struct _Buffer[dtype: DType](Copyable):
             device._ctx[].enqueue_copy(self.resident()[], source.resident()[])
             device._stats[].device_to_device += 1
         else:
-            self._allocation[].host = source._allocation[].host.copy()
+            self._allocation[].host = _host_copy(source._allocation[].host)
 
     def write_positions(
         self, positions: List[Int], values: List[Scalar[Self.dtype]]
@@ -253,7 +401,7 @@ struct _Buffer[dtype: DType](Copyable):
             for i in range(self.size):
                 data.append(staging[i])
             return data^
-        return self._allocation[].host.copy()
+        return _host_copy(self._allocation[].host)
 
     def take(
         self, positions: List[Int], fill: Scalar[Self.dtype]
@@ -307,7 +455,7 @@ struct _Buffer[dtype: DType](Copyable):
                     )
                     device._stats[].device_to_device += 1
                 return result^
-            return Self(self._allocation[].host.copy())
+            return Self(_host_copy(self._allocation[].host))
         if layout.size == 0 or self.size == 0:
             if case .Some(device) = self.device:
                 if layout.size == 0:
@@ -323,7 +471,7 @@ struct _Buffer[dtype: DType](Copyable):
                     result.resident()[].enqueue_fill(fill)
                     device._stats[].fills += 1
                     return result^
-            return Self(List[Scalar[Self.dtype]](length=layout.size, fill=fill))
+            return Self(_host_fill(layout.size, fill))
 
         var length = len(layout.maps)
         comptime if has_accelerator() and Self._gpu_supported:
@@ -347,11 +495,18 @@ struct _Buffer[dtype: DType](Copyable):
                 )
                 device._stats[].kernel_launches += 1
                 return result^
-        ref data = self._allocation[].host
-        var values = List[Scalar[Self.dtype]](capacity=layout.size)
-        for i in range(layout.size):
+        var src = self._allocation[].host.unsafe_ptr()
+        var values = List[Scalar[Self.dtype]](unsafe_uninit_length=layout.size)
+        var out = values.unsafe_ptr()
+
+        def gather(i: Int) {imm}:
             var position = layout.position(i)
-            values.append(fill if position < 0 else data[position])
+            out[unsafe_offset=i] = (
+                fill if position < 0 else src[unsafe_offset=position]
+            )
+
+        _parallel_for(layout.size, gather, len(layout.maps) + 1)
+        _ = self
         return Self(values^)
 
     def write_view_element(
@@ -389,6 +544,78 @@ struct _Buffer[dtype: DType](Copyable):
     def shares_storage(self, other: Self) -> Bool:
         return Pointer(to=self._allocation[]) == Pointer(to=other._allocation[])
 
+    def gather_rows(self, rows: List[Int], width: Int) raises -> Self:
+        """Copy whole `width`-element rows of a dense buffer, in `rows` order.
+
+        Only the row indices cross the host/device boundary, so a GPU
+        minibatch costs one small upload and one kernel.
+        """
+        var count = len(rows)
+        var size = count * width
+        for r in rows:
+            if r < 0 or (r + 1) * width > self.size:
+                raise Error("row index is outside the buffer")
+        comptime if has_accelerator() and Self._gpu_supported:
+            if case .Some(device) = self.device:
+                var result = Self(device, size)
+                if size > 0:
+                    var indices = _upload_positions(device, rows)
+                    comptime kernel = _gather_rows_kernel[Self.dtype]
+                    device._ctx[].enqueue_function[kernel](
+                        self.resident()[],
+                        indices.resident()[],
+                        result.resident()[],
+                        Int64(size),
+                        Int64(width),
+                        grid_dim=ceildiv(size, _BLOCK),
+                        block_dim=_BLOCK,
+                    )
+                    device._stats[].kernel_launches += 1
+                return result^
+        var src = self._allocation[].host.unsafe_ptr()
+        var values = List[Scalar[Self.dtype]](unsafe_uninit_length=size)
+        var dst = values.unsafe_ptr()
+        var row_ptr = rows.unsafe_ptr()
+
+        def copy_row(r: Int) {imm}:
+            var base = row_ptr[unsafe_offset=r] * width
+            for j in range(width):
+                dst[unsafe_offset=r * width + j] = src[unsafe_offset=base + j]
+
+        _parallel_for(count, copy_row, width)
+        _ = self
+        return Self(values^)
+
+    def to_float32(self) raises -> _Buffer[.float32]:
+        """Elementwise cast of a dense buffer without leaving its device."""
+        comptime if Self.dtype == DType.float32:
+            return rebind[_Buffer[.float32]](self).copy()
+        else:
+            comptime if has_accelerator() and Self._gpu_supported:
+                if case .Some(device) = self.device:
+                    var result = _Buffer[.float32](device, self.size)
+                    if self.size > 0:
+                        comptime kernel = _to_float32_kernel[Self.dtype]
+                        device._ctx[].enqueue_function[kernel](
+                            self.resident()[],
+                            result.resident()[],
+                            Int64(self.size),
+                            grid_dim=ceildiv(self.size, _BLOCK),
+                            block_dim=_BLOCK,
+                        )
+                        device._stats[].kernel_launches += 1
+                    return result^
+            var src = self._allocation[].host.unsafe_ptr()
+            var values = List[Float32](unsafe_uninit_length=self.size)
+            var dst = values.unsafe_ptr()
+
+            def element(i: Int) {imm}:
+                dst[unsafe_offset=i] = src[unsafe_offset=i].cast[DType.float32]()
+
+            _parallel_for(self.size, element)
+            _ = self
+            return _Buffer[.float32](values^)
+
 
 def _broadcast_shape(a: List[Int], b: List[Int]) raises -> List[Int]:
     var rank = max(len(a), len(b))
@@ -414,6 +641,34 @@ def _position(
         position += index % dim * Int(dims[unsafe_offset=2 * axis + 1])
         index //= dim
     return position
+
+
+def _to_float32_kernel[
+    dtype: DType
+](
+    src: ImmPointer[Scalar[dtype], ImmUntrackedOrigin],
+    dst: MutPointer[Float32, MutUntrackedOrigin],
+    size: Int64,
+):
+    var i = global_idx.x
+    if i < Int(size):
+        dst[unsafe_offset=i] = src[unsafe_offset=i].cast[DType.float32]()
+
+
+def _gather_rows_kernel[
+    dtype: DType
+](
+    src: ImmPointer[Scalar[dtype], ImmUntrackedOrigin],
+    rows: ImmPointer[Int64, ImmUntrackedOrigin],
+    dst: MutPointer[Scalar[dtype], MutUntrackedOrigin],
+    size: Int64,
+    row: Int64,
+):
+    var i = global_idx.x
+    if i < Int(size):
+        var width = Int(row)
+        var source_row = Int(rows[unsafe_offset=i // width])
+        dst[unsafe_offset=i] = src[unsafe_offset=source_row * width + i % width]
 
 
 def _gather_kernel[
@@ -773,6 +1028,127 @@ def _launch_binary_custom[
     return _Array(values^)
 
 
+@inline(.always)
+def _adam_element(
+    i: Int,
+    w: MutPointer[Float32, _],
+    m: MutPointer[Float32, _],
+    v: MutPointer[Float32, _],
+    g: ImmPointer[Float32, _],
+    c1: Float32,
+    c2: Float32,
+    b1: Float32,
+    b2: Float32,
+    eps: Float32,
+    wd: Float32,
+    lr: Float32,
+):
+    # Same operation order as the unfused AXPBY / DIV_SQRT chain in optim.
+    var grad = g[unsafe_offset=i]
+    var weight = w[unsafe_offset=i]
+    var first = b1 * m[unsafe_offset=i] + (1 - b1) * grad
+    var second = b2 * v[unsafe_offset=i] + (1 - b2) * (grad * grad)
+    var direction = (first * c1) / (sqrt(second * c2) + eps)
+    direction = direction + wd * weight
+    m[unsafe_offset=i] = first
+    v[unsafe_offset=i] = second
+    w[unsafe_offset=i] = weight + (-lr) * direction
+
+
+def _adam_kernel(
+    w: MutPointer[Float32, MutUntrackedOrigin],
+    m: MutPointer[Float32, MutUntrackedOrigin],
+    v: MutPointer[Float32, MutUntrackedOrigin],
+    g: ImmPointer[Float32, ImmUntrackedOrigin],
+    correction1: ImmPointer[Float32, ImmUntrackedOrigin],
+    correction2: ImmPointer[Float32, ImmUntrackedOrigin],
+    size: Int64,
+    b1: Float32,
+    b2: Float32,
+    eps: Float32,
+    wd: Float32,
+    lr: Float32,
+):
+    var i = global_idx.x
+    if i < Int(size):
+        _adam_element(
+            i,
+            w,
+            m,
+            v,
+            g,
+            correction1[unsafe_offset=0],
+            correction2[unsafe_offset=0],
+            b1,
+            b2,
+            eps,
+            wd,
+            lr,
+        )
+
+
+def _adam_update(
+    weight: _Array,
+    first: _Array,
+    second: _Array,
+    grad: _Array,
+    correction1: _Array,
+    correction2: _Array,
+    b1: Float32,
+    b2: Float32,
+    eps: Float32,
+    weight_decay: Float32,
+    lr: Float32,
+) raises:
+    """Fused in-place AdamW update of dense `weight`, `first` and `second`.
+
+    The bias-correction reciprocals are one-element arrays on the same device.
+    """
+    weight.check_device(grad)
+    weight.check_device(first)
+    weight.check_device(second)
+    weight.check_device(correction1)
+    weight.check_device(correction2)
+    var size = weight.size()
+    if size == 0:
+        return
+    comptime if has_accelerator():
+        if case .Some(device) = weight.buffer.device:
+            device._ctx[].enqueue_function[_adam_kernel](
+                weight.buffer.resident()[],
+                first.buffer.resident()[],
+                second.buffer.resident()[],
+                grad.buffer.resident()[],
+                correction1.buffer.resident()[],
+                correction2.buffer.resident()[],
+                Int64(size),
+                b1,
+                b2,
+                eps,
+                weight_decay,
+                lr,
+                grid_dim=ceildiv(size, _BLOCK),
+                block_dim=_BLOCK,
+            )
+            device._stats[].kernel_launches += 1
+            return
+    var w = weight.buffer._allocation[].host.unsafe_ptr()
+    var m = first.buffer._allocation[].host.unsafe_ptr()
+    var v = second.buffer._allocation[].host.unsafe_ptr()
+    var g = grad.buffer._allocation[].host.unsafe_ptr()
+    var c1 = correction1.buffer._allocation[].host[0]
+    var c2 = correction2.buffer._allocation[].host[0]
+
+    def element(i: Int) {imm}:
+        _adam_element(i, w, m, v, g, c1, c2, b1, b2, eps, weight_decay, lr)
+
+    _parallel_for(size, element, 8)
+    _ = weight
+    _ = first
+    _ = second
+    _ = grad
+
+
 struct _Array(Copyable):
     var buffer: _Buffer[.float32]
 
@@ -819,7 +1195,7 @@ struct _Array(Copyable):
                 result.buffer.resident()[].enqueue_fill(value)
                 device._stats[].fills += 1
             return result^
-        return Self(List[Float32](length=size, fill=value))
+        return Self(_host_fill(size, value))
 
     def take_adjoint(self, size: Int, positions: List[Int]) raises -> Self:
         if size == 0 or not positions:
@@ -947,20 +1323,24 @@ struct _Array(Copyable):
                 )
                 device._stats[].kernel_launches += 1
                 return result^
-        var result = List[Float32](capacity=size)
-        for i in range(size):
-            result.append(
-                _evaluate[op](
-                    i,
-                    self.buffer._allocation[].host.unsafe_ptr(),
-                    b.buffer._allocation[].host.unsafe_ptr(),
-                    n,
-                    k,
-                    m,
-                    s,
-                    t,
-                )
-            )
+        var result = List[Float32](unsafe_uninit_length=size)
+        var a_ptr = self.buffer._allocation[].host.unsafe_ptr()
+        var b_ptr = b.buffer._allocation[].host.unsafe_ptr()
+        var out = result.unsafe_ptr()
+        comptime if _simd_op[op]():
+            if (n == size or n == 1) and (k == size or k == 1):
+                _simd_elementwise[op](a_ptr, b_ptr, out, size, n, k, s, t)
+                _ = self
+                _ = b
+                return Self(result^)
+        comptime cost = 64 if op == MAT or op == SUM_CHUNK else 1
+
+        def element(i: Int) {imm}:
+            out[unsafe_offset=i] = _evaluate[op](i, a_ptr, b_ptr, n, k, m, s, t)
+
+        _parallel_for(size, element, cost)
+        _ = self
+        _ = b
         return Self(result^)
 
     def matmul[
@@ -975,10 +1355,43 @@ struct _Array(Copyable):
         if rows > Int.MAX // cols or batches > Int.MAX // (rows * cols):
             raise Error("matmul result size exceeds Int")
         var size = batches * rows * cols
+        self.check_device(b)
         if inner == 0:
-            self.check_device(b)
             return self.filled(size, 0)
-        return self._run[op](b, size, cols, inner, rows)
+        comptime transpose_a = op == MAT_AT
+        comptime transpose_b = op == MAT_BT
+        comptime if has_accelerator():
+            if case .Some(device) = self.buffer.device:
+                var result = Self(device, size)
+                gpu_gemm[transpose_a, transpose_b](
+                    device._ctx[],
+                    self.buffer.resident()[],
+                    b.buffer.resident()[],
+                    result.buffer.resident()[],
+                    rows,
+                    cols,
+                    inner,
+                    batches,
+                )
+                device._stats[].kernel_launches += 1
+                return result^
+        if batches * rows * cols * inner < _CPU_GEMM_MIN_WORK:
+            # Small products: a sequential-K loop beats MAX's packing overhead
+            # and keeps the per-element summation order of the reference path.
+            return self._run[op](b, size, cols, inner, rows)
+        var result = List[Float32](length=size, fill=0)
+        cpu_gemm[transpose_a, transpose_b](
+            self.buffer._allocation[].host.unsafe_ptr(),
+            b.buffer._allocation[].host.unsafe_ptr(),
+            result.unsafe_ptr(),
+            rows,
+            cols,
+            inner,
+            batches,
+        )
+        _ = self
+        _ = b
+        return Self(result^)
 
     def binary[
         op: Int
@@ -1021,14 +1434,16 @@ struct _Array(Copyable):
                 device._stats[].kernel_launches += 1
                 return result^
         var data = List[Float32](length=self.size(), fill=0)
-        for line in range(lines.count):
-            _scan_sum_line[reverse](
-                line,
-                self.buffer._allocation[].host.unsafe_ptr(),
-                data.unsafe_ptr(),
-                lines.length,
-                lines.stride,
-            )
+        var src = self.buffer._allocation[].host.unsafe_ptr()
+        var out = data.unsafe_ptr()
+        var length = lines.length
+        var stride = lines.stride
+
+        def line(i: Int) {imm}:
+            _scan_sum_line[reverse](i, src, out, length, stride)
+
+        _parallel_for(lines.count, line, lines.length)
+        _ = self
         return Self(data^)
 
     def remap[
@@ -1065,17 +1480,19 @@ struct _Array(Copyable):
                 )
                 device._stats[].kernel_launches += 1
                 return result^
-        var data = List[Float32](capacity=size)
-        for i in range(size):
-            data.append(
-                _remap[reduce, op](
-                    i,
-                    self.buffer._allocation[].host.unsafe_ptr(),
-                    dims.unsafe_ptr(),
-                    rank,
-                    repeats,
-                )
+        var data = List[Float32](unsafe_uninit_length=size)
+        var src = self.buffer._allocation[].host.unsafe_ptr()
+        var dims_ptr = dims.unsafe_ptr()
+        var out = data.unsafe_ptr()
+
+        def element(i: Int) {imm}:
+            out[unsafe_offset=i] = _remap[reduce, op](
+                i, src, dims_ptr, rank, repeats
             )
+
+        _parallel_for(size, element, repeats * rank)
+        _ = self
+        _ = dims^
         return Self(data^)
 
 
@@ -1164,17 +1581,31 @@ def _run_fused_pointwise(
             )
             device._stats[].kernel_launches += 1
             return result^
-    var data = List[Float32](capacity=size)
-    for i in range(size):
-        data.append(
-            _fused_pointwise(
-                i,
-                a._allocation[].host.unsafe_ptr(),
-                b._allocation[].host.unsafe_ptr(),
-                c._allocation[].host.unsafe_ptr(),
-                d._allocation[].host.unsafe_ptr(),
-                program,
-                scalars,
-            )
+    var data = List[Float32](unsafe_uninit_length=size)
+    # The operands may alias one another; untracked pointers are valid until
+    # the trailing `_ = a` .. `_ = d` keep-alives below.
+    var pa: _KernelInput = a._allocation[].host.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var pb: _KernelInput = b._allocation[].host.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var pc: _KernelInput = c._allocation[].host.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var pd: _KernelInput = d._allocation[].host.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
+    var out = data.unsafe_ptr()
+
+    def element(i: Int) {imm}:
+        out[unsafe_offset=i] = _fused_pointwise(
+            i, pa, pb, pc, pd, program, scalars
         )
+
+    _parallel_for(size, element, 4)
+    _ = a
+    _ = b
+    _ = c
+    _ = d
     return _Array(data^)

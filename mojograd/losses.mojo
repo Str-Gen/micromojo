@@ -1,6 +1,7 @@
 """Differentiable FP32 losses and integer-label categorical losses."""
 
 from .layout import _size
+from .storage import EQUAL, _Array
 from .nn import _constant
 from .tensor import Tensor
 from .typed_tensor import TypedTensor
@@ -69,6 +70,24 @@ def _one_hot[
             expected.append(shape[dim])
     if classes <= 0 or expected != labels.shape():
         raise Error("integer loss labels must match the non-class axes")
+    if len(shape) == 2 and axis == 1 and classes < (1 << 24):
+        # Device-side one-hot: compare float labels with a class iota. Labels
+        # outside [0, classes) match nothing, like the host path below. Float32
+        # represents every class index below 2**24 exactly.
+        var rows = shape[0]
+        var size = rows * classes
+        var label_values = _Array(
+            labels._buffer.dense(labels._layout).to_float32()
+        )
+        var iota = List[Float32](capacity=classes)
+        for c in range(classes):
+            iota.append(Float32(c))
+        var classes_array = _Array(
+            logits._node[].data.buffer.from_host(iota^)
+        )
+        var left = label_values.remap[False]([rows, 1], shape, size)
+        var right = classes_array.remap[False]([classes], shape, size)
+        return Tensor(left.binary[EQUAL](right), shape^, False)
     var values = List[Float32](length=_size(shape), fill=0)
     var indices = labels._index_values()
     # When labels exist, all extents are positive and the strides fit.

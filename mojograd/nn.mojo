@@ -36,7 +36,20 @@ def linear(
     x: Tensor, weight: Tensor, bias: Optional[Tensor] = None
 ) raises -> Tensor:
     """Apply a weight stored as [out_features, in_features]."""
-    var output = x @ weight.permute([1, 0])
+    ref w = weight._node[]
+    var output: Tensor
+    if (
+        len(w.layout.shape) == 2
+        and w.layout.contiguous()
+        and w.layout.offset == 0
+        and w.layout.size == w.data.size()
+        and w.layout.size > 0
+        and len(x.shape()) >= 1
+        and x._node[].layout.size > 0
+    ):
+        output = x._linear_t(weight)
+    else:
+        output = x @ weight.permute([1, 0])
     if case .Some(offset) = bias:
         return output + offset
     return output^
