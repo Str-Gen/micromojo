@@ -61,6 +61,35 @@ PYTHONPATH="$pinned" "$work/oracle/bin/python" -B benchmarks/compare_workloads.p
   --manifest "$work/pixi.toml" --repetitions 5 > "$work/workloads.json"
 ```
 
+## FP32 GEMM against cuBLAS
+
+`benchmarks/sgemm.mojo` times `gpu_gemm` against cuBLAS FP32 (TF32 off) on random inputs, after checking that the two agree. It runs in the opt-in `bench` environment, which adds `libcublas` as a reference only, plus `ptxas` and `cuobjdump` for register counts and SASS. mojograd itself never links cuBLAS.
+
+```sh
+pixi run -e bench bench-sgemm [iterations] [case-filter]
+```
+
+An RTX 5090 is power-capped during FP32 GEMM (about 560 W, SW power cap), so wall-clock TFLOPS drift by several percent as the card heats up. The table instead gives kernel times from Nsight Compute, whose clock control makes them repeatable to about 0.1%. Our time includes the tail-reduction pass where one runs. Collecting counters needs root:
+
+```sh
+sudo env LD_LIBRARY_PATH=$PWD/.pixi/envs/bench/lib ncu --metrics gpu__time_duration.sum build/sgemm 3 square-4096
+```
+
+| Case | M | N | K | Ops | mojograd | cuBLAS | Speed vs cuBLAS |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| square-2048 | 2048 | 2048 | 2048 | A·B | 0.361 ms | 0.308 ms | 0.85 |
+| square-4096 | 4096 | 4096 | 4096 | A·B | 2.071 ms | 2.026 ms | 0.98 |
+| square-8192 | 8192 | 8192 | 8192 | A·B | 15.85 ms | 14.57 ms | 0.92 |
+| MLP forward | 2048 | 4096 | 4096 | A·Bᵀ | 1.204 ms | 1.170 ms | 0.97 |
+| MLP forward, input layer | 2048 | 4096 | 784 | A·Bᵀ | 0.287 ms | 0.320 ms | 1.12 |
+| MLP backward, data | 2048 | 4096 | 4096 | A·B | 1.156 ms | 1.061 ms | 0.92 |
+| MLP backward, weights | 4096 | 4096 | 2048 | Aᵀ·B | 1.034 ms | 1.093 ms | 1.06 |
+| MLP backward, input weights | 4096 | 784 | 2048 | Aᵀ·B | 0.283 ms | 0.244 ms | 0.86 |
+| Three exact waves | 3840 | 4352 | 4096 | A·B | 2.047 ms | 1.847 ms | 0.90 |
+| Odd sizes | 3001 | 2999 | 1531 | A·B | 0.582 ms | 0.482 ms | 0.83 |
+
+Before this kernel, the same shapes ran at 0.51–0.82× the speed of cuBLAS. End to end, `pixi run bench-step -- gpu 2048 4096 40 mlp` went from about 309,000 to 439,000 samples/s (37 to 53 TFLOPS sustained), and the MNIST CNN at batch 1024 went from about 200,000 to 221,000 samples/s.
+
 ## FP32 matmul baseline
 
 The worker compares mojograd's eager rank-two matmul with the MAX 26.7 `linalg.matmul` GPU dispatcher. Each path reuses its input buffers, allocates the output per call, and waits for the GPU stream after each product. The mean wall-clock latency includes dispatch, synchronization and output allocation. A warmup validates the full output outside the timed interval. MAX uses its default precision policy, which allows TF32. The fixture uses ones, which are exactly representable in both formats. [Pinned MAX dispatcher](https://github.com/modular/modular/blob/527d069/max/kernels/src/linalg/matmul/__init__.mojo)

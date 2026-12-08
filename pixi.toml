@@ -33,3 +33,17 @@ train-sgd = "mojo run -I . examples/train_sgd.mojo"
 build-train-mnist = "mkdir -p build && mojo build -O3 -I . examples/train_mnist.mojo -o build/train_mnist"
 train-mnist = { cmd = "build/train_mnist", depends-on = ["build-train-mnist"] }
 bench-step = "mkdir -p build && mojo build -O3 -I . benchmarks/train_step.mojo -o build/train_step && build/train_step"
+
+# Opt-in environment for kernel micro-benchmarks. cuBLAS is only a reference
+# ceiling for `bench-sgemm`; mojograd itself never links a vendor BLAS.
+[feature.bench.dependencies]
+libcublas = ">=13"
+# ptxas and cuobjdump: register counts and SASS for kernel inspection.
+cuda-nvcc-tools = ">=13"
+cuda-cuobjdump = ">=13"
+
+[feature.bench.tasks]
+bench-sgemm = "mkdir -p build && mojo build -O3 -I . benchmarks/sgemm.mojo -o build/sgemm && build/sgemm"
+
+[environments]
+bench = ["bench"]
