@@ -1,16 +1,19 @@
 # /// script
-# dependencies = ["tinygrad==0.14.0"]
+# dependencies = ["tinygrad"]
+#
+# [tool.uv.sources]
+# tinygrad = { path = "../tinygrad", editable = true }
 # ///
 """Compare a generated ONNX graph and external weights with tinygrad."""
 
 import argparse
-from importlib.metadata import version
 import math
 from pathlib import Path
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
 
+import tinygrad
 from tinygrad import Tensor, dtypes
 from tinygrad.helpers import Context
 from tinygrad.nn.onnx import OnnxRunner
@@ -153,8 +156,8 @@ def main():
     parser.add_argument("--gpu", action="store_true", help="also compare the native GPU path")
     parser.add_argument("--runner", type=Path, help="use a compiled tests/test_onnx.mojo executable")
     args = parser.parse_args()
-    if version("tinygrad") != "0.14.0":
-        parser.exit(1, "the oracle requires tinygrad 0.14.0\n")
+    if not Path(tinygrad.__file__).resolve().is_relative_to(ROOT / "tinygrad"):
+        parser.exit(1, "tinygrad must be the local checkout in tinygrad/ (run with uv run --script)\n")
     command = [str(args.runner.resolve())] if args.runner else [
         "pixi", "run", "--locked", "mojo", "run", "-I", ".", "tests/test_onnx.mojo"
     ]

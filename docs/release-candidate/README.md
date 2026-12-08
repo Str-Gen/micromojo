@@ -1,5 +1,7 @@
 # v0.24 release-candidate replay
 
+> Historical record of a replay against the tinygrad 0.14.0 release. The oracle now tracks tinygrad HEAD in the local `tinygrad/` checkout; reproduce current results with the commands in the [behavior inventory](../tinygrad-inventory.md#reproduce).
+
 This replay uses tinygrad 0.14.0 at `6f87158d77f66a36d5f8bbe915170b24e2acabe8`,
 Mojo 1.2.0 (`2016d0cd`) and MAX Core 26.7.0. The Linux environment comes
 from the [Pixi lockfile](../../pixi.lock). The pinned source archive

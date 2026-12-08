@@ -23,13 +23,13 @@ def clean():
 
 def prompt(slot):
     target = {
-        1: "v0.2: inventory pinned upstream behavior and link it to test IDs and milestones",
+        1: "v0.2: inventory upstream behavior and link it to test IDs and milestones",
         2: "v0.2: implement the differential fixture runner and its negative controls",
     }.get(slot, f"v0.{slot}: implement the deliverable and exit test in ROADMAP.md")
     return f"""You are roadmap session {slot}/{TOTAL} in mojograd. Your assignment is {target}.
 Read ROADMAP.md, the current tests, and preceding commit bodies for handoff context.
-Implement working code and run relevant verification. Use the local tinygrad 0.14.0
-oracle, the Mojo syntax skill and, for GPU work, the Mojo GPU fundamentals skill.
+Implement working code and run relevant verification. Use the local tinygrad HEAD
+oracle (the checkout in tinygrad/), the Mojo syntax skill and, for GPU work, the Mojo GPU fundamentals skill.
 If an earlier prerequisite is open, address the earliest dependency that advances
 this assignment. Deliver the largest coherent verified increment you can. Report
 actual coverage and remaining work honestly. Version bumps require a passing gate.

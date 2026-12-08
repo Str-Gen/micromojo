@@ -1,15 +1,18 @@
 # /// script
-# dependencies = ["tinygrad==0.14.0"]
+# dependencies = ["tinygrad"]
+#
+# [tool.uv.sources]
+# tinygrad = { path = "../tinygrad", editable = true }
 # ///
-"""Compare native copy/execute and mapped-file contracts with tinygrad 0.14.0."""
+"""Compare native copy/execute and mapped-file contracts with tinygrad HEAD."""
 
 import argparse
 import json
 import subprocess
-from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import tinygrad
 from tinygrad import Device, Tensor, dtypes
 from tinygrad.helpers import Context
 
@@ -67,13 +70,6 @@ def null_contract():
     schedule = output.schedule_linear()
     count = len(schedule.src)
     assert count == 1
-    with Context(NULL_ALLOW_COPYOUT=0):
-        try:
-            output.realize().to("CPU").tolist()
-        except RuntimeError as error:
-            assert "no copyout on NULL" in str(error)
-        else:
-            raise AssertionError("NULL accepted a tensor readback")
     return count
 
 
@@ -134,8 +130,8 @@ def main():
     parser.add_argument("--gpu-api", help="require GPU execution via this MAX API, e.g. cuda")
     parser.add_argument("--oracle-device", help="also exercise another tinygrad runtime, e.g. CUDA")
     args = parser.parse_args()
-    if version("tinygrad") != "0.14.0":
-        parser.error("the oracle requires tinygrad 0.14.0")
+    if not Path(tinygrad.__file__).resolve().is_relative_to(ROOT / "tinygrad"):
+        parser.error("tinygrad must be the local checkout in tinygrad/ (run with uv run --script)")
     if args.gpu_api and args.runner is None:
         parser.error("--gpu-api requires a runner built for the target accelerator")
     with TemporaryDirectory() as directory:

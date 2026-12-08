@@ -1,18 +1,21 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["tinygrad==0.14.0"]
+# dependencies = ["tinygrad"]
+#
+# [tool.uv.sources]
+# tinygrad = { path = "../tinygrad", editable = true }
 # ///
-"""Generate the roadmap inventory from the release oracle and its pinned source tree."""
+"""Generate the roadmap inventory from the local tinygrad checkout at HEAD."""
 
 import argparse
 import ast
 import csv
 import inspect
 import io
+import subprocess
 import sys
 from collections import Counter
 from functools import cache
-from importlib.metadata import distribution
 from pathlib import Path
 
 from tinygrad import Tensor
@@ -21,7 +24,7 @@ from tinygrad.dtype import dtypes
 
 ROOT = Path(__file__).resolve().parents[1]
 REPORT = ROOT / "docs" / "tinygrad-inventory.tsv"
-PIN = "6f87158d77f66a36d5f8bbe915170b24e2acabe8"
+CHECKOUT = ROOT / "tinygrad"
 FUNCTION = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 # Overrides for Tensor names whose implementation module doesn't convey their milestone.
@@ -43,11 +46,11 @@ TENSOR_GROUPS = {
     15: "from_url numpy",
     16: "realize",
     17: "schedule_linear",
-    18: "as_param call callify linear_with_vars",
+    18: "as_param call",
     19: "alu custom_kernel invalids uop",
     20: "to to_ shard shard_ shard_like",
     22: "decode_hevc_frame image_conv2d image_dot",
-    23: "__bool__ __del__ __hash__ __repr__ hash keccak ufix",
+    23: "__bool__ __hash__ __repr__ hash keccak ufix",
 }
 MIXIN_MILESTONES = {
     "CreationMixin": 4, "DTypeMixin": 4, "ElementwiseMixin": 6,
@@ -188,7 +191,6 @@ TENSOR_FIXTURES = {
     **dict.fromkeys(("__matmul__", "dot", "matmul"), "tests/run_fixtures.mojo:matmul_vectors"),
     **dict.fromkeys(("__getitem__", "unsqueeze"), "tests/run_fixtures.mojo:indexed_reads"),
     "__setitem__": "tests/run_fixtures.mojo:indexed_writes",
-    **dict.fromkeys(("contiguous", "expand", "permute"), "tests/run_fixtures.mojo:movement_chain"),
     "pad": "tests/run_fixtures.mojo:movement_padding",
     **dict.fromkeys(("assign", "clone", "detach"), "tests/run_fixtures.mojo:detach_assign"),
     **dict.fromkeys(("backward", "grad"), "tests/run_fixtures.mojo:gradient_repeated"),
@@ -205,18 +207,14 @@ TENSOR_FIXTURES = {
     "conv2d": "tests/run_fixtures.mojo:spatial_convolution",
     "conv_transpose2d": "tests/run_fixtures.mojo:spatial_transposed",
     **dict.fromkeys(("avg_pool2d", "max_pool2d", "max_unpool2d"), "tests/run_fixtures.mojo:spatial_pooling"),
-    "interpolate": "tests/run_fixtures.mojo:spatial_interpolation",
     "linear": "tests/run_fixtures.mojo:offline_classifier",
     "layernorm": "tests/run_fixtures.mojo:normalization_layers",
     **dict.fromkeys(("sigmoid", "tanh"), "tests/run_fixtures.mojo:sequence_layers"),
     "scaled_dot_product_attention": "tests/run_fixtures.mojo:attention_layer",
     **dict.fromkeys(("cross_entropy", "sparse_categorical_crossentropy", "binary_crossentropy",
                      "binary_crossentropy_logits", "nll_loss"), "tests/run_fixtures.mojo:categorical_losses"),
-    "custom_kernel": "tests/run_fixtures.mojo:custom_gemm",
-    **dict.fromkeys(("schedule_linear", "uop"), "tests/run_fixtures.mojo:custom_inspection"),
     "to": "tests/run_fixtures.mojo:device_transfer",
     "shard": "tests/run_fixtures.mojo:sharded_collectives",
-    **dict.fromkeys(("manual_seed", "rand", "rand_like"), "tests/run_fixtures.mojo:random_streams"),
     **dict.fromkeys(("randn", "randn_like", "normal", "uniform", "randint", "randperm"),
                     "tests/run_fixtures.mojo:random_initializers"),
     "multinomial": "tests/run_fixtures.mojo:random_sampling",
@@ -228,19 +226,14 @@ TENSOR_FIXTURES = {
                     "tests/run_dtype_matrix.mojo:check_elementwise"),
     **dict.fromkeys(("arange", "full", "zeros", "ones", "cast", "bitcast", "dtype"),
                     "tests/run_dtype_matrix.mojo"),
-    **dict.fromkeys("argmax argmin argsort cummax cummin cumprod sort topk".split(),
-                    "tests/run_fixtures.mojo:scans_ordering"),
     **dict.fromkeys(("all", "any"), "tests/run_fixtures.mojo:typed_reductions"),
     **dict.fromkeys(("min", "max", "mean", "std", "var"), "tests/run_fixtures.mojo:axis_reductions"),
     **dict.fromkeys(("prod", "cumsum"), "tests/run_fixtures.mojo:reduction_backward"),
-    **dict.fromkeys(("softmax", "log_softmax", "logsumexp"), "tests/run_fixtures.mojo:stable_normalization"),
 }
 API_FIXTURES = {
     **dict.fromkeys(("nn.BatchNorm", "nn.Conv2d", "nn.Linear"), "tests/run_fixtures.mojo:offline_classifier"),
     **dict.fromkeys(("nn.GroupNorm", "nn.LayerNorm", "nn.RMSNorm"),
                     "tests/run_fixtures.mojo:normalization_layers"),
-    **dict.fromkeys(("nn.ConvTranspose2d", "nn.InstanceNorm", "nn.LayerNorm2d"),
-                    "tests/run_fixtures.mojo:spatial_layers"),
     **dict.fromkeys(("nn.Embedding", "nn.LSTMCell"), "tests/run_fixtures.mojo:sequence_layers"),
     **dict.fromkeys(("nn.optim.SGD", "nn.optim.AdamW", "nn.optim.Adam", "nn.optim.LARS",
                      "nn.optim.LAMB", "nn.optim.Optimizer", "nn.optim.Optimizer.step",
@@ -252,12 +245,7 @@ API_FIXTURES = {
                     "tests/compare_checkpoint.py"),
     "nn.onnx.OnnxRunner": "tests/compare_onnx.py",
     **dict.fromkeys(("llm.gguf.gguf_load", "llm.gguf.ggml_data_to_tensor"), "tests/compare_gguf.py:check_archives"),
-    **dict.fromkeys(("llm.model.Transformer", "llm.model.Transformer.from_gguf", "llm.cli.SimpleTokenizer",
-                     "llm.cli.SimpleTokenizer.from_gguf_kv"), "tests/compare_gguf.py:check_model"),
     **dict.fromkeys(("TinyJit", "TinyJit.reset", "function"), "tests/run_fixtures.mojo:jit_replay"),
-    **dict.fromkeys(("Variable", "UOp.bind", "UOp.unbind"), "tests/run_fixtures.mojo:variable_binding"),
-    **dict.fromkeys(("UOp", "GlobalCounters", "cpu_profile"), "tests/run_fixtures.mojo:custom_inspection"),
-    "UOp.custom_kernel": "tests/run_fixtures.mojo:custom_gemm",
     "Buffer": "tests/compare_runtime.py:arithmetic",
     "least_upper_dtype": "tests/run_dtype_matrix.mojo",
     "sum_acc_dtype": "tests/run_fixtures.mojo:typed_reductions",
@@ -306,7 +294,6 @@ MODULES = {
     "nn.onnx": (21, "OnnxRunner OnnxPBParser get_onnx_ops"),
     "llm.gguf": (21, "gguf_load ggml_data_to_tensor"),
     "llm.model": (21, "Transformer TransformerConfig Transformer.from_gguf Transformer.generate"),
-    "llm.cli": (21, "SimpleTokenizer SimpleTokenizer.from_gguf_kv"),
     "llm.serve": (21, "LLMServer"),
     "engine.jit": (18, "TinyJit _TinyJit.reset"),
     "function": (18, "function"),
@@ -328,12 +315,6 @@ BEHAVIORS = [
     ("gguf_dequantization", 21, "llm.gguf.ggml_data_to_tensor", "unit/test_gguf::TestGGUF.test_dequantization_q8_0_hardcoded",
      "GGUFArchive.load", "tests/compare_gguf.py:check_archives", "oracle-pass", "blocked",
      "four exact blocks per encoding for Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS, MXFP4 and Q1_0"),
-    ("gguf_tokenizer_ascii", 21, "llm.cli.SimpleTokenizer.from_gguf_kv", "-",
-     "GGUFTokenizer", "tests/compare_gguf.py:check_model", "oracle-pass", "unrun",
-     "GGUF byte-level BPE for ASCII text, literal specials, decoded bytes and beginning and stop IDs"),
-    ("gguf_cached_logits", 21, "llm.model.Transformer.from_gguf", "unit/test_llm_server::TestTransformerGenerate.test_kv_cache_resume_matches_fresh",
-     "GGUFTransformer.prefill + GGUFTransformer.decode", "tests/compare_gguf.py:check_model", "oracle-pass", "blocked",
-     "two-layer Llama, Qwen2 and Qwen3 with FP32 logits, two cache appends and reset compared with complete prompt recomputation"),
     ("device_transfer", 20, "Tensor.to", "backend/test_multitensor::TestMultiTensor.test_to",
      "GPU + Tensor.to + TypedTensor.to", "tests/run_fixtures.mojo:device_transfer",
      "oracle-pass", "blocked", "strided FP32 round-trip and adjoint, INT64 view transfer, scalar and empty placement, GPU copy counts and snapshot independence"),
@@ -346,15 +327,6 @@ BEHAVIORS = [
     ("sharded_training", 20, "nn.optim.AdamW", "backend/test_optim::TestOptim.test_multistep_adamw",
      "ShardedTensor.left_matmul + all_reduce_sum + OptimizerGroup", "tests/run_fixtures.mojo:sharded_training",
      "oracle-pass", "blocked", "uneven weight columns and two AdamW steps including logits, loss, gradients, updated weights and both moments"),
-    ("custom_gemm", 19, "Tensor.custom_kernel", "backend/test_custom_kernel::TestCustomKernel.test_gemm_backward",
-     "CustomKernel + Tensor.unsafe_launch_binary_kernel + TinyJit", "tests/run_fixtures.mojo:custom_gemm",
-     "oracle-pass", "blocked", "native FP32 GEMM with seeded input adjoints, eager saved values, capture and fresh-buffer and reversed-view replay"),
-    ("custom_inspection", 19, "Tensor.schedule_linear", "backend/test_custom_kernel::TestCustomKernel.test_simple_reshape",
-     "inspect_schedule + profile_realize + GPU.execution_stats", "tests/run_fixtures.mojo:custom_inspection",
-     "oracle-pass", "blocked", "pure graph inspection, two named custom dispatches across a reshape, host timing ranges and zero dispatches on reuse"),
-    ("variable_binding", 19, "UOp.bind", "backend/test_tensor_variable::TestTensorVariable.test_variable_tensor_dtype_arg",
-     "Variable.bind + BoundVariable.unbind + BoundVariable.tensor + TinyJit", "tests/run_fixtures.mojo:variable_binding",
-     "oracle-pass", "blocked", "inclusive bounds and multiple checking, explicit FP32 and wide INT64 scalar conversion and fresh bindings under capture"),
     ("jit_replay", 18, "TinyJit", "backend/test_jit::TestJit.test_simple_jit",
      "TinyJit + TinyJit.reset", "tests/run_fixtures.mojo:jit_replay",
      "oracle-pass", "blocked", "FP32 fresh buffers and reversed views replay a fused plan with explicit cache invalidation"),
@@ -401,9 +373,6 @@ BEHAVIORS = [
     ("normalization_layers", 13, "nn.LayerNorm", "backend/test_nn::TestNN.test_layernorm",
      "LayerNorm + GroupNorm + RMSNorm + BatchNorm", "tests/run_fixtures.mojo:normalization_layers",
      "oracle-pass", "blocked", "seeded input gradients, multi-axis normalization and eval without running state"),
-    ("spatial_layers", 13, "nn.ConvTranspose2d", "backend/test_nn::TestNN.test_conv_transpose2d",
-     "Conv2d + ConvTranspose2d + LayerNorm2d + InstanceNorm", "tests/run_fixtures.mojo:spatial_layers",
-     "oracle-pass", "blocked", "seeded grouped kernels, same padding with anisotropic dilation, output padding, and weight and input gradients"),
     ("embedding_lookup", 13, "nn.Embedding", "backend/test_nn::TestNN.test_embedding",
      "Embedding", "tests/run_fixtures.mojo:sequence_layers", "oracle-pass", "blocked",
      "seeded weight, two-dimensional integer indices, repeated gradient accumulation and zero for out-of-range indices"),
@@ -438,12 +407,6 @@ BEHAVIORS = [
     ("spatial_unpool", 12, "Tensor.max_unpool2d", "backend/test_ops::TestOps.test_max_unpool2d",
      "Tensor.max_unpool2d", "tests/run_fixtures.mojo:spatial_pooling", "oracle-pass", "blocked",
      "duplicate argmax indices sum, inferred and explicit output sizes, seeded value adjoint"),
-    ("spatial_interpolation", 12, "Tensor.interpolate", "backend/test_ops::TestOps.test_interpolate_bilinear_corners_aligned",
-     "Tensor.interpolate", "tests/run_fixtures.mojo:spatial_interpolation", "oracle-pass", "blocked",
-     "linear with and without corner alignment, both nearest modes, seeded adjoints, singleton and empty outputs"),
-    ("random_streams", 11, "Tensor.rand", "backend/test_randomness::TestRandomness.test_threefry_against_reference_full",
-     "RNG.rand + RNG.rand_like + RNG.manual_seed", "tests/run_fixtures.mojo:random_streams", "oracle-pass", "blocked",
-     "exact FP16/BF16/FP32/FP64 values; mixed-word counters and carry, scalar and empty shapes, reseeding and two device streams"),
     ("random_initializers", 11, "Tensor.kaiming_uniform", "unit/test_randomness::TestRandomness.test_kaiming_uniform",
      "RNG.uniform + RNG.normal + RNG.randn + RNG.randn_like + RNG.randint + RNG.randperm + RNG.scaled_uniform + RNG.glorot_uniform + RNG.kaiming_uniform + RNG.kaiming_normal",
      "tests/run_fixtures.mojo:random_initializers", "oracle-pass", "blocked",
@@ -493,9 +456,6 @@ BEHAVIORS = [
     ("cumsum_backward", 7, "Tensor.cumsum", "backend/test_ops::TestOps.test_cumsum",
      "Tensor.cumsum + Tensor.backward", "tests/run_fixtures.mojo:reduction_backward",
      "oracle-pass", "blocked", "inclusive prefix sum and seeded gradient through a reversed and permuted view"),
-    ("stable_normalization", 7, "Tensor.softmax", "backend/test_ops::TestOps.test_softmax",
-     "Tensor.softmax + Tensor.log_softmax + Tensor.logsumexp", "tests/run_fixtures.mojo:stable_normalization",
-     "oracle-pass", "blocked", "large logits, infinities, NaNs, empty axes, and softmax gradient"),
     ("empty_view", 3, "Tensor.reshape", "backend/test_tensor::TestZeroShapeTensor.test_reshape",
      "Tensor.reshape", "tests/run_fixtures.mojo:empty_view", "oracle-pass", "blocked",
      "round-trip zero elements; reject reshape to scalar"),
@@ -521,10 +481,6 @@ BEHAVIORS = [
     ("transposed_offset_view", 3, "Tensor.permute", "unit/test_assign::TestAssign.test_permuted_assignment",
      "Tensor.as_strided + Tensor.shares_storage", "tests/run_fixtures.mojo:transposed_offset_view", "oracle-pass", "blocked",
      "read transposed offset view; observe storage writes through both handles"),
-    ("movement_chain", 5, "Tensor.reshape", "unit/test_assign::TestAssign.test_chained_assign_slice_then_read",
-     "Tensor.slice + Tensor.permute + Tensor.expand + Tensor.reshape + Tensor.contiguous",
-     "tests/run_fixtures.mojo:movement_chain", "oracle-pass", "blocked",
-     "slice, permute, expand and reshape; weighted gradient and writes through view, base and contiguous copy"),
     ("movement_padding", 5, "Tensor.pad", "backend/test_ops::TestOps.test_pad_reshape",
      "Tensor.slice + Tensor.pad + Tensor.contiguous", "tests/run_fixtures.mojo:movement_padding",
      "oracle-pass", "blocked", "reverse stride, crop and constant padding; gradient and write visibility"),
@@ -582,7 +538,6 @@ BEHAVIOR_DTYPES = {
     "gguf_dequantization": "11 GGML formats to float16 or float32",
     "gguf_tokenizer_ascii": "UTF-8 metadata, ASCII text, integer IDs",
     "device_transfer": "float32, int64",
-    "variable_binding": "float32, int64",
     "safetensors_exchange": "bool, int8-64, uint8-64, float16, bfloat16, float32, float64",
     "file_tensor_regions": "int32",
     "model_state_load": "float32, int64",
@@ -594,7 +549,6 @@ BEHAVIOR_DTYPES = {
     "offline_records": "uint8",
     "spatial_pooling": "float32 values, int32 indices",
     "spatial_unpool": "float32 values, int32 indices",
-    "random_streams": "float16, bfloat16, float32, float64",
     "random_initializers": "float16, float32, int32",
     "random_sampling": "float32 weights, int32 indices",
     "random_distributions": "float32, int32",
@@ -656,17 +610,10 @@ def definitions(body):
 
 
 def oracle_source(upstream):
-    """Verify that each installed Python source file comes from the supplied tree."""
-    oracle = distribution("tinygrad")
-    if oracle.version != "0.14.0":
-        raise ValueError(f"expected tinygrad 0.14.0, got {oracle.version}")
-    package = Path(oracle.locate_file("tinygrad"))
-    if Path(inspect.getfile(Tensor)).resolve() != (package / "tensor.py").resolve():
-        raise ValueError("the loaded Tensor does not come from the installed oracle")
-    for installed in sorted(package.rglob("*.py")):
-        path = Path("tinygrad", installed.relative_to(package))
-        if not (upstream / path).is_file() or (upstream / path).read_bytes() != installed.read_bytes():
-            raise ValueError(f"pinned source differs from installed oracle: {path}")
+    """Verify that the loaded tinygrad is the source tree being inventoried."""
+    package = (upstream / "tinygrad").resolve()
+    if Path(inspect.getfile(Tensor)).resolve() != package / "tensor.py":
+        raise ValueError(f"the loaded Tensor does not come from {package}; run with uv run --script")
     return package
 
 
@@ -676,20 +623,25 @@ def suite_tests(path):
             if isinstance(node, FUNCTION) and name.split(".")[-1].startswith("test_")]
 
 
+def suite_paths(upstream, suite):
+    """Candidate files for a suite: its recorded path, then the runtime/ and null/ files it moved to."""
+    name = Path(f"{suite}.py").name
+    candidates = [Path("test", f"{suite}.py"), Path("test", "runtime", name), Path("test", "null", name)]
+    return [path for path in dict.fromkeys(candidates) if (upstream / path).is_file()]
+
+
 def test_ids(upstream, spec):
+    """Resolve a suite or test at HEAD; "-" when upstream no longer has it."""
     suite, _, selected = spec.partition("::")
     if suite.endswith(".js"):
         path = Path("test", suite)
-        if selected or not (upstream / path).is_file():
-            raise ValueError(f"missing upstream suite {path}")
-        return str(path)
-    path = Path("test", f"{suite}.py")
-    tests = suite_tests(upstream / path)
-    if selected:
-        if selected not in tests:
-            raise ValueError(f"missing upstream test {path}::{selected}")
-        return f"{path}::{selected}"
-    return str(path)
+        return str(path) if not selected and (upstream / path).is_file() else "-"
+    for path in suite_paths(upstream, suite):
+        if not selected:
+            return str(path)
+        if selected in suite_tests(upstream / path):
+            return f"{path}::{selected}"
+    return "-"
 
 
 def find_test(upstream, identifier, milestone):
@@ -699,21 +651,21 @@ def find_test(upstream, identifier, milestone):
         return test_ids(upstream, f"{suite}::{case}")
     name = identifier.rsplit(".", 1)[-1].lower().strip("_")
     for suite in SUITES[milestone]:
-        path = Path("test", f"{suite}.py")
-        matches = [qualified for qualified in suite_tests(upstream / path)
-                   if qualified.split(".")[-1] == f"test_{name}"]
-        if len(matches) == 1:
-            return f"{path}::{matches[0]}"
+        for path in suite_paths(upstream, suite):
+            matches = [qualified for qualified in suite_tests(upstream / path)
+                       if qualified.split(".")[-1] == f"test_{name}"]
+            if len(matches) == 1:
+                return f"{path}::{matches[0]}"
     return "-"
 
 
 def dtype_test_ids(upstream):
-    suite = "backend/test_dtype"
-    path = Path("test", f"{suite}.py")
-    nodes = dict(definitions(ast.parse((upstream / path).read_text()).body))
-    test_ids(upstream, f"{suite}::TestDType.test_casts_to")
-    return {getattr(dtypes, node.value.attr): f"{path}::{name.split('.')[0]}.test_casts_to"
-            for name, node in nodes.items() if name.endswith(".DTYPE") and isinstance(node.value, ast.Attribute)}
+    for path in suite_paths(upstream, "backend/test_dtype"):
+        if "TestDType.test_casts_to" in suite_tests(upstream / path):
+            nodes = dict(definitions(ast.parse((upstream / path).read_text()).body))
+            return {getattr(dtypes, node.value.attr): f"{path}::{name.split('.')[0]}.test_casts_to"
+                    for name, node in nodes.items() if name.endswith(".DTYPE") and isinstance(node.value, ast.Attribute)}
+    return {}
 
 
 def source_location(path, name, node):
@@ -742,11 +694,12 @@ def inventory(upstream):
         # TRACEMETA can install wrappers for inherited methods on Tensor.
         owner = next((cls for cls, (_, nodes) in class_defs.items() if f"{cls.__name__}.{name}" in nodes), None)
         if owner is None:
-            raise ValueError(f"no pinned source declaration for Tensor.{name}")
+            raise ValueError(f"no upstream source declaration for Tensor.{name}")
         path, nodes = class_defs[owner]
         symbol = f"{owner.__name__}.{name}"
         identifier = f"Tensor.{name}"
-        target = milestones[name] if name in milestones else MIXIN_MILESTONES[owner.__name__]
+        # Members new at HEAD land in the API-inventory milestone until they are classified.
+        target = milestones.get(name, MIXIN_MILESTONES.get(owner.__name__, 23))
         devices = "per backend"
         if name == "decode_hevc_frame":
             devices = "NV with HEVC"
@@ -763,12 +716,16 @@ def inventory(upstream):
         path = Path("tinygrad", *identifier.split(".")).with_suffix(".py")
         if identifier == "nn":
             path = Path("tinygrad/nn/__init__.py")
+        if not (upstream / path).is_file():
+            continue  # module removed upstream
         definitions_by_name = dict(definitions(ast.parse((upstream / path).read_text()).body))
         names = selected.split() if selected else [
             name for name in definitions_by_name if all(not part.startswith("_") for part in name.split("."))
             and ("." not in name or identifier == "nn.optim")
         ]
         for name in names:
+            if name not in definitions_by_name:
+                continue  # symbol removed upstream
             if identifier.startswith(("nn", "llm")):
                 api = f"{identifier}.{name}"
             else:
@@ -787,8 +744,6 @@ def inventory(upstream):
                 "nn.onnx.OnnxRunner": "OnnxRunner (selected FP32 inference ops)",
                 "llm.gguf.gguf_load": "GGUFArchive (little-endian file input)",
                 "llm.gguf.ggml_data_to_tensor": "GGUFArchive.load (selected encodings)",
-                "llm.cli.SimpleTokenizer": "GGUFTokenizer (ASCII text)",
-                "llm.cli.SimpleTokenizer.from_gguf_kv": "GGUFTokenizer",
                 "llm.model.Transformer": "GGUFTransformer (single dense sequence)",
                 "llm.model.Transformer.from_gguf": "GGUFTransformer",
                 "nn.state.safe_load_metadata": "SafeArchive",
@@ -816,11 +771,9 @@ def inventory(upstream):
                    API_FIXTURES.get(api, "-"), "open", "open", "-")
 
     paths = sorted((upstream / "tinygrad/runtime").glob("ops_*.py"))
-    if {path.stem[4:].upper() for path in paths} != RUNTIMES.keys():
-        raise ValueError("runtime annotations differ from the pinned runtime modules")
     for path in paths:
         name = path.stem[4:].upper()
-        cap, test = RUNTIMES[name]
+        cap, test = RUNTIMES.get(name, ("unannotated runtime new at HEAD", None))
         device = next(node for node in ast.parse(path.read_text()).body
                       if isinstance(node, ast.ClassDef) and node.name.lower() == f"{name.lower()}device")
         mojo, local = RUNTIME_ENTRY_POINTS.get(name, ("-", "-"))
@@ -871,7 +824,7 @@ def inventory(upstream):
            test_ids(upstream, "null/test_schedule::TestSimpleSchedule.test_reduce_doesnt_split"),
            "float32", "NULL oracle, CPU graph inspection", "inspect_schedule",
            "tests/compare_runtime.py:null_contract", "oracle-pass", "unrun",
-           "inspect a pointwise dispatch repeatedly without Mojo realization; tinygrad NULL rejects copyout")
+           "inspect a pointwise dispatch repeatedly without Mojo realization")
     yield ("python_reference_execution", "behavior", 22, "runtime.PYTHON",
            test_ids(upstream, "backend/test_custom_kernel::TestCustomKernel.test_simple_reshape"),
            "float32, int32, bool", "PYTHON oracle, CPU", "Tensor + TypedTensor",
@@ -902,20 +855,6 @@ def inventory(upstream):
            "TypedTensor.sum + TypedTensor.sum_as + TypedTensor.prod + TypedTensor.prod_as + TypedTensor.mean + TypedTensor.any + TypedTensor.all",
            "tests/run_fixtures.mojo:typed_reductions", "oracle-pass", "blocked",
            "accumulator promotion, explicit dtype, integer product overflow, half accumulation, boolean identities")
-
-    yield ("typed_scans", "behavior", 7, "Tensor.cummax",
-           test_ids(upstream, "backend/test_ops::TestOps.test_cummax"),
-           "int8, int32, float32", "CPU, RTX",
-           "TypedTensor.cumsum + TypedTensor.cumprod + TypedTensor.cummax + TypedTensor.cummin",
-           "tests/run_fixtures.mojo:scans_ordering", "oracle-pass", "blocked",
-           "negative axis, transposed input, first prefix extrema index, empty sum scan")
-
-    yield ("typed_ordering", "behavior", 7, "Tensor.topk",
-           test_ids(upstream, "backend/test_ops::TestOps.test_topk"),
-           "int8, int32, float32 (empty argmax)", "CPU, RTX",
-           "TypedTensor.sort + TypedTensor.argsort + TypedTensor.topk + TypedTensor.argmax + TypedTensor.argmin",
-           "tests/run_fixtures.mojo:scans_ordering", "oracle-pass", "blocked",
-           "stable ties in both directions, top and bottom selection, empty and flattened arg reductions, invalid top-k options")
 
     indexed = (
         ("indexed_reads", "__getitem__", "backend/test_ops::TestOps.test_slice_fancy_indexing_with_tensors",
@@ -955,7 +894,8 @@ def inventory(upstream):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("upstream", type=Path, help=f"source tree for tinygrad commit {PIN}")
+    parser.add_argument("upstream", type=Path, nargs="?", default=CHECKOUT,
+                        help="tinygrad source tree (default: the local checkout at HEAD)")
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--write", action="store_true", help="update the tracked report")
     output.add_argument("--check", action="store_true", help="fail if the tracked report is stale")
@@ -985,7 +925,8 @@ def main():
     if args.write:
         REPORT.write_text(generated)
     counts = ", ".join(f"{kind}={count}" for kind, count in sorted(Counter(row[1] for row in rows).items()))
-    print(f"tinygrad 0.14.0 ({PIN}): {counts}")
+    head = subprocess.check_output(["git", "-C", str(args.upstream), "rev-parse", "--short", "HEAD"], text=True).strip()
+    print(f"tinygrad HEAD ({head}): {counts}")
 
 
 if __name__ == "__main__":

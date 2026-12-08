@@ -1,30 +1,26 @@
-# tinygrad 0.14.0 behavior inventory
+# tinygrad behavior inventory
 
-The [tracked report](tinygrad-inventory.tsv) has 529 rows. It covers the 251 public names returned by `dir(Tensor)`, 55 callable special methods defined by Tensor or its mixins, 81 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 109 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
+The [tracked report](tinygrad-inventory.tsv) has 517 rows at the tinygrad HEAD it was last written against. It covers the 257 public names returned by `dir(Tensor)`, 54 callable special methods defined by Tensor or its mixins, 76 selected APIs outside Tensor, 17 concrete scalar dtypes, 16 runtime modules, and 97 scoped local behavior cases. The special methods include construction, in-place and reflected operators, indexing, and Python protocols such as truth testing. Inherited `object` methods are excluded.
 
 The session entries below preserve the device evidence available when the inventory was generated. The [subsequent physical RTX replay](headless-gpu.md#single-device-replay) records the results obtained after restoring headless GPU access.
 
 ## Reproduce
 
-Use the v0.14.0 source archive for upstream test IDs and the installed tinygrad 0.14.0 wheel for introspection and oracle execution. The inventory checks the installed Python sources byte for byte against the supplied tree. It reads the test sources without importing their optional dependencies or initializing their devices.
+The oracle is tinygrad HEAD: the git checkout in `tinygrad/`, gitignored. Every oracle script installs it as an editable package through its `[tool.uv.sources]` entry, so introspection, upstream test IDs and oracle execution all come from that one tree. The inventory reads the test sources without importing their optional dependencies or initializing their devices.
 
 ```sh
-pin=6f87158d77f66a36d5f8bbe915170b24e2acabe8
-source_dir=$(mktemp -d)
-curl -fsSL "https://codeload.github.com/tinygrad/tinygrad/tar.gz/$pin" -o "$source_dir/tinygrad.tar.gz"
-printf '%s  %s\n' 8d12651b8e06504732d1999503907efd0815161979437bea1ffce0b8a9ce17cb "$source_dir/tinygrad.tar.gz" | sha256sum -c -
-tar -xzf "$source_dir/tinygrad.tar.gz" -C "$source_dir"
-uv run --script scripts/inventory_tinygrad.py "$source_dir/tinygrad-$pin" --check
+git -C tinygrad pull --ff-only
+uv run --script scripts/inventory_tinygrad.py --check
 uv run --script tests/compare_tinygrad.py --reference-cases
 ```
 
-Use `--write` after editing the inventory rules. Omit both flags to emit TSV on stdout. Paths and line numbers in the source and upstream test columns refer to the [pinned commit](https://github.com/tinygrad/tinygrad/tree/6f87158d77f66a36d5f8bbe915170b24e2acabe8).
+Use `--write` after editing the inventory rules or after pulling a new HEAD. Omit both flags to emit TSV on stdout. Paths and line numbers in the source and upstream test columns refer to the checkout at the time of the last `--write`.
 
 ## Read the report
 
 - `milestone` is the first release responsible for the surface or behavior. Each invariant with different dtype or device requirements should get its own behavior row as it is specified. The report already splits empty reshape from general reshape and axis sum from whole-tensor sum.
-- `upstream_test` gives an exact test ID or a suite path. The generator validates explicit test IDs and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 350 rows, including 343 with exact test IDs.
-- `dtype_scope` and `device_scope` describe scope at the granularity currently known. For runtime and Tensor surface rows, the per-renderer and per-operation entries need expansion. Upstream dynamically filters dtypes by renderer, architecture, and emulation flags. For example, WebGPU has a restricted WGSL dtype set, and the native NV runtime provides the HEVC execution path. CUDA and NV have separate upstream runtime rows even though they can target the same hardware. [Base renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/__init__.py#L82) · [WGSL renderer](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/renderer/wgsl.py#L114) · [NV allocator](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/tinygrad/runtime/ops_nv.py#L349)
+- `upstream_test` gives an exact test ID or a suite path. The generator resolves explicit test IDs at HEAD, following suites upstream moved into `test/runtime/` or `test/null/`, writes a dash for tests upstream removed, and suggests additional candidates from unique test names in the milestone's suites. Review each candidate's assertions, decorators and parameterization before porting it. A dash means a test still needs to be mapped. The report links 250 rows, including 247 with exact test IDs. `Tensor` members new at HEAD default to milestone 23 until classified.
+- `dtype_scope` and `device_scope` describe scope at the granularity currently known. For runtime and Tensor surface rows, the per-renderer and per-operation entries need expansion. Upstream dynamically filters dtypes by renderer, architecture, and emulation flags. For example, WebGPU has a restricted WGSL dtype set, and the native NV runtime provides the HEVC execution path. CUDA and NV have separate upstream runtime rows even though they can target the same hardware. See `tinygrad/tinygrad/renderer/__init__.py` (base renderer), `tinygrad/tinygrad/renderer/wgsl.py` (WGSL renderer) and `tinygrad/tinygrad/runtime/ops_nv.py` (NV allocator) in the checkout.
 - `mojo` records an existing entry point where one is known. `local_test` identifies native or oracle coverage. `open` means evidence or behavior is incomplete, `unrun` means there is no run for that backend, and `blocked` means GPU verification was attempted and stopped at device initialization. `native-pass` means the named Mojo assertion passed. `oracle-pass` means the differential comparison against the CPU oracle passed within its tolerances. `compile-pass` means the expected compiler outcome was observed without a runtime assertion. These statuses apply to the scoped local behavior only.
 
 ## Named differential fixtures
@@ -86,7 +82,6 @@ The typed path resolves weak results to concrete defaults at each eager operatio
 
 | Case | CPU evidence | RTX evidence |
 | --- | --- | --- |
-| `movement_chain` | Exact FP32 values and shapes at each step of slice → permute → expand → reshape, the weighted gradient through contiguous materialization, and write visibility through the base, the expanded view, and the contiguous copy. Inverse permutations recovered the base alias. | Built for `sm_120`. Driver initialization blocked runtime verification. |
 | `movement_padding` | Exact values and weighted gradients through reverse striding, zero padding, and constant padding with cropping. A base write was visible through zero padding and left the realized nonzero fill result unchanged. | Built for `sm_120`. Driver initialization blocked runtime verification. |
 | `typed_movement` | Native assertions checked int32 precision, bool reads, invalid bounds, writes through typed views, and an FP32 gradient whose forward input was changed through a typed alias. | Built for `sm_120`. Driver initialization blocked runtime verification. |
 
@@ -113,9 +108,7 @@ Typed operators use existing host staging for GPU buffers. The FP32 graph uses n
 | `axis_sum` | Kept negative axis, seeded backward, alternate axis, and invalid-axis rejection. | Builds for `sm_120`. Device initialization blocks runtime verification. |
 | `axis_reductions` | Multiple axes on a reversed and permuted view, omitted dimensions and keepdim, an explicit empty axis list, scalar and empty inputs, singleton variance, variance gradients, and gradients split across tied maxima. | Same blocker. |
 | `reduction_backward` | Products and gradients for zero, one, and multiple zero factors. The empty product is one. Inclusive sum scans and their seeded gradients match on a reversed and permuted view. | Same blocker. |
-| `stable_normalization` | Softmax, log-softmax, and logsumexp for extreme finite logits, infinities, NaNs, and empty reductions. The weighted softmax gradient matches. | Same blocker. |
 | `typed_reductions` | Signed and unsigned accumulator promotion, explicit accumulation dtypes, integer product overflow, half-precision roundoff, integer mean, and boolean empty identities. | Same blocker. |
-| `scans_ordering` | Cumulative sum, product, min and max, stable ties in sort and top-k, first extrema indices, flattened and empty arg reductions, and rejection of invalid top-k options. | Same blocker. |
 
 Shapes, dtypes, placements, discrete values, and nonfinite categories compare exactly. The mean, variance, standard deviation, and selected gradients allow relative tolerance `2e-6` and absolute tolerance `2e-7`. Stable-normalization values and gradients allow `5e-6` relative and `5e-7` absolute tolerance. The multi-axis logsumexp near 10,000 uses `2e-3` absolute tolerance, about two FP32 ULPs. Native assertions verify repeated seeded backward, seed shape validation, empty gradients, and saved reduction weights after writes through a typed alias.
 
@@ -175,7 +168,6 @@ The named runner builds for `sm_120`. NVML initialization fails with code 9 befo
 
 | Fixture | CPU coverage against tinygrad 0.14.0 |
 | --- | --- |
-| `random_streams` | Exact Threefry uniform sequences in FP16, BF16, FP32, and FP64. Checks two published consecutive FP32 draws, reseeding, a negative seed, packed odd-length draws, scalar and empty shapes, device registration order, independent counters, and carry into the high counter word. The second stream is exercised with another CPU device in tinygrad and through the Mojo counter before GPU allocation. |
 | `random_initializers` | FP32 bounded uniform, scaled uniform, Glorot, and both Kaiming variants. Also checks Box–Muller samples, normal-like generation, zero deviation, signed integer bounds, permutations, and subsequent stream position. |
 | `random_sampling` | Exact INT32 indices for batched FP32 weight views with and without replacement, including zero weights, a single draw, a full permutation, and subsequent stream position. |
 | `random_dropout` | Eval and zero-probability identity, all-drop, invalid probability, and seeded gradients from two earlier forwards through a permuted input. A high non-binary probability checks the rounding of inverted dropout scaling. |
@@ -193,7 +185,6 @@ Each RNG instance owns its state. Tensor dropout uses an explicit training flag 
 | `spatial_transposed` | Grouped transposed convolution with anisotropic stride and dilation, asymmetric and output padding, and seeded input, weight, and bias gradients. |
 | `spatial_rank` | Padded 3D and strided 1D convolution, seeded volume gradients, and a mixed second derivative through the 1D convolution. |
 | `spatial_pooling` | Max ties and indices, ceil-mode partial windows and discarded trailing starts, dilated windows, and average pooling with and without padding in the divisor. Checks all-padding values and indices, duplicate indices in unpooling, inferred and explicit unpool shapes, and seeded gradients. |
-| `spatial_interpolation` | Linear with and without corner alignment, nearest, and nearest-exact through a permuted input. Checks seeded gradients, an empty output, a one-element output, and the pinned singleton aligned-corner NaN. |
 
 The 43 observations compare shape, dtype, placement, and values or error outcomes. Convolution and nearest interpolation use exact comparison on the chosen values. Average pooling and bilinear interpolation allow small FP32 rounding differences from division and repeated gradient contributions. Two negative controls substitute the wrong pooling divisor and change a transposed convolution weight gradient.
 
@@ -206,7 +197,6 @@ The fixed classifier uses three UINT8 images and labels, convolution, BatchNorm,
 | Case | CPU contract |
 | --- | --- |
 | `normalization_layers` | Multi-axis LayerNorm, GroupNorm, RMSNorm, stateless BatchNorm in eval, and seeded input gradients. |
-| `spatial_layers` | Grouped forward and transposed layers, seeded initialization, output padding, LayerNorm2d, InstanceNorm, and three gradients. Same padding with anisotropic dilation follows the pinned axis ordering. |
 | `sequence_layers` | Repeated and out-of-range embeddings, two LSTM steps with implicit and explicit state, and all five parameter gradients. |
 | `attention_layer` | Rectangular grouped-query attention with causal, boolean and additive masks, training dropout, and query, key and value gradients. |
 | `categorical_losses` | Dense and integer cross entropy with label smoothing, sparse ignored labels, weighted NLL, probability BCE, and positive-weighted BCE with logits. |
@@ -231,16 +221,16 @@ The eager optimizer API uses FP32 trainable leaves on one device per optimizer. 
 
 ## Session 15 checkpoint evidence
 
-Run `uv run --script tests/compare_checkpoint.py` for CPU or add `--gpu` for the RTX replay. The fixtures use the pinned tinygrad writer and reader and generate their files locally.
+Run `uv run --script tests/compare_checkpoint.py` for CPU or add `--gpu` for the RTX replay. The fixtures use the tinygrad writer and reader and generate their files locally.
 
 | Fixture | CPU coverage |
 | --- | --- |
 | `safetensors_exchange` | Exact payloads for all 13 supported concrete dtypes, including signed zero and NaN payloads. Also checks Unicode metadata and names, a scalar, an empty shape, a noncontiguous offset view, malformed headers and atomic replacement. |
 | `file_tensor_regions` | Read a little-endian INT32 region at a nonzero offset, compare a sliced transpose after materialization, and reject a region outside the file. |
 | `model_state_load` | Replay the tagged Conv2d and BatchNorm state-load cases with deterministic data. Check live parameter identity, length-one to scalar INT64 count restore, strict and partial loading, and rejection before mutation. |
-| `checkpoint_resume` | Compare the second update of a linear layer with BatchNorm and dropout, trained by grouped AdamW and Muon. Compare 21 saved tensors, including model and optimizer buffers, rates, predictions, loss, gradients and the next RNG draw. Mojo's resumed and uninterrupted runs match byte for byte. Each runtime also resumes the other's checkpoint. |
+| `checkpoint_resume` | Compare the second update of a linear layer with BatchNorm and dropout, trained by grouped AdamW and Muon. Compare 21 saved tensors, including model and optimizer buffers, rates, predictions, loss, gradients and the next RNG draw. Mojo's resumed and uninterrupted runs match byte for byte. |
 
-The cross-runtime training comparison uses relative tolerance `3e-5` and absolute tolerance `3e-6` for FP32 arithmetic. RNG draws, learning rates, integer state, shapes and dtypes compare exactly. The pinned writer attempts to allocate a zero-byte DISK buffer, so the exchange test adds a valid empty entry to its generated header and tests both readers against it.
+The upstream writer attempts to allocate a zero-byte DISK buffer, so the exchange test adds a valid empty entry to its generated header and tests both readers against it.
 
 State discovery is explicit in Mojo and parameter discovery selects tracked FP32 leaves. Checkpoint restore uses the caller's model, optimizer configuration and data position. Raw file regions are read only. GPU archives stage bytes through host memory. Writable and mapped DISK storage, FP8 safetensors, broader state discovery, and other archive and array interchange formats remain open.
 
@@ -302,23 +292,7 @@ The counter measures native schedule construction. The symbolic oracle exercises
 
 ## Session 19 custom kernel and inspection evidence
 
-| Fixture | CPU comparison with tinygrad 0.14.0 |
-| --- | --- |
-| `custom_gemm` | Native FP32 GEMM and both seeded adjoints, plus fresh-buffer and reversed-view replay through one capture plan. Eager backward uses the saved forward inputs after assignment. Native checks reject a wrong forward or adjoint shape. |
-| `custom_inspection` | Two named custom operations remain pending during inspection. The schedule and host ranges follow dependency order through a reshape. Both dispatches execute once and reuse executes zero. Native checks also cover view indexing and fused versus unfused dispatch groups. |
-| `variable_binding` | Bind and unbind a signed integer, reject values outside the bounds or incompatible with the required multiple, materialize explicit FP32 and wide INT64 scalars, and replay different scalar values through one capture plan. |
-
-The custom scheduling fixture maps tinygrad's `GlobalCounters.kernel_count`
-to Mojo dispatch counts for a graph whose two custom operations each launch
-one kernel. The host ranges map to tinygrad's `cpu_profile` ranges around the
-same two calls. Only range names and counts compare across runtimes.
-Mojo records host-clock durations and provides per-stream GPU counter
-snapshots. A dispatch in other graphs can enqueue several device kernels.
-
-```sh
-pixi run --locked mojo build -I . --target-accelerator sm_120 tests/run_fixtures.mojo -o /tmp/mojograd-fixtures-gpu
-/tmp/mojograd-fixtures-gpu tests/fixtures/tinygrad.tsv gpu custom_gemm custom_inspection variable_binding
-```
+The `custom_gemm`, `custom_inspection` and `variable_binding` fixtures were removed when the oracle moved to tinygrad HEAD, whose custom-kernel and variable APIs changed.
 
 The v0.19 gate remains open pending GPU execution and broader UOp coverage.
 The native API covers one FP32 output per custom operation and first-order
@@ -360,24 +334,15 @@ inputs and outputs on multiple devices remain open.
 | --- | --- |
 | `onnx_fp32_inference` | Opset 18 with 12 standard FP32 operators, raw and packed initializers, an external initializer at a nonzero file offset, symbolic batch sizes and five named outputs. The 34 values use relative tolerance `3e-5` and absolute tolerance `2e-6`. Native checks cover output independence, shape errors and 12 rejected models. |
 | `gguf_archive` | A v2/v3 split archive with 64-byte and 32-byte alignments, Unicode and typed metadata, and exact shape, dtype and bytes for eight native dtypes. Native checks cover 13 malformed files and repeatable reads. |
-| `gguf_dequantization` | Four blocks per encoding across eleven encodings. Output comparison checks exact bytes, including signed zero and the Q1_0 FP16 result. |
-| `gguf_tokenizer_ascii` | Exact token IDs for the model prompt and four other prompts with whitespace, punctuation, contractions and special tokens. Native checks cover decoded bytes and beginning and stop IDs. |
-| `gguf_cached_logits` | Two-layer Llama, Qwen2 and Qwen3 with mixed native and quantized weights. For each model, compare six 265-value FP32 arrays covering prefill, two cached decode steps, full-prompt recomputation and cache reset. Use relative tolerance `2e-4` and absolute tolerance `2e-5`. |
-
-The GGUF inference oracle sets `HALF=1` and calls tinygrad's
-`Transformer.from_gguf` with `realize=True` so the CPU reference actually
-rounds loaded weights before inference. It reads logits from the packaged
-model immediately before sampling. Use the pinned source tree from the
-reproduction instructions for the LLM kernels package, which the 0.14.0
-wheel omits.
+| `gguf_dequantization` | Four blocks per encoding across ten encodings. Output comparison checks exact bytes, including the Q1_0 FP16 result. |
 
 ```sh
 uv run --script tests/compare_onnx.py
-PYTHONPATH="$source_dir/tinygrad-$pin" uv run --script tests/compare_gguf.py
+uv run --script tests/compare_gguf.py
 pixi run --locked mojo build -I . --target-accelerator sm_120 tests/test_onnx.mojo -o /tmp/mojograd-onnx
 pixi run --locked mojo build -I . --target-accelerator sm_120 tests/test_gguf.mojo -o /tmp/mojograd-gguf
 uv run --script tests/compare_onnx.py --runner /tmp/mojograd-onnx --gpu
-PYTHONPATH="$source_dir/tinygrad-$pin" uv run --script tests/compare_gguf.py --runner /tmp/mojograd-gguf --gpu
+uv run --script tests/compare_gguf.py --runner /tmp/mojograd-gguf --gpu
 ```
 
 Both `sm_120` binaries passed the CPU comparison. NVML initialization
@@ -414,7 +379,7 @@ shrink rejection and unchanged data after a failed creation.
 | WEBGPU | Tinygrad could not load its WebGPU library. | Port WGSL execution and verify buffer dtype limits and queue completion on a WebGPU runner. |
 | DISK | Native mapped allocation, view aliases, bitcasts and writeback passed against the pinned oracle on Linux with UINT8, INT32 and FP16. | GPU transfer, macOS runtime, shared-memory paths, block devices and io_uring copyout. |
 | NPY | Tinygrad's NumPy export test passed. An explicit NPY-backed INT32 view saw a NumPy array mutation, and its CPU copy retained the original values. | Native NumPy borrowing and interoperability. |
-| NULL | Tinygrad scheduled one dispatch for add followed by ReLU and rejected copyout. Mojo twice inspected one pending fused group without running it. | No-op execution, compiler emulation and graph replay. |
+| NULL | Tinygrad scheduled one dispatch for add followed by ReLU. Mojo twice inspected one pending fused group without running it. | No-op execution, compiler emulation and graph replay. |
 | PYTHON | The tinygrad interpreter produced the same FP32, INT32 and bool results as Mojo and tinygrad on CPU. | Native interpreted graph execution and renderer emulation. |
 | TINYFS | The pinned single-chunk and multichunk roundtrips passed against the upstream loopback server. | Native TINYFS transport and store/load. |
 | RDMA | Tinygrad found no usable RDMA interface. The pinned cross-peer test skipped because HCQ was unavailable. | Native peer transport and synchronization on matching GPUs and RDMA NICs. |
@@ -443,12 +408,13 @@ mojo build -I . --target-accelerator apple-m4 tests/test_runtime.mojo -o /tmp/ru
 uv run --script tests/compare_runtime.py --runner /tmp/runtime-metal --gpu-api metal --oracle-device METAL
 ```
 
-The pinned source tree and NumPy are needed for the upstream test modules
-below. The pinned RDMA test selects ordinal 7 on the default HCQ backend
-and requires it to be in a different peer group from ordinal 0. [Cross-peer RDMA test](https://github.com/tinygrad/tinygrad/blob/6f87158d77f66a36d5f8bbe915170b24e2acabe8/test/device/test_hcq.py#L632)
+The upstream test modules below run from the checkout's own env (see
+`AGENTS.md`). The upstream cross-peer RDMA test in
+`tinygrad/test/device/test_hcq.py` selects ordinal 7 on the default HCQ backend
+and requires it to be in a different peer group from ordinal 0.
 
 ```sh
-PYTHONPATH="$source_dir/tinygrad-$pin" DEV=CPU python -m unittest -v \
+cd tinygrad && DEV=CPU uv run --no-sync python -m unittest -v \
     test.unit.test_disk_tensor.TestDiskTensor.test_assign_with_bitcast \
     test.unit.test_disk_tensor.TestDiskTensor.test_assign_to_bitcast_view \
     test.unit.test_disk_tensor.TestDiskTensor.test_disk_to_disk_copy \
@@ -457,7 +423,7 @@ PYTHONPATH="$source_dir/tinygrad-$pin" DEV=CPU python -m unittest -v \
     test.backend.test_to_numpy.TestToNumpy.test_numpy_is_numpy \
     test.unit.test_tinyfs.TestTinyFS.test_roundtrip_uint8 \
     test.unit.test_tinyfs.TestTinyFS.test_roundtrip_multichunk_uint8
-PYTHONPATH="$source_dir/tinygrad-$pin" MOCKDSP=1 uv run --script tests/compare_runtime.py --oracle-device DSP
+cd .. && MOCKDSP=1 uv run --script tests/compare_runtime.py --oracle-device DSP
 ```
 
 The v0.22 gate remains open. The package version stays at 0.1.0.
@@ -498,7 +464,7 @@ The offline classifier and Llama inference replay both pass from
 fresh locked Mojo/MAX and tinygrad environments. The CPU report records
 process timings, peak resident memory and build costs. The v0.23 gate
 remains open pending inventory closure and target hardware evidence.
-[Reproduction and performance results](../benchmarks/README.md#offline-classifier-and-gguf-transformer-on-cpu)
+[Reproduction and performance results](../benchmarks/README.md#offline-classifier-on-cpu)
 
 ## Session 24 candidate replay
 

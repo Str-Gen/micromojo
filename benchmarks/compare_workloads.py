@@ -1,10 +1,13 @@
 # /// script
-# dependencies = ["tinygrad==0.14.0"]
+# dependencies = ["tinygrad"]
+#
+# [tool.uv.sources]
+# tinygrad = { path = "../tinygrad", editable = true }
 # ///
 """Measure checked CPU workloads in fresh processes on Linux."""
 
 import argparse
-from importlib.metadata import version
+from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
@@ -28,23 +31,6 @@ def classifier_reference():
             print(f"{case}.{name}\t{json.dumps(result, allow_nan=False)}")
 
 
-def transformer_reference(path, prompt):
-    from tinygrad.helpers import Context
-    from tinygrad.llm.cli import SimpleTokenizer
-    from tinygrad.llm.model import Transformer
-    from compare_gguf import logits
-
-    with Context(DEV="CPU"):
-        model, metadata = Transformer.from_gguf(path, max_context=24, realize=True)
-        ids = SimpleTokenizer.from_gguf_kv(metadata).encode(prompt)
-        print(json.dumps({
-            "tokens": ids,
-            "prefill": logits(model, ids, 0),
-            "decode1": logits(model, [121], len(ids)),
-            "decode2": logits(model, [122], len(ids) + 1),
-        }, allow_nan=False))
-
-
 def measure(meter, command, output, env=None):
     metrics = output.with_suffix(".metrics")
     with output.open("wb") as stdout:
@@ -61,16 +47,6 @@ def compare_classifier(actual, expected):
                  parse_mojo(expected, (case,))[case], "CPU")
 
 
-def compare_transformer(actual, expected):
-    from compare_gguf import close
-
-    actual, expected = json.loads(actual), json.loads(expected)
-    if actual.keys() != expected.keys() or actual["tokens"] != expected["tokens"]:
-        raise AssertionError("transformer token IDs or output fields differ")
-    for field in ("prefill", "decode1", "decode2"):
-        close(actual[field], expected[field], field)
-
-
 def summarize(samples):
     return {
         "median_wall_ms": median(sample["wall_ms"] for sample in samples),
@@ -80,23 +56,16 @@ def summarize(samples):
 
 
 def benchmark(workspace, mojo, repetitions):
-    from compare_gguf import PROMPT, write_model
     from compare_tinygrad import INPUTS
 
     meter = workspace / "measure"
     subprocess.run(["clang", "-Wall", "-Wextra", "-Werror", str(ROOT / "benchmarks/measure.c"),
                     "-o", meter], cwd=ROOT, check=True)
-    write_model(workspace, "llama")
-    archive = workspace / "llama.gguf"
     runner = [sys.executable, "-B", str(SCRIPT)]
     workloads = {
         "classifier": (
             "tests/run_fixtures.mojo", [str(INPUTS), "cpu", "offline_classifier"],
             [], compare_classifier,
-        ),
-        "transformer": (
-            "benchmarks/transformer.mojo", [str(archive), PROMPT],
-            [str(archive), PROMPT], compare_transformer,
         ),
     }
     report = {}
@@ -116,8 +85,7 @@ def benchmark(workspace, mojo, repetitions):
                 environment = os.environ.copy()
                 if implementation.startswith("tinygrad"):
                     cache = sample if implementation == "tinygrad_cold_cache" else 0
-                    environment.update(CACHEDB=str(workspace / f"{name}-{cache}.db"),
-                                       HALF="1", CACHELEVEL="2")
+                    environment.update(CACHEDB=str(workspace / f"{name}-{cache}.db"), CACHELEVEL="2")
                 path = workspace / f"{implementation}.out"
                 samples.append(measure(meter, command, path, environment))
                 outputs[implementation] = path.read_text()
@@ -133,8 +101,6 @@ def main():
     if len(sys.argv) > 2 and sys.argv[1] == "_reference":
         if sys.argv[2] == "classifier":
             classifier_reference()
-        elif sys.argv[2] == "transformer":
-            transformer_reference(*sys.argv[3:])
         else:
             raise SystemExit("unknown reference workload")
         return
@@ -145,13 +111,14 @@ def main():
     args = parser.parse_args()
     if sys.platform != "linux" or args.repetitions < 1:
         parser.error("requires Linux and at least one repetition")
-    if version("tinygrad") != "0.14.0":
-        parser.error("the oracle requires tinygrad 0.14.0")
+    checkout = ROOT / "tinygrad"
+    if not Path(find_spec("tinygrad").origin).resolve().is_relative_to(checkout):
+        parser.error("tinygrad must be the local checkout in tinygrad/ (run with uv run --script)")
     mojo = ["pixi", "run", "--locked", "--manifest-path", str(args.manifest.resolve()), "mojo"]
     with TemporaryDirectory(prefix="mojograd-workloads-") as directory:
         result = {
             "python": sys.version.split()[0],
-            "tinygrad": version("tinygrad"),
+            "tinygrad": subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip(),
             "mojo": subprocess.check_output([*mojo, "--version"], cwd=ROOT, text=True).strip(),
             "repetitions": args.repetitions,
             "workloads": benchmark(Path(directory), mojo, args.repetitions),

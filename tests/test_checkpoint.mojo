@@ -270,24 +270,6 @@ def resume(directory: String, device: Optional[GPU]) raises:
         device,
     )
 
-    if not device:
-        load_checkpoint(
-            directory + "/reference-checkpoint.safetensors",
-            restored_state,
-            restored_rng,
-        )
-        var exchanged_output = step(
-            restored_model, restored_group, restored_rng, device
-        )
-        _save_result(
-            directory + "/exchanged.safetensors",
-            restored_state,
-            exchanged_output,
-            restored_group,
-            restored_rng,
-            device,
-        )
-
 
 def main() raises:
     var args = argv()

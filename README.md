@@ -518,10 +518,10 @@ pixi run test-gpu
 uv run --script tests/compare_tinygrad.py --gpu
 ```
 
-The differential runner compares shared fixtures against tinygrad 0.14.0 on CPU. It checks the layer loss and gradients and the Muon and AdamW training checkpoints and final parameters on each requested Mojo backend. The CPU replay also covers SGD, storage views, movement and aliasing, and the concrete dtype matrix. It also checks pointwise values, axis reductions, scans, ordering, indexed reads and writes, FP32 gradients through broadcasting and movement, vector and batched products, einsum, QR and SVD invariants, seeded sampling and initialization, and dropout in train and eval modes. The offline classifier fixture compares two updates and an eval pass against tinygrad. Negative controls cover axis, tie order, dtype, gradients, signed zero, infinity, NaN, RNG advancement, distribution bias, and running normalization variance. Omit `--gpu` for a CPU-only comparison. The inventory documents fixture inputs, tolerances, and open cases. [Behavior inventory](docs/tinygrad-inventory.md)
+The differential runner compares shared fixtures against tinygrad HEAD (the local checkout in `tinygrad/`) on CPU. It checks the layer loss and gradients and the Muon and AdamW training checkpoints and final parameters on each requested Mojo backend. The CPU replay also covers SGD, storage views, movement and aliasing, and the concrete dtype matrix. It also checks pointwise values, axis reductions, scans, ordering, indexed reads and writes, FP32 gradients through broadcasting and movement, vector and batched products, einsum, QR and SVD invariants, seeded sampling and initialization, and dropout in train and eval modes. The offline classifier fixture compares two updates and an eval pass against tinygrad. Negative controls cover axis, tie order, dtype, gradients, signed zero, infinity, NaN, RNG advancement, distribution bias, and running normalization variance. Omit `--gpu` for a CPU-only comparison. The inventory documents fixture inputs, tolerances, and open cases. [Behavior inventory](docs/tinygrad-inventory.md)
 
 Headless Codex sessions can run these GPU tasks on an NVIDIA device. [Setup and verification](docs/headless-gpu.md)
 
 ## Roadmap
 
-The release milestones and acceptance tests for tinygrad 0.14.0 parity are in the [v0.25 roadmap](ROADMAP.md).
+The release milestones and acceptance tests for tinygrad parity are in the [v0.25 roadmap](ROADMAP.md).

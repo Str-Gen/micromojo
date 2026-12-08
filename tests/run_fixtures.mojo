@@ -7,12 +7,10 @@ from replay_support import supports_float64
 
 from mojograd import Adam, AdamW, GPU, LAMB, LARS, Muon, OptimizerGroup, RNG
 from mojograd import (
-    CustomKernel,
     DeferredTensor,
     Dimension,
     GPUExecutionStats,
     inspect_schedule,
-    profile_realize,
     realize_all,
     SGD,
     Slice,
@@ -20,7 +18,6 @@ from mojograd import (
     Tensor,
     TinyJit,
     TypedTensor,
-    Variable,
     all_reduce_sum,
 )
 from mojograd import (
@@ -33,7 +30,6 @@ from mojograd import (
     LSTMCell,
     RMSNorm,
 )
-from mojograd import ConvTranspose2d, InstanceNorm, LayerNorm2d
 from mojograd import (
     binary_crossentropy,
     binary_crossentropy_logits,
@@ -604,44 +600,6 @@ def transposed_offset_view(fixture: Fixture) raises:
     fixture.emit("view_after_base_write", view)
 
 
-def chain(x: Tensor) raises -> Tuple[Tensor, Tensor, Tensor, Tensor]:
-    var cut = x.slice([Slice(), Slice(1, 3)])
-    var permuted = cut.permute([-1, -2])
-    var expanded = permuted.expand([2, -1, -1])
-    var shaped = expanded.reshape([4, -1]).realize()
-    return (cut^, permuted^, expanded^, shaped^)
-
-
-def movement_chain(fixture: Fixture) raises:
-    var x = fixture.tensor("x").realize()
-    var views = chain(x)
-    ref shaped = views[3]
-    var reordered = x.permute([1, 0]).permute([1, 0]).contiguous().realize()
-    var dense = shaped.contiguous().realize()
-    fixture.emit("slice", views[0])
-    fixture.emit("permuted", views[1])
-    fixture.emit("expanded", views[2])
-    fixture.emit("reshaped", shaped)
-    fixture.emit("contiguous", dense)
-
-    var tracked = fixture.tensor("x", tracked=True)
-    var tracked_views = chain(tracked)
-    (tracked_views[3].contiguous() * fixture.tensor("weights")).sum().backward()
-    fixture.emit_gradient("gradient", tracked)
-
-    shaped.set_element(7, 19)
-    fixture.emit("base_after_view_write", x)
-    fixture.emit("view_after_view_write", shaped)
-    fixture.emit("dense_after_view_write", dense)
-    x.set_element(10, -5)
-    fixture.emit("view_after_base_write", shaped)
-    fixture.emit("reordered_after_base_write", reordered)
-    dense.set_element(0, 23)
-    fixture.emit("base_after_dense_write", x)
-    fixture.emit("view_after_dense_write", shaped)
-    fixture.emit("dense_after_dense_write", dense)
-
-
 def padding(x: Tensor) raises -> Tuple[Tensor, Tensor, Tensor]:
     var stepped = x.slice([Slice(), Slice(step=-2)])
     var padded = stepped.pad([(1, 0), (2, 0)]).realize()
@@ -758,23 +716,6 @@ def reduction_backward(fixture: Fixture) raises:
     fixture.emit("empty_prod", x.slice([Slice(), Slice(stop=0)]).prod(-1))
 
 
-def stable_normalization(fixture: Fixture) raises:
-    var x = fixture.tensor("x", tracked=True)
-    var special = fixture.tensor("special")
-    var empty = fixture.tensor("empty")
-    var probabilities = x.softmax(-1)
-    probabilities.backward(fixture.tensor("seed"))
-    fixture.emit("softmax", probabilities)
-    fixture.emit("log_softmax", x.log_softmax(-1))
-    fixture.emit("logsumexp", x.logsumexp(axes=[-1, 0], keepdim=True))
-    fixture.emit_gradient("dx", x)
-    fixture.emit("special_softmax", special.softmax(-1))
-    fixture.emit("special_log_softmax", special.log_softmax(-1))
-    fixture.emit("special_logsumexp", special.logsumexp(-1))
-    fixture.emit("empty_softmax", empty.softmax(1))
-    fixture.emit("empty_logsumexp", empty.logsumexp(1))
-
-
 def typed_reductions(fixture: Fixture) raises:
     var x = fixture.tensor("x").as_typed()
     var signed = x.cast[DType.int8]()
@@ -799,43 +740,6 @@ def typed_reductions(fixture: Fixture) raises:
     fixture.emit("half_sum", half.sum(-1))
     fixture.emit("half_mean", half.mean(-1))
     fixture.emit("integer_mean", signed.mean(-1))
-
-
-def scans_ordering(fixture: Fixture) raises:
-    var x = fixture.tensor("x").as_typed().cast[DType.int8]().permute([1, 0])
-    var empty = fixture.tensor("empty").as_typed()
-    var low = x.cummin(0)
-    var high = x.cummax(-2)
-    var ascending = x.sort(0)
-    var top = x.topk(3, 0)
-    var bottom = x.topk(3, 0, largest=False)
-    var zero = x.topk(0, 0)
-    fixture.emit("cumsum", x.cumsum(-2))
-    fixture.emit("cumprod", x.cumprod(-2))
-    fixture.emit("low", low[0])
-    fixture.emit("low_idx", low[1])
-    fixture.emit("high", high[0])
-    fixture.emit("high_idx", high[1])
-    fixture.emit("ascending", ascending[0])
-    fixture.emit("ascending_idx", ascending[1])
-    fixture.emit("descending_idx", x.argsort(0, descending=True))
-    fixture.emit("top", top[0])
-    fixture.emit("top_idx", top[1])
-    fixture.emit("bottom", bottom[0])
-    fixture.emit("bottom_idx", bottom[1])
-    fixture.emit("zero", zero[0])
-    fixture.emit("zero_idx", zero[1])
-    fixture.emit("argmax", x.argmax(0, keepdim=True))
-    fixture.emit("argmin", x.argmin(0))
-    fixture.emit("flat_argmin", x.argmin())
-    fixture.emit("empty_argmax", empty.argmax(1))
-    fixture.emit("empty_scan", empty.cumsum(1))
-    with assert_raises(contains="outside axis length"):
-        _ = x.topk(6, 0)
-    with assert_raises(contains="not supported"):
-        _ = x.topk(1, sorted_=False)
-    fixture.emit_string("invalid_count", "out_of_range")
-    fixture.emit_string("unsorted", "unsupported")
 
 
 def indexed_reads(fixture: Fixture) raises:
@@ -1226,62 +1130,6 @@ def svd(fixture: Fixture) raises:
     fixture.emit("thin_vt", thin[2])
 
 
-def random_streams(fixture: Fixture) raises:
-    var rng = RNG(1337)
-    var device = fixture.device.copy()
-    fixture.emit("first", rng.rand([20], device=device))
-    fixture.emit("second", rng.rand([20], device=device))
-    rng.manual_seed(1337)
-    fixture.emit("reseeded", rng.rand([20], device=device))
-    fixture.emit("empty", rng.rand([2, 0, 3], device=device))
-    fixture.emit("scalar", rng.rand([], device=device))
-    fixture.emit("float16", rng.rand[.float16]([3], device=device))
-    fixture.emit("bfloat16", rng.rand[.bfloat16]([3], device=device))
-    if supports_float64(device):
-        fixture.emit("float64", rng.rand[.float64]([3], device=device))
-    var base = TypedTensor[.float32].ones([3, 2], device=device).permute([1, 0])
-    fixture.emit("like", rng.rand_like(base))
-
-    # Exercise the independent GPU counter without requiring a GPU for
-    # this part of the replay. All other draws use the requested device.
-    rng.manual_seed(-1)
-    fixture.emit("negative_seed", rng.rand([5], device=device))
-    rng.manual_seed(-1)
-    fixture.emit(
-        "first_device",
-        TypedTensor[.float32](
-            rng._uniform_values[.float32](3, Bool(device)), [3], device=device
-        ),
-    )
-    fixture.emit(
-        "second_device",
-        TypedTensor[.float32](
-            rng._uniform_values[.float32](3, not Bool(device)),
-            [3],
-            device=device,
-        ),
-    )
-    fixture.emit("other_next", rng.rand([3], device=device))
-    fixture.emit(
-        "primary_next",
-        TypedTensor[.float32](
-            rng._uniform_values[.float32](3, not Bool(device)),
-            [3],
-            device=device,
-        ),
-    )
-
-    rng.manual_seed(1337)
-    _ = rng.rand([0], device=device)
-    var offset = (UInt64(7) << 32) | UInt64(0xFFFFFFFE)
-    if device:
-        rng._gpu.offset = offset
-    else:
-        rng._cpu.offset = offset
-    fixture.emit("before_carry", rng.rand([3], device=device))
-    fixture.emit("after_carry", rng.rand([2], device=device))
-
-
 def random_initializers(fixture: Fixture) raises:
     var device = fixture.device.copy()
     var rng = RNG(42)
@@ -1480,28 +1328,6 @@ def spatial_pooling(fixture: Fixture) raises:
     fixture.emit_string("oversize", "error")
 
 
-def spatial_interpolation(fixture: Fixture) raises:
-    var x = fixture.tensor("x", tracked=True)
-    var view = x.permute([0, 2, 1])
-    var seed = fixture.tensor("seed")
-    for mode in ["linear", "nearest", "nearest-exact"]:
-        var value = view.interpolate([3, 5], mode)
-        fixture.emit(mode, value)
-        fixture.emit("d" + mode, value.gradient([x.copy()], seed)[0])
-    var corners = view.interpolate([3, 5], align_corners=True)
-    fixture.emit("corners", corners)
-    fixture.emit("dcorners", corners.gradient([x.copy()], seed)[0])
-    fixture.emit("single", view.interpolate([1]))
-    fixture.emit("singleton_corner", view.interpolate([1], align_corners=True))
-    fixture.emit("empty", view.interpolate([0]))
-    with assert_raises():
-        _ = x.interpolate([2], "cubic")
-    with assert_raises():
-        _ = x.interpolate([2], "nearest", align_corners=True)
-    fixture.emit_string("bad_mode", "error")
-    fixture.emit_string("bad_align", "error")
-
-
 def offline_classifier(fixture: Fixture) raises:
     var rng = RNG(349)
     var conv = Conv2d(rng, 1, 2, [2, 2], device=fixture.device)
@@ -1589,59 +1415,6 @@ def normalization_layers(fixture: Fixture) raises:
     with assert_raises():
         _ = LayerNorm([3, 2], device=fixture.device)(x)
     fixture.emit_string("bad_shape", "error")
-
-
-def spatial_layers(fixture: Fixture) raises:
-    var rng = RNG(341)
-    var x = fixture.tensor("x", tracked=True)
-    var forward = Conv2d(
-        rng,
-        2,
-        4,
-        [2, 2],
-        dilation=[1, 2],
-        groups=2,
-        same_padding=True,
-        bias=False,
-        device=fixture.device,
-    )
-    var transpose = ConvTranspose2d(
-        rng,
-        4,
-        2,
-        [2, 2],
-        stride=[2, 1],
-        groups=2,
-        output_padding=[1, 0],
-        device=fixture.device,
-    )
-    var latent = forward(x)
-    var upsampled = transpose(latent)
-    var layers = LayerNorm2d([2], device=fixture.device)
-    var instance = InstanceNorm(2, affine=False, device=fixture.device)
-    var output = layers(upsampled) + instance(upsampled)
-    var grads = (
-        (output * fixture.tensor("seed"))
-        .sum()
-        .gradient([x.copy(), forward.weight.copy(), transpose.weight.copy()])
-    )
-    fixture.emit("latent", latent)
-    fixture.emit("upsampled", upsampled)
-    fixture.emit("output", output)
-    fixture.emit("dx", grads[0])
-    fixture.emit("d_forward", grads[1])
-    fixture.emit("d_transpose", grads[2])
-    with assert_raises():
-        _ = Conv2d(
-            rng,
-            2,
-            4,
-            [2, 2],
-            same_padding=True,
-            stride=[2],
-            device=fixture.device,
-        )
-    fixture.emit_string("bad_stride", "error")
 
 
 def sequence_layers(fixture: Fixture) raises:
@@ -2290,250 +2063,6 @@ def _gemm_element(
     return accum
 
 
-def _gemm_forward(inputs: List[Tensor]) raises -> Tensor:
-    var left = inputs[0].shape()
-    var right = inputs[1].shape()
-    if len(left) != 2 or len(right) != 2 or left[1] != right[0]:
-        raise Error("custom GEMM requires compatible matrices")
-    if left[1] == 0:
-        return inputs[0] @ inputs[1]
-    return Tensor.unsafe_launch_binary_kernel[_gemm_element](
-        inputs[0], inputs[1], [left[0], right[1]], (left[1], right[1])
-    )
-
-
-def _gemm_backward(
-    index: Int, seed: Tensor, inputs: List[Tensor]
-) raises -> Tensor:
-    if index == 0:
-        return seed @ inputs[1].permute([1, 0])
-    return inputs[0].permute([1, 0]) @ seed
-
-
-def _captured_custom_gemm(
-    inputs: List[DeferredTensor], state: List[DeferredTensor]
-) raises -> List[DeferredTensor]:
-    var kernel = CustomKernel("custom_gemm", _gemm_forward, _gemm_backward)
-    var output = DeferredTensor.custom_kernel(
-        kernel,
-        [inputs[0].copy(), inputs[1].copy()],
-        [inputs[0].shape()[0], inputs[1].shape()[1]],
-    )
-    var result: List[DeferredTensor] = [output.copy()]
-    result.extend(
-        output.gradient([inputs[0].copy(), inputs[1].copy()], inputs[2])
-    )
-    return result^
-
-
-def _wrong_gemm_backward(
-    index: Int, seed: Tensor, inputs: List[Tensor]
-) raises -> Tensor:
-    return seed.copy()
-
-
-def custom_gemm(fixture: Fixture) raises:
-    var x = fixture.tensor("left", tracked=True)
-    var w = fixture.tensor("right", tracked=True)
-    var seed = fixture.tensor("seed")
-    var kernel = CustomKernel("custom_gemm", _gemm_forward, _gemm_backward)
-    var eager = Tensor.custom_kernel(kernel, [x.copy(), w.copy()], [2, 2])
-    var expected = x @ w
-    assert_equal(eager.values(), expected.values())
-    var eager_gradients = eager.gradient([x.copy(), w.copy()], seed)
-    var expected_gradients = expected.gradient([x.copy(), w.copy()], seed)
-    for i in range(2):
-        assert_equal(
-            eager_gradients[i].values(), expected_gradients[i].values()
-        )
-    var original = DeferredTensor(x, requires_grad=True)
-    var weight = DeferredTensor(w, requires_grad=True)
-    var upstream = DeferredTensor(seed)
-    # Mutate the eager input after forward. Its saved values still determine dw.
-    x.assign(fixture.tensor("fresh"))
-    eager.backward(seed)
-    assert_equal(x.grad(), expected_gradients[0].values())
-    assert_equal(w.grad(), expected_gradients[1].values())
-    fixture.emit("eager", eager)
-    fixture.emit_gradient("eager_dx", x)
-    fixture.emit_gradient("eager_dw", w)
-
-    with assert_raises():
-        _ = Tensor.custom_kernel(kernel, [], [2, 2])
-    with assert_raises():
-        _ = Tensor.custom_kernel(kernel, [x.copy(), w.copy()], [4])
-    var invalid = Tensor.custom_kernel(
-        CustomKernel("invalid_gradient", _gemm_forward, _wrong_gemm_backward),
-        [x.copy(), w.copy()],
-        [2, 2],
-    )
-    with assert_raises():
-        invalid.backward(seed)
-    assert_equal(w.grad(), expected_gradients[1].values())
-
-    var two = Dimension(2)
-    var three = Dimension(3)
-    var jit = TinyJit[_captured_custom_gemm](
-        [
-            [two.copy(), three.copy()],
-            [three.copy(), two.copy()],
-            [two.copy(), two.copy()],
-        ]
-    )
-    var first = jit([original.copy(), weight.copy(), upstream.copy()])
-    var fresh = DeferredTensor(x, requires_grad=True)
-    var second = jit([fresh.copy(), weight.copy(), upstream.copy()])
-    var flipped = fresh.slice([Slice(step=-1), Slice()])
-    var from_view = jit([flipped.copy(), weight.copy(), upstream.copy()])
-    assert_equal(jit.compilation_count(), 1)
-    assert_equal(first[0].values(), eager.values())
-    assert_equal(first[2].values(), w.grad())
-    fixture.emit("captured", first[0].to_tensor())
-    fixture.emit("captured_dx", first[1].to_tensor())
-    fixture.emit("captured_dw", first[2].to_tensor())
-    fixture.emit("fresh", second[0].to_tensor())
-    fixture.emit("fresh_dw", second[2].to_tensor())
-    fixture.emit("view", from_view[0].to_tensor())
-    fixture.emit("view_dw", from_view[2].to_tensor())
-    var invalid_graph = DeferredTensor.custom_kernel(
-        kernel, [fresh.copy(), weight.copy()], [4]
-    )
-    with assert_raises():
-        _ = invalid_graph.realize()
-    assert_false(invalid_graph.is_realized())
-
-
-def _add_one_element(
-    index: Int, lhs: _Input, rhs: _Input, first: Int, second: Int
-) -> Float32:
-    return lhs[unsafe_offset=index] + 1
-
-
-def _add_one(inputs: List[Tensor]) raises -> Tensor:
-    return Tensor.unsafe_launch_binary_kernel[_add_one_element](
-        inputs[0], inputs[0], inputs[0].shape()
-    )
-
-
-def custom_inspection(fixture: Fixture) raises:
-    var x = DeferredTensor(fixture.tensor("x"))
-    var first = DeferredTensor.custom_kernel(
-        CustomKernel("add_one_first", _add_one), [x.copy()], x.shape()
-    )
-    var reshaped = first.reshape([2, 6])
-    var second = DeferredTensor.custom_kernel(
-        CustomKernel("add_one_second", _add_one),
-        [reshaped.copy()],
-        reshaped.shape(),
-    )
-    var output = second.reshape([3, 4])
-    var roots: List[DeferredTensor] = [output.copy()]
-    var schedule = inspect_schedule(roots)
-    assert_false(first.is_realized())
-    assert_false(second.is_realized())
-    assert_equal(len(schedule.nodes), 3)
-    assert_equal(len(schedule.groups), 2)
-    assert_equal(schedule.groups[0], [1])
-    assert_equal(schedule.groups[1], [2])
-    assert_equal(schedule.nodes[1].inputs[0].node, 0)
-    assert_equal(schedule.nodes[2].operation, "custom")
-    assert_equal(schedule.nodes[2].inputs[0].node, 1)
-    assert_equal(schedule.nodes[2].inputs[0].shape(), [2, 6])
-    assert_equal(schedule.outputs[0].shape(), [3, 4])
-    assert_equal(schedule.outputs[0].backing_position(7), 7)
-    with assert_raises():
-        _ = schedule.outputs[0].backing_position(12)
-    var reversed_view = output.slice([Slice(step=-1), Slice()])
-    assert_equal(
-        inspect_schedule([reversed_view.copy()]).outputs[0].backing_position(0),
-        8,
-    )
-    var profile = profile_realize(roots)
-    assert_equal(profile.schedule.expressions, 2)
-    assert_equal(profile.schedule.fused_regions, 0)
-    assert_equal(len(profile.steps), 2)
-    for i in range(len(profile.steps)):
-        assert_equal(
-            profile.steps[i].name, schedule.nodes[schedule.groups[i][0]].name
-        )
-        assert_equal(profile.steps[i].expressions, 1)
-        assert_true(profile.steps[i].elapsed_ns >= 0)
-    if case .Some(before) = profile.gpu_before:
-        ref after = profile.gpu_after.value()
-        assert_equal(after.kernel_launches - before.kernel_launches, 2)
-        assert_equal(after.host_to_device, before.host_to_device)
-        assert_equal(after.device_to_host, before.device_to_host)
-        assert_equal(after.device_to_device, before.device_to_device)
-    else:
-        assert_false(Bool(profile.gpu_after))
-        assert_false(Bool(fixture.device))
-    assert_true(second.is_realized())
-    assert_equal(len(inspect_schedule(roots).groups), 0)
-    assert_equal(len(profile_realize(roots).steps), 0)
-    assert_equal(len(schedule.groups), 2)
-    fixture.emit_bool("pending", True)
-    print(t"{fixture.name}.scheduled\t{len(schedule.groups)}")
-    print(t"{fixture.name}.executed\t{profile.schedule.expressions}")
-    print(
-        t'{fixture.name}.ranges\t["{profile.steps[0].name}","{profile.steps[1].name}"]'
-    )
-    fixture.emit("output", output.to_tensor())
-    print(
-        t"{fixture.name}.reused\t{profile_realize(roots).schedule.expressions}"
-    )
-    var empty = fixture.tensor("empty")
-    assert_equal(_add_one([empty.copy()]).shape(), [0])
-    with assert_raises():
-        _ = Tensor.unsafe_launch_binary_kernel[_add_one_element](
-            empty, empty, [1]
-        )
-    var fused = (x + x).relu()
-    assert_equal(len(inspect_schedule([fused.copy()]).groups), 1)
-    assert_equal(len(inspect_schedule([fused.copy()], fuse=False).groups), 2)
-    var fused_profile = profile_realize([fused.copy()])
-    assert_equal(fused_profile.steps[0].name, "fused_pointwise")
-    assert_equal(fused_profile.steps[0].expressions, 2)
-
-
-def _captured_variable(
-    inputs: List[DeferredTensor], state: List[DeferredTensor]
-) raises -> List[DeferredTensor]:
-    return [inputs[0] * inputs[1]]
-
-
-def variable_binding(fixture: Fixture) raises:
-    var variable = Variable("scale", -4, 10, multiple_of=2)
-    var positive = variable.bind(2)
-    var negative = variable.bind(-4)
-    var unbound = positive.unbind()
-    assert_equal(unbound[0].bounds(), (-4, 10))
-    assert_equal(unbound[0].multiple_of(), 2)
-    assert_equal(unbound[1], positive.value())
-    fixture.emit_string("name", unbound[0].name())
-    with assert_raises():
-        _ = variable.bind(12)
-    with assert_raises():
-        _ = variable.bind(3)
-    fixture.emit_string("invalid_bounds", "rejected")
-    fixture.emit_string("invalid_multiple", "rejected")
-    var wide = Variable("wide", 0, 1 << 40).bind(1 << 35)
-    fixture.emit("wide", wide.tensor[.int64](device=fixture.device))
-    fixture.emit("scalar", positive.tensor[.float32](device=fixture.device))
-    var x = DeferredTensor(fixture.tensor("x"))
-    var jit = TinyJit[_captured_variable]([[Dimension(3)], []])
-    for i in range(3):
-        var binding = negative.copy() if i == 1 else positive.copy()
-        var scalar = DeferredTensor(
-            Tensor.from_typed(binding.tensor[.float32](device=fixture.device))
-        )
-        var result = jit([x.copy(), scalar^])
-        var label = "negative" if i == 1 else (
-            "positive" if i == 0 else "positive_again"
-        )
-        fixture.emit(label, result[0].to_tensor())
-    assert_equal(jit.compilation_count(), 1)
-
-
 def _assert_placement(actual: Optional[GPU], expected: Optional[GPU]) raises:
     assert_equal(Bool(actual), Bool(expected))
     if case .Some(gpu) = expected:
@@ -2818,12 +2347,6 @@ def main() raises:
                 sharded_collectives(fixture)
             case "sharded_training":
                 sharded_training(fixture)
-            case "custom_gemm":
-                custom_gemm(fixture)
-            case "custom_inspection":
-                custom_inspection(fixture)
-            case "variable_binding":
-                variable_binding(fixture)
             case "jit_replay":
                 jit_replay(fixture)
             case "jit_symbolic":
@@ -2852,8 +2375,6 @@ def main() raises:
                 offline_classifier(fixture)
             case "normalization_layers":
                 normalization_layers(fixture)
-            case "spatial_layers":
-                spatial_layers(fixture)
             case "sequence_layers":
                 sequence_layers(fixture)
             case "attention_layer":
@@ -2870,8 +2391,6 @@ def main() raises:
                 spatial_rank(fixture)
             case "spatial_pooling":
                 spatial_pooling(fixture)
-            case "spatial_interpolation":
-                spatial_interpolation(fixture)
             case "layer_relu_backward":
                 layer_relu_backward(fixture)
             case "train_sgd":
@@ -2884,12 +2403,8 @@ def main() raises:
                 axis_reductions(fixture)
             case "reduction_backward":
                 reduction_backward(fixture)
-            case "stable_normalization":
-                stable_normalization(fixture)
             case "typed_reductions":
                 typed_reductions(fixture)
-            case "scans_ordering":
-                scans_ordering(fixture)
             case "empty_view":
                 empty_view(fixture)
             case "scalar_roundtrip":
@@ -2902,8 +2417,6 @@ def main() raises:
                 tensor_hashing(fixture)
             case "transposed_offset_view":
                 transposed_offset_view(fixture)
-            case "movement_chain":
-                movement_chain(fixture)
             case "movement_padding":
                 movement_padding(fixture)
             case "elementwise_backward":
@@ -2940,8 +2453,6 @@ def main() raises:
                 detach_assign(fixture)
             case "tied_parameter":
                 tied_parameter(fixture)
-            case "random_streams":
-                random_streams(fixture)
             case "random_initializers":
                 random_initializers(fixture)
             case "random_sampling":

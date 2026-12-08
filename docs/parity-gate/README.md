@@ -1,5 +1,7 @@
 # v0.25 parity gate replay
 
+> Historical record of a replay against the tinygrad 0.14.0 release. The oracle now tracks tinygrad HEAD in the local `tinygrad/` checkout; reproduce current results with the commands in the [behavior inventory](../tinygrad-inventory.md#reproduce).
+
 The v0.25 gate remains open and the package stays at 0.1.0. At the end of
 session 25, the first pending verification was the physical NVIDIA baseline.
 A subsequent [headless RTX replay](../headless-gpu.md#single-device-replay)

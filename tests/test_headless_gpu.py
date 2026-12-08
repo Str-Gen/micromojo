@@ -1,5 +1,8 @@
 # /// script
-# dependencies = ["mcp==1.26.0", "tinygrad==0.14.0"]
+# dependencies = ["mcp==1.26.0", "tinygrad"]
+#
+# [tool.uv.sources]
+# tinygrad = { path = "../tinygrad", editable = true }
 # ///
 """Replay the RTX baseline through the same MCP transport used by Codex."""
 
@@ -39,7 +42,7 @@ async def check():
     with Context(DEV="CPU"):
         for case in BASELINE_CASES:
             compare_case(case, actual[case], reference_case(inputs, case), "GPU")
-            print(f"{case} matched tinygrad 0.14.0 on the GPU task runner.")
+            print(f"{case} matched tinygrad HEAD on the GPU task runner.")
 
 
 if __name__ == "__main__":

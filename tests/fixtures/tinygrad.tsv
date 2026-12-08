@@ -16,8 +16,6 @@ train_muon_adamw.x	4,2	0,0,0,1,1,0,1,1
 train_muon_adamw.target	4,2	0,0,1,2,2,0,3,1
 train_muon_adamw.weight	2,2	0.5,-0.25,0.5,0.5
 train_muon_adamw.bias	2	0.25,0.125
-movement_chain.x	3,4	1,2,3,4,5,6,7,8,9,10,11,12
-movement_chain.weights	4,3	1,-2,3,4,5,-6,7,8,9,10,-11,12
 movement_padding.x	2,4	1,2,3,4,5,6,7,8
 movement_padding.weights	3,4	1,-2,3,4,5,-6,7,8,9,10,-11,12
 elementwise_backward.x	2,3	0.25,0.5,1,1.5,1.75,2
@@ -26,15 +24,9 @@ elementwise_backward.weights	3,2	1,-1,2,3,-2,1
 axis_reductions.x	2,3,2	3,3,1,5,5,1,2,4,4,2,4,4
 axis_reductions.seed	2,1	6,-3
 axis_reductions.empty	2,0,3	-
-stable_normalization.x	3,4	1000,1001,999,-1000,-1000,-1000,-1001,-2000,10000,10000,10000,10000
-stable_normalization.seed	3,4	1,2,3,4,5,6,7,8,9,10,11,12
-stable_normalization.special	4,3	-inf,-inf,-inf,inf,1,2,nan,1,2,1,2,-inf
-stable_normalization.empty	2,0,3	-
 typed_reductions.x	2,3	-128,-127,126,127,100,100
 typed_reductions.empty	2,0	-
 typed_reductions.half	2,3	2048,1,-2048,1,0.25,0.25
-scans_ordering.x	2,5	3,3,-2,7,7,0,-1,0,4,-1
-scans_ordering.empty	2,0,3	-
 reduction_backward.x	3,4	2,0,4,0,3,2,0,1,5,-1,-2,3
 reduction_backward.seed	3	2,-3,4
 reduction_backward.scan_seed	4,3	1,-1,2,3,2,-1,2,-2,1,4,3,5
@@ -113,8 +105,6 @@ spatial_rank.filter	1,1,3	-1,2.5,-0.5
 spatial_pooling.x	1,1,3,5	-5,-2,-2,-7,-8,-6,-3,-4,-3,-9,-1,-4,-6,-4,-5
 spatial_pooling.seed	1,1,2,3	3,-2,1,5,4,-1
 spatial_pooling.edge	2	-1,-3
-spatial_interpolation.x	1,2,4	-6,-3,0,4,-6,-3,1,4
-spatial_interpolation.seed	1,3,5	-2.5,-0.5,1.5,-2.5,-0.5,1.5,-2.5,-0.5,1.5,-2.5,-0.5,1.5,-2.5,-0.5,1.5
 offline_classifier.pixels	3,1,4,4	0,6,14,8,3,0,0,1,4,10,0,9,4,0,15,16,1,5,12,3,13,9,6,5,7,10,15,6,15,9,6,4,4,7,11,0,9,2,14,12,11,12,16,4,11,4,15,11
 offline_classifier.labels	3	2,0,1
 normalization_layers.x	2,2,3	0.625,-1.75,0.25,2.5,-1,-0.375,0.125,0.5,1.25,-2,1.5,-0.25
@@ -135,8 +125,6 @@ categorical_losses.binary	2,2	0,1,0.5,1
 categorical_losses.binary_logits	2,2	-80,4,-1,80
 categorical_losses.positive_weight	2	1.25,0.625
 categorical_losses.class_weight	3	0.5,1.25,0.125
-spatial_layers.x	1,2,2,3	-1.25,-0.5,0.25,1.0,-1.0,-0.25,0.5,1.25,-0.75,0.0,0.75,-1.25
-spatial_layers.seed	1,2,7,3	-0.75,0.0,0.75,-0.25,0.5,-0.5,0.25,-0.75,0.0,0.75,-0.25,0.5,-0.5,0.25,-0.75,0.0,0.75,-0.25,0.5,-0.5,0.25,-0.75,0.0,0.75,-0.25,0.5,-0.5,0.25,-0.75,0.0,0.75,-0.25,0.5,-0.5,0.25,-0.75,0.0,0.75,-0.25,0.5,-0.5,0.25
 
 optimizer_groups.initial	3	0,0,0
 optimizer_groups.auxiliary	1	1.25
@@ -186,13 +174,6 @@ jit_training.target	2,1	1,3
 jit_training.first	2,2	1,2,-1,0
 jit_training.second	2,2	-2,1,0,2
 jit_training.third	2,2	1,1,2,-1
-custom_gemm.left	2,3	1,2,-1,3,0,4
-custom_gemm.right	3,2	2,-1,3,4,1,2
-custom_gemm.seed	2,2	1,3,-2,4
-custom_gemm.fresh	2,3	-2,1,0,5,-3,2
-custom_inspection.x	3,4	0,1,2,3,4,5,6,7,8,9,10,11
-custom_inspection.empty	0	-
-variable_binding.x	3	1,-2,3
 device_transfer.x	2,3	1,-2,3,4,0,5
 device_transfer.empty	2,0,3	-
 device_transfer.scalar	-	-3

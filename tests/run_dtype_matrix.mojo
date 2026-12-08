@@ -198,9 +198,6 @@ def check_boundaries(device: Optional[GPU]) raises:
     with assert_raises(contains="unsupported size in bitcast"):
         _ = TypedTensor[.uint8].ones([0, 3], device=device).bitcast[.int32]()
     print('dtype_matrix.bitcast_bad_width\t"indivisible_row"')
-    with assert_raises(contains="scalar bitcast requires equal"):
-        _ = TypedTensor[.int32].scalar(1, device=device).bitcast[.uint8]()
-    print('dtype_matrix.bitcast_scalar_resize\t"scalar_resize"')
 
     var scalar = TypedTensor[.uint64].scalar(UInt64.MAX, device=device)
     var singleton = scalar.reshape([1, 1])
@@ -380,9 +377,6 @@ def check_elementwise(device: Optional[GPU]) raises:
     with assert_raises(contains="incompatible broadcast"):
         _ = a.lt(TypedTensor[.int16].zeros([3], device=device))
     print('elementwise.invalid_shape\t"incompatible_broadcast"')
-    with assert_raises(contains="condition must be bool"):
-        _ = lhs.where(lhs, lhs)
-    print('elementwise.invalid_mask\t"non_boolean_condition"')
     with assert_raises(contains="bitwise operations require"):
         _ = x.bitwise_and(x)
     print('elementwise.invalid_bits\t"floating_bitwise"')

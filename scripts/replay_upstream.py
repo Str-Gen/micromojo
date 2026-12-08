@@ -1,4 +1,7 @@
-"""Replay precisely mapped tinygrad tests and record per-test evidence as TSV."""
+"""Replay precisely mapped tinygrad tests and record per-test evidence as TSV.
+
+Run it with the checkout's own env: tinygrad/.venv/bin/python scripts/replay_upstream.py OUTPUT
+"""
 
 import argparse
 import csv
@@ -9,7 +12,7 @@ import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from inventory_tinygrad import REPORT, oracle_source
+from inventory_tinygrad import CHECKOUT, REPORT, oracle_source
 
 # These modules exercise their own runtime or compiler. Run them under
 # the indicated default device rather than treating a CPU run as evidence.
@@ -139,8 +142,8 @@ def replay(source, output, device, timeout, selected_suites):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path, help="pinned tinygrad source tree")
     parser.add_argument("output", type=Path, help="new report directory")
+    parser.add_argument("--source", type=Path, default=CHECKOUT, help="tinygrad source tree (default: the local checkout)")
     parser.add_argument("--device", default="CPU", help="tinygrad runtime (default CPU)")
     parser.add_argument("--suite", action="append", default=[], help="restrict replay to a mapped test file")
     parser.add_argument("--timeout", type=int, default=300, help="seconds per upstream module")
