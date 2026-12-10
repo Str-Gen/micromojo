@@ -13,3 +13,5 @@ build/
 george-hotz/
 tinygrad/
 tinygrad-mojo/
+
+/tinygrad-port/
