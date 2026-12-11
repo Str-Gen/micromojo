@@ -61,6 +61,7 @@ from .reduction import (
     _Reduction,
     _AxisLines,
     _all_axes,
+    _swap_last_axes,
     _ADD_REDUCE,
     _MUL_REDUCE,
     _MIN_REDUCE,
@@ -2046,11 +2047,7 @@ def _propagate_cat(
 
 
 def _matrix_transpose(value: Tensor) raises -> Tensor:
-    var rank = len(value._node[].layout.shape)
-    var axes = _all_axes(rank)
-    axes[rank - 2] = rank - 1
-    axes[rank - 1] = rank - 2
-    return value.permute(axes)
+    return value.permute(_swap_last_axes(len(value._node[].layout.shape)))
 
 
 def _propagate_linear_t(

@@ -22,6 +22,14 @@ def _all_axes(rank: Int) -> List[Int]:
     return axes^
 
 
+def _swap_last_axes(rank: Int) -> List[Int]:
+    """The permutation that transposes the last two of `rank` axes."""
+    var axes = _all_axes(rank)
+    axes[rank - 2] = rank - 1
+    axes[rank - 1] = rank - 2
+    return axes^
+
+
 struct _Reduction:
     var kept: List[Int]
     var shape: List[Int]

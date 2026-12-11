@@ -7,7 +7,7 @@ from std.time import perf_counter_ns
 
 from .layout import Slice, _Layout, _expand, _permute, _size, _slice
 from .pointwise import RECIPROCAL
-from .reduction import _Reduction, _all_axes
+from .reduction import _Reduction, _all_axes, _swap_last_axes
 from .storage import (
     GPU,
     GPUExecutionStats,
@@ -671,11 +671,7 @@ def _add_adjoint(
 
 
 def _transpose(value: DeferredTensor) raises -> DeferredTensor:
-    var rank = len(value._layout.shape)
-    var order = _all_axes(rank)
-    order[rank - 2] = rank - 1
-    order[rank - 1] = rank - 2
-    return value.permute(order)
+    return value.permute(_swap_last_axes(len(value._layout.shape)))
 
 
 def _matmul_adjoint(
