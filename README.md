@@ -58,6 +58,140 @@ On a Ryzen 9 5950X and an RTX 5090, 300 AdamW steps at batch 128 give:
 
 CPU and GPU loss curves agree to about 1e-3.
 
+## GPU architecture ramp
+
+```sh
+pixi run --locked ramp
+```
+
+[examples/architecture_ramp.mojo](examples/architecture_ramp.mojo) orders small
+synthetic probes by the capabilities they add. Every probe performs forward,
+backward, and two AdamW updates. `Device.gpu()` is unconditional: an unavailable
+GPU is an error, never a CPU fallback. No dataset or Python framework is needed.
+
+| Probes | Models / layers tested separately | Objective / new capability |
+|---|---|---|
+| 1–4 | OLS, ridge, lasso, elastic net | One linear neuron; MSE plus explicit L2, L1, or both |
+| 5 | Additive quadratic regression | Linear and squared input features; no interaction terms |
+| 6–8 | Binary logistic, multinomial logistic, Poisson regression | Binary logit NLL, categorical cross-entropy, log-rate NLL |
+| 9–21 | Identity, ReLU, leaky ReLU, PReLU, sigmoid, tanh, ELU, SELU, softplus, SiLU, GELU (tanh approximation), Mish, softsign | Identically initialized 8 → 11 → 9 → 3 DNNs; PReLU has a learned slope |
+| 22–24 | Bottleneck, tied-weight, denoising autoencoders | 8 → 3 → 8 reconstruction; shared encoder/decoder weight gradients; clean targets from corrupted inputs |
+| 25 | Embedding network | Repeated token ids, one-hot embedding matmul, mean pooling, classifier |
+| 26 | Siamese embedding network | Shared encoder, L2-normalized embeddings, cosine InfoNCE with in-batch negatives |
+| 27–28 | CNN; residual CNN + training BatchNorm | Padded convolution, max pooling, skip connection, normalization, global average pooling |
+| 29–30 | Diffusion MLP; diffusion residual CNN | Time-conditioned epsilon prediction with Gaussian noise and MSE |
+| 31 | Unrolled LSTM | Four gates, cell state, shared recurrent weights |
+| 32 | Scaled dot-product attention | Separate Q/K/V projections and softmax |
+| 33 | RoPE attention | Rotary positions, isolated from the full decoder |
+| 34–35 | Noncausal and causal linear attention | Positive ELU+1 features; associative matmul and recurrent KV/normalizer state |
+| 36 | Input-selective SSM | Input-dependent delta/B/C and learned negative diagonal A |
+| 37 | Mamba-1-style residual block | Causal depthwise convolution, selective scan, SiLU gating, output projection |
+| 38–40 | Causal Transformer; modern dense decoder; top-2 MoE decoder | LayerNorm/MHA, RMSNorm/shared KV/RoPE/SwiGLU, learned routing; MoE uses dense execution |
+| 41 | Online-softmax attention reference | Streaming max/normalizer equations, **not FlashAttention** |
+| 42 | Native FlashAttention | **Stop:** tiled fused GPU forward and recomputing backward are not integrated |
+
+Verified on 2026-12-11 with Mojo 1.2.0 / MAX 26.7.0 on an RTX 5090:
+**41/41 implemented probes passed, 82 optimizer steps, 277 directional gradient
+checks**. Maximum accepted absolute directional-gradient discrepancy: `8.06e-4`.
+Two residual-CNN parameter checks needed smaller finite-difference perturbations;
+the tolerance was unchanged. These are execution/correctness results, not
+convergence or performance claims.
+
+The implementation is split into small example modules:
+
+- [ramp_common.mojo](examples/ramp_common.mojo): objectives, stable activation
+  compositions, gradient and optimizer checks.
+- [ramp_learning.mojo](examples/ramp_learning.mojo): regression, DNN activations,
+  autoencoders, embedding networks, diffusion denoisers.
+- [ramp_sequence.mojo](examples/ramp_sequence.mojo): attention, selective SSM,
+  Mamba-style block, and GPU reference comparisons.
+- [ramp_models.mojo](examples/ramp_models.mojo): CNN, LSTM, and decoder probes
+  retained from the initial ramp.
+
+### What a pass establishes
+
+Each probe checks output shapes, GPU placement, finite outputs/loss/gradients,
+gradient presence for every registered parameter tensor, a nonzero total
+gradient, and changed weights. Every updated element is compared with the Adam
+update equations, including the second step's moment history (`atol=2e-6`).
+AdamW uses `lr=1e-3` and zero weight decay; regression penalties are explicitly
+part of the loss and apply to weight matrices, not biases. Poisson NLL omits the
+parameter-independent log-factorial term.
+
+Before the first update, each parameter tensor gets a central directional
+finite-difference check (`atol=2e-3`, `rtol=0.03`). It starts at `epsilon=1e-3`
+and, on mismatch, tries `2.5e-4` and `6.25e-5` to resolve nearby nonsmooth
+boundaries. It reports refinements and fails if none satisfies the same
+tolerance. Diffusion noise, corruption, and timesteps remain fixed throughout
+these comparisons. Model evaluations, losses, backward passes, and optimizer
+updates all run on GPU; host work is initialization, constant construction,
+orchestration, and scalar assertions/update references.
+
+Additional checks compare linear and online attention against dense GPU
+formulations for outputs and Q/K/V gradients. The selective scan is compared
+with an independent quadratic expansion of the recurrence for outputs and all
+parameter gradients. RoPE checks cover norm preservation, the identity at
+position zero, and dot-product preservation under a common rotation. Causal
+linear attention, selective SSM, Mamba, and the decoders check that changing the
+last token cannot change earlier outputs. MoE routing checks include ties.
+These are algebraic/reference checks and finite differences, not independent
+framework parity tests.
+
+### Scope and execution boundaries
+
+These probes use FP32, batch 2, sequence length 5, vocabulary 11, and tiny hidden
+widths. The autoencoders are deterministic, not VAEs. Diffusion uses a ten-step
+linear beta schedule, two distinct timesteps, Gaussian forward noising, and a
+learned timestep-conditioned noise predictor. It does not run reverse sampling
+or claim a complete U-Net. The Mamba-style probe uses state size 3, convolution
+width 3, delta rank 1, and expansion factor 1. Its recurrence follows the
+[Mamba reference](https://github.com/state-spaces/mamba/blob/main/mamba_ssm/ops/selective_scan_interface.py):
+`A_bar = exp(delta*A)` and `injection = delta*B*x`; the scan and depthwise
+convolution are unrolled tensor compositions, not optimized scan kernels.
+
+Linear attention uses `ELU(x)+1` kernel features; it is a different attention
+rule from softmax, not an exact softmax acceleration. The standalone RoPE probe
+uses head dimension 4. The modern decoder uses two query heads and one KV head
+(the MQA endpoint of GQA). BatchNorm uses batch statistics without inference
+running statistics. Dropout, caches, mixed precision, distributed training,
+large shapes, full convergence, and speed measurements are outside this ramp.
+Unrolled sequence probes extract tokens with dense masks, so their execution
+does not establish linear-time scaling even when the recurrence itself is linear.
+
+The online-softmax probe evaluates exact softmax attention with one-key tiles.
+It launches ordinary tensor operations, and eager autograd retains their graph;
+it does **not** provide FlashAttention's SRAM tiling, reduced HBM traffic, or
+recomputation-based backward memory behavior. A real FlashAttention forward /
+backward integration is the next execution capability to add. Passing this
+reference is not reported as passing native FlashAttention.
+
+A later known boundary remains natively sparse MoE: one-hot embeddings and
+pairwise top-2 masks express the equations, but all four experts are evaluated.
+Actual token dispatch still needs indexed gather/scatter-add autograd, routing
+and packing. The private `Tensor._gather` supports strided movement, not an index
+tensor; arbitrary `Tensor.map` operations are untracked. Beyond these boundaries,
+the roadmap remains DeepSeek-V3-style latent attention/shared experts and
+frontier compressed sparse attention, hyper-connections, hybrid attention, and
+multimodal components. Those later architectures are not implemented or tested.
+
+References for the added families:
+[DDPM](https://arxiv.org/abs/2006.11239),
+[linear attention](https://arxiv.org/abs/2006.16236),
+[Mamba](https://arxiv.org/abs/2312.00752), and
+[FlashAttention](https://arxiv.org/abs/2205.14135).
+Earlier architecture references:
+[ResNet](https://arxiv.org/abs/1512.03385),
+[Transformer](https://arxiv.org/abs/1706.03762),
+[GQA](https://arxiv.org/abs/2305.13245),
+[RoPE](https://arxiv.org/abs/2104.09864),
+[SwiGLU](https://arxiv.org/abs/2002.05202), and
+[Mixtral](https://arxiv.org/abs/2401.04088).
+The frontier roadmap uses publicly described architectures, not a single
+universal ranking:
+[DeepSeek-V3](https://arxiv.org/abs/2412.19437),
+[DeepSeek-V4](https://arxiv.org/abs/2606.19348), and
+[Qwen3.5-Omni](https://arxiv.org/abs/2604.15804).
+
 `pixi run -e bench bench-sgemm` compares the GPU SGEMM with cuBLAS.
 
 micromojo was extracted from mojograd. The fuller tinygrad-parity implementation (ONNX, GGUF, LLM decode, sharding, TinyJit, checkpoints, the parity gate) is in this repository's history at `1a7ba4c`.

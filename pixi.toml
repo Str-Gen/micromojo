@@ -17,6 +17,8 @@ mojo-compiler = "==1.2.0"
 # End-to-end check: pixi run mnist -- [linear|cnn] [cpu|gpu] [steps]
 build-mnist = "mkdir -p build && mojo build -O3 -I . examples/mnist.mojo -o build/mnist"
 mnist = { cmd = "build/mnist", depends-on = ["build-mnist"] }
+build-ramp = "mkdir -p build && mojo build -O3 -I . examples/architecture_ramp.mojo -o build/architecture-ramp"
+ramp = { cmd = "build/architecture-ramp", depends-on = ["build-ramp"] }
 
 # Opt-in environment for kernel micro-benchmarks. cuBLAS is only a reference
 # ceiling for `bench-sgemm`; micromojo itself never links a vendor BLAS.
