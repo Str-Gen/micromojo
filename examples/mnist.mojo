@@ -1,0 +1,124 @@
+"""End-to-end MNIST: a linear classifier and a small CNN, on CPU or GPU.
+
+    pixi run mnist -- [linear|cnn] [cpu|gpu] [steps]
+
+Reads the four IDX files from `$MNIST_DIR` (default ~/.cache/mojograd/mnist).
+"""
+
+from std.os import getenv
+from std.sys import argv
+from std.time import perf_counter_ns
+
+from mojograd import AdamW, Conv2d, Device, Linear, RNG, Tensor, cross_entropy, max_pool2d
+
+comptime F32 = Tensor[DType.float32]
+
+
+trait Model:
+    def __call__(self, x: F32) raises -> F32:
+        ...
+
+    def parameters(self) -> List[F32]:
+        ...
+
+
+struct LinearModel(Model):
+    var fc: Linear
+
+    def __init__(out self, device: Device, mut rng: RNG) raises:
+        self.fc = Linear(784, 10, device, rng)
+
+    def __call__(self, x: F32) raises -> F32:
+        return self.fc(x.flatten())
+
+    def parameters(self) -> List[F32]:
+        return self.fc.parameters()
+
+
+struct CNN(Model):
+    var c1: Conv2d
+    var c2: Conv2d
+    var fc: Linear
+
+    def __init__(out self, device: Device, mut rng: RNG) raises:
+        self.c1 = Conv2d(1, 16, 3, device, rng)
+        self.c2 = Conv2d(16, 32, 3, device, rng)
+        self.fc = Linear(32 * 5 * 5, 10, device, rng)
+
+    def __call__(self, x: F32) raises -> F32:
+        var h = max_pool2d(self.c1(x).relu())
+        h = max_pool2d(self.c2(h).relu())
+        return self.fc(h.flatten())
+
+    def parameters(self) -> List[F32]:
+        var p = self.c1.parameters()
+        p.extend(self.c2.parameters())
+        p.extend(self.fc.parameters())
+        return p^
+
+
+def read_idx(path: String, header: Int) raises -> List[UInt8]:
+    with open(path, "r") as f:
+        var data = f.read_bytes()
+        return List[UInt8](data[header:])
+
+
+def batch(
+    images: List[UInt8], labels: List[UInt8], rows: Span[Int, _], device: Device
+) raises -> Tuple[F32, Tensor[DType.int32]]:
+    var x = List[Float32](capacity=len(rows) * 784)
+    var y = List[Int32](capacity=len(rows))
+    for r in rows:
+        for j in range(784):
+            x.append(Float32(images[r * 784 + j]) / 255)
+        y.append(Int32(labels[r]))
+    return (F32(x, [len(rows), 1, 28, 28], device), Tensor[DType.int32](y, [len(rows)], device))
+
+
+def train[M: Model](model: M, device: Device, steps: Int, dir: String) raises:
+    var train_x = read_idx(dir + "/train-images-idx3-ubyte", 16)
+    var train_y = read_idx(dir + "/train-labels-idx1-ubyte", 8)
+    var test_x = read_idx(dir + "/t10k-images-idx3-ubyte", 16)
+    var test_y = read_idx(dir + "/t10k-labels-idx1-ubyte", 8)
+    var rng = RNG(1)
+    var opt = AdamW(model.parameters(), lr=3e-3, weight_decay=0)
+    comptime B = 128
+    var order = rng.permutation(len(train_y))
+    var start = perf_counter_ns()
+    for step in range(steps):
+        var offset = (step * B) % (len(order) - B)
+        var xy = batch(train_x, train_y, order[offset : offset + B], device)
+        var loss = cross_entropy(model(xy[0]), xy[1])
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        if step % 100 == 0 or step == steps - 1:
+            print("step", step, "loss", loss.item())
+    device.synchronize()
+    var seconds = Float64(perf_counter_ns() - start) / 1e9
+    var correct = 0
+    comptime N = 2000
+    for s in range(0, N, 500):
+        var xy = batch(test_x, test_y, [i for i in range(s, s + 500)], device)
+        var logits = model(xy[0]).values()
+        for r in range(500):
+            var best = 0
+            for c in range(10):
+                if logits[r * 10 + c] > logits[r * 10 + best]:
+                    best = c
+            correct += Int(best == Int(test_y[s + r]))
+    print("test accuracy", Float64(correct) / N, "train", steps, "steps in", seconds, "s")
+
+
+def main() raises:
+    var args = argv()
+    var kind = String(args[1]) if len(args) > 1 else "linear"
+    var device = Device.gpu() if len(args) > 2 and args[2] == "gpu" else Device()
+    var steps = Int(args[3]) if len(args) > 3 else 300
+    var dir = getenv("MNIST_DIR", getenv("HOME") + "/.cache/mojograd/mnist")
+    var rng = RNG(0)
+    print(kind, "on", device.name())
+    if kind == "cnn":
+        train(CNN(device, rng), device, steps, dir)
+    else:
+        train(LinearModel(device, rng), device, steps, dir)

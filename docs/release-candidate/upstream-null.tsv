@@ -1,3 +1,0 @@
-upstream_test	default_device	status	detail	inventory_ids
-test/null/test_schedule.py	NULL	unrun	suite link has no exact test ID	runtime.NULL
-test/null/test_schedule.py::TestSimpleSchedule.test_reduce_doesnt_split	NULL	pass	1 pass	null_schedule_inspection

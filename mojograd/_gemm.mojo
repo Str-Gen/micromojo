@@ -1,8 +1,7 @@
 """FP32 GEMM backends: a register-blocked GPU kernel and MAX's CPU matmul.
 
 Every variant computes `C[b] = op(A[b]) @ op(B[b])` for row-major batches where
-`op` is the identity or a transpose, matching the `MAT`, `MAT_AT` and `MAT_BT`
-storage conventions in `storage.mojo`:
+`op` is the identity or a transpose, with these storage layouts:
 
 | variant | A storage   | B storage   |
 |---------|-------------|-------------|
@@ -34,6 +33,8 @@ from max.gpu.host import (
     FuncAttribute,
 )
 from layout import TileTensor, row_major
+from std.sys import has_accelerator
+from .device import Device, ptr
 from linalg.matmul import matmul as _cpu_matmul
 
 # A block computes a BM x BN output tile from BK-deep slices of A and B, with
@@ -689,64 +690,23 @@ def cpu_gemm[
     _ = scratch^
 
 
-# Skinny outputs with a deep reduction (weight gradients over a large batch)
-# leave MAX's output-tiled CPU matmul with only a few tiles to spread across
-# cores. These shapes split the reduction across threads instead.
-comptime _DEEP_MAX_OUTPUT = 1 << 15
-comptime _DEEP_MIN_DEPTH = 1 << 13
-comptime _DEEP_MIN_SPAN = 1 << 10
-
-
-def cpu_deep_gemm_shape(m: Int, n: Int, k: Int, batches: Int) -> Bool:
-    return batches == 1 and m * n <= _DEEP_MAX_OUTPUT and k >= _DEEP_MIN_DEPTH
-
-
-def cpu_deep_gemm_at(
-    a: ImmPointer[Float32, _],
-    b: ImmPointer[Float32, _],
-    c: MutPointer[Float32, _],
+def gemm[
+    transpose_a: Bool, transpose_b: Bool
+](
+    device: Device,
+    a: DeviceBuffer[DType.float32],
+    b: DeviceBuffer[DType.float32],
+    c: DeviceBuffer[DType.float32],
     m: Int,
     n: Int,
     k: Int,
-):
-    """`c[m, n] = a[k, m].T @ b[k, n]` as per-thread outer-product partials
-    over slices of `k`, summed in slice order."""
-    comptime W = simd_width_of[DType.float32]()
-    var chunks = max(1, min(num_logical_cores(), k // _DEEP_MIN_SPAN))
-    var span = ceildiv(k, chunks)
-    var size = m * n
-    var partial = List[Float32](length=chunks * size, fill=0)
-    var acc_base = partial.unsafe_ptr()
-
-    def work(t: Int) {imm}:
-        var acc = acc_base.unsafe_offset(t * size)
-        for kk in range(t * span, min(k, (t + 1) * span)):
-            var a_row = a.unsafe_offset(kk * m)
-            var b_row = b.unsafe_offset(kk * n)
-            for i in range(m):
-                var av = a_row[unsafe_offset=i]
-                var c_row = acc.unsafe_offset(i * n)
-                var j = 0
-                while j + W <= n:
-                    var cv = c_row.unsafe_offset(j).unsafe_load[width=W]()
-                    var bv = b_row.unsafe_offset(j).unsafe_load[width=W]()
-                    c_row.unsafe_offset(j).unsafe_store(
-                        bv.fma(SIMD[DType.float32, W](av), cv)
-                    )
-                    j += W
-                while j < n:
-                    c_row[unsafe_offset=j] += av * b_row[unsafe_offset=j]
-                    j += 1
-
-    sync_parallelize(work, chunks)
-    var stride = ceildiv(size, num_logical_cores())
-
-    def reduce(r: Int) {imm}:
-        for e in range(r * stride, min(size, (r + 1) * stride)):
-            var total: Float32 = 0
-            for t in range(chunks):
-                total += acc_base[unsafe_offset=t * size + e]
-            c[unsafe_offset=e] = total
-
-    sync_parallelize(reduce, ceildiv(size, stride))
-    _ = partial^
+    batches: Int = 1,
+) raises:
+    """`c = op(a) @ op(b)` on `device`: our SGEMM on GPU, MAX's matmul on CPU."""
+    if m * n * batches == 0:
+        return
+    if device.is_gpu:
+        comptime if has_accelerator():
+            gpu_gemm[transpose_a, transpose_b](device.ctx[], a, b, c, m, n, k, batches)
+        return
+    cpu_gemm[transpose_a, transpose_b](ptr(a), ptr(b), ptr(c), m, n, k, batches)

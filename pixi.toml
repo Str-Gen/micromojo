@@ -11,28 +11,12 @@ platforms = ["linux-64"]
 [dependencies]
 mojo = "==1.2.0"
 max-core = "==26.7.0"
-# safetensors-mojo ships a precompiled .mojoc; 0.9.1 (hb0f4dca_0) is built
-# against mojo-compiler ==1.2.0, so it must move in lockstep with `mojo` above.
-safetensors-mojo = "==0.9.1"
 mojo-compiler = "==1.2.0"
-# Experiment tracking through Mojo's Python interop.
-python = "3.13.*"
-wandb = ">=0.22"
 
 [tasks]
-test = { depends-on = ["test-tensor", "test-training", "test-trainer"] }
-test-tensor = "mojo run -I . tests/test_tensor.mojo"
-test-training = "mojo run -I . tests/test_training.mojo"
-test-gpu = "mojo run -I . tests/test_training.mojo gpu && mojo run -I . tests/test_trainer.mojo gpu"
-test-trainer = "mojo run -I . tests/test_trainer.mojo"
-train = "mojo run -I . examples/train.mojo"
-replay-gpu-baseline = "mojo run -I . tests/run_fixtures.mojo tests/fixtures/tinygrad.tsv gpu layer_relu_backward train_sgd train_muon_adamw"
-train-gpu = "mojo run -I . examples/train.mojo gpu"
-train-sgd = "mojo run -I . examples/train_sgd.mojo"
-# Build once (the MAX GEMM makes JIT compiles slow), then train; pass flags after --.
-build-train-mnist = "mkdir -p build && mojo build -O3 -I . examples/train_mnist.mojo -o build/train_mnist"
-train-mnist = { cmd = "build/train_mnist", depends-on = ["build-train-mnist"] }
-bench-step = "mkdir -p build && mojo build -O3 -I . benchmarks/train_step.mojo -o build/train_step && build/train_step"
+# End-to-end check: pixi run mnist -- [linear|cnn] [cpu|gpu] [steps]
+build-mnist = "mkdir -p build && mojo build -O3 -I . examples/mnist.mojo -o build/mnist"
+mnist = { cmd = "build/mnist", depends-on = ["build-mnist"] }
 
 # Opt-in environment for kernel micro-benchmarks. cuBLAS is only a reference
 # ceiling for `bench-sgemm`; mojograd itself never links a vendor BLAS.
