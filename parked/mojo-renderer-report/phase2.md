@@ -10,13 +10,13 @@ slower than Clang kernels, and why?
 
 | | |
 |---|---|
-| worktree `mojograd/tinygrad-mojo` (branch `mojo-renderer`) | base `3357fd6231c9e986e80b34ef155d6dbbcf6507a4` |
+| worktree `mojograd/parked/tinygrad-mojo` (was `mojograd/tinygrad-mojo`) (branch `mojo-renderer`) | base `3357fd6231c9e986e80b34ef155d6dbbcf6507a4` |
 | `mojograd/tinygrad` (oracle) | `3357fd6231c9e986e80b34ef155d6dbbcf6507a4` |
 | mojo | 1.2.0 (2016d0cd), from `mojograd/.pixi/envs/default` |
 | clang | 23.1.5 |
 | CPU | AMD Ryzen 9 5950X, 16C/32T, AVX2+FMA (no AVX-512), governor `performance`, boost on, 62 GB RAM |
 
-Benchmark: `tinygrad-mojo/extra/mojo_bench.py`. Raw results (JSON, npz outputs, every kernel's source and `.o`) are in the
+Benchmark: `parked/tinygrad-mojo/extra/mojo_bench.py`. Raw results (JSON, npz outputs, every kernel's source and `.o`) are in the
 session scratchpad and were not kept.
 
 ## Fairness

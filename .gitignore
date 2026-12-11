@@ -12,6 +12,10 @@ build/
 
 george-hotz/
 tinygrad/
-tinygrad-mojo/
 
-/tinygrad-port/
+# Training-trace captures (6.8 GB of raw evidence; kept on disk only)
+neural-experiments/
+
+# Parked checkouts with their own git history (see parked/README.md)
+/parked/tinygrad-mojo/
+/parked/tinygrad-port/

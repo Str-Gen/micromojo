@@ -45,5 +45,14 @@ cuda-cuobjdump = ">=13"
 [feature.bench.tasks]
 bench-sgemm = "mkdir -p build && mojo build -O3 -I . benchmarks/sgemm.mojo -o build/sgemm && build/sgemm"
 
+# Spike: one compiled MAX graph per training step, driven from Python.
+# Parked: see parked/max-training/README.md. Kept out of the default environment;
+# the installed env was deleted, so `pixi install -e max-spike` recreates it.
+[feature.max-spike.dependencies]
+max = "==26.7.0"
+# MAX's GPU matmul calls cuBLAS (cublasCreate_v2) for these shapes.
+libcublas = ">=13"
+
 [environments]
 bench = ["bench"]
+max-spike = ["max-spike"]
