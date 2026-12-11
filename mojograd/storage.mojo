@@ -15,9 +15,10 @@ from std.sys import num_logical_cores, simd_width_of
 
 from ._gemm import cpu_deep_gemm_at, cpu_deep_gemm_shape, cpu_gemm, gpu_gemm
 from .layout import _AXIS_FIELDS, _Layout, _MAP_FOOTER_FIELDS, _layout_position
-from .pointwise import _float_unary, EXP, LOG, RECIPROCAL, LOG2, SIGMOID, TANH
+from .pointwise import _float_lanes, _float_unary, EXP, LOG, RECIPROCAL, LOG2, SIGMOID, TANH
 from .reduction import (
     _ADD_REDUCE,
+    _MAX_REDUCE,
     _AxisLines,
     _line_start,
     _fold_identity,
@@ -92,9 +93,16 @@ def _cpu_chunks(size: Int, cost: Int = 1) -> Int:
 comptime _SIMD_WIDTH = simd_width_of[DType.float32]()
 
 
+def _unary_math[op: Int]() -> Bool:
+    return RECIPROCAL <= op <= LOG2 or op == SIGMOID or op == TANH
+
+
 def _simd_op[op: Int]() -> Bool:
     return (
-        op == ADD
+        _unary_math[op]()
+        or op == EQUAL
+        or op == MASK_EQUAL
+        or op == ADD
         or op == SUB
         or op == MUL
         or op == SCALE
@@ -124,6 +132,12 @@ def _simd_evaluate[
         return x.gt(0).select(x, 0)
     elif op == RELU_BACK:
         return y.gt(0).select(x, 0)
+    elif _unary_math[op]():
+        return _float_lanes[op, w](x)
+    elif op == EQUAL:
+        return x.eq(y).select(SIMD[DType.float32, w](1), 0)
+    elif op == MASK_EQUAL:
+        return x.eq(s).select(y, 0)
     elif op == AXPBY:
         return s * x + t * y
     else:
@@ -1148,22 +1162,16 @@ def _evaluate[
         for j in range(i * _BLOCK, min((i + 1) * _BLOCK, n)):
             total += a[unsafe_offset=j]
         return total
-    elif op == SCALE or op == RELU:
+    elif op == SCALE or op == RELU or _unary_math[op]():
         var x = a[unsafe_offset=i]
         return _simd_evaluate[op, 1](x, x, s, t)[0]
     elif op == INV_NORM:
         return 1 / (sqrt(a[unsafe_offset=i]) + s)
-    elif RECIPROCAL <= op <= LOG2 or op == SIGMOID or op == TANH:
-        return _float_unary[op](a[unsafe_offset=i])
     else:
         var x = a[unsafe_offset=i if n != 1 else 0]
         var y = b[unsafe_offset=i if k != 1 else 0]
         comptime if _simd_op[op]():
             return _simd_evaluate[op, 1](x, y, s, t)[0]
-        elif op == EQUAL:
-            return 1 if x == y else 0
-        elif op == MASK_EQUAL:
-            return y if x == s else 0
         else:
             comptime assert op == LARS_RATIO or op == LAMB_RATIO
             var weight_norm = sqrt(x)
@@ -1431,7 +1439,7 @@ def _cross_entropy_row(
     var peak = x[unsafe_offset=base]
     for c in range(1, classes):
         var value = x[unsafe_offset=base + c]
-        peak = value if peak < value else peak
+        peak = _fold[op=_MAX_REDUCE](peak, value)
     var total: Float32 = 0
     for c in range(classes):
         total += _float_unary[EXP](x[unsafe_offset=base + c] - peak)
@@ -1441,7 +1449,7 @@ def _cross_entropy_row(
     var spread = smoothing / Float32(classes)
     var mixed: Float32 = 0
     for c in range(classes):
-        var hot: Float32 = 1 if label == Float32(c) else 0
+        var hot = label.eq(Float32(c)).select(Float32(1), 0)
         var mix = hot * keep + spread
         mixed += ((x[unsafe_offset=base + c] - peak) - log_total) * mix
     return mixed * -1
@@ -1461,7 +1469,7 @@ def _cross_entropy_row_adjoint(
     var peak = x[unsafe_offset=base]
     for c in range(1, classes):
         var value = x[unsafe_offset=base + c]
-        peak = value if peak < value else peak
+        peak = _fold[op=_MAX_REDUCE](peak, value)
     var total: Float32 = 0
     for c in range(classes):
         total += _float_unary[EXP](x[unsafe_offset=base + c] - peak)
@@ -1471,10 +1479,10 @@ def _cross_entropy_row_adjoint(
     var g = grad[unsafe_offset=row] * -1
     var weight: Float32 = 0
     for c in range(classes):
-        var hot: Float32 = 1 if label == Float32(c) else 0
+        var hot = label.eq(Float32(c)).select(Float32(1), 0)
         weight += g * (hot * keep + spread)
     for c in range(classes):
-        var hot: Float32 = 1 if label == Float32(c) else 0
+        var hot = label.eq(Float32(c)).select(Float32(1), 0)
         var probability = (
             _float_unary[EXP](x[unsafe_offset=base + c] - peak) / total
         )
@@ -2724,7 +2732,7 @@ def _fused_pointwise(
         var instruction = (program >> UInt32(8 * step)) & 255
         var op = instruction & 15
         if op == RELU:
-            value = value if value > 0 else 0
+            value = _simd_evaluate[RELU, 1](value, value, 1, 1)[0]
         elif op == RECIPROCAL:
             value = _float_unary[RECIPROCAL](value)
         elif op != 0:
@@ -2743,7 +2751,7 @@ def _fused_pointwise(
                 case == MUL:
                     value = left * right
                 case == RELU_BACK:
-                    value = left if right > 0 else 0
+                    value = _simd_evaluate[RELU_BACK, 1](left, right, 1, 1)[0]
     return value
 
 

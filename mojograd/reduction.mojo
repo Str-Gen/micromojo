@@ -87,10 +87,10 @@ def _fold[
         else:
             return left * right
     elif op == _MAX_REDUCE:
-        return right if left < right else left
+        return left.lt(right).select(right, left)
     else:
         comptime assert op == _MIN_REDUCE
-        return right if right < left else left
+        return right.lt(left).select(right, left)
 
 
 def _reduction_offset(
