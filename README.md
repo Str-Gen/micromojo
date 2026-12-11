@@ -12,7 +12,7 @@ A small Mojo tensor library: tensors, reverse-mode autograd, layers, optimizers 
 | `micromojo/tensor.mojo` | `Tensor[dtype]`: pointwise, reductions, movement, matmul, im2col, autograd |
 | `micromojo/_gemm.mojo` | FP32 GEMM, `C = op(A) @ op(B)`, batched |
 | `micromojo/nn.mojo` | `Linear`, `Conv2d`, `max_pool2d`, `log_softmax`, `cross_entropy` |
-| `micromojo/optim.mojo` | `LARS` (`SGD`, `Muon`) and `LAMB` (`Adam`, `AdamW`), as in tinygrad |
+| `micromojo/optim.mojo` | `LARS` (`SGD`, `Muon`), `LAMB` (`Adam`, `AdamW`), and `OneCycle` |
 | `micromojo/random.mojo` | Seeded host RNG for initialization and shuffling |
 
 `Tensor` takes its element type as a parameter. Float-only ops such as `exp` and FP32-only ops such as `matmul` check the type at compile time. `Tensor.map[f]` runs any `def(S, S) -> S` elementwise on either device.
@@ -29,6 +29,45 @@ opt.zero_grad()
 loss.backward()
 opt.step()
 ```
+
+## 1-cycle training
+
+`OneCycle`, beside the optimizers, implements the original three-phase linear
+[1-cycle policy](https://sgugger.github.io/the-1cycle-policy.html): learning rate
+rises from `max_lr/div` to `max_lr`, returns to its starting value, then falls
+to `max_lr/div/final_div`. Momentum moves high → low → high and stays high in
+the final phase. With Adam/AdamW it schedules `beta1`; `beta2` and weight decay
+stay unchanged. AdamW already implements decoupled weight decay.
+
+```mojo
+from micromojo import AdamW, OneCycle
+
+var opt = AdamW(model.parameters(), weight_decay=0.01)
+var cycle = OneCycle(total_steps=100, max_lr=3e-3)
+for step in range(100):
+    opt.zero_grad()
+    var loss = cross_entropy(model(x), labels)
+    loss.backward()
+    cycle.apply(opt, step)  # immediately before the optimizer update
+    opt.step()
+```
+
+Defaults: `div=10`, `final_div=100`, `anneal_pct=0.1`, momentum `0.95 → 0.85 → 0.95`.
+The final phase gets `max(1, floor((total_steps-1)*anneal_pct))` update intervals;
+the remaining intervals are split as evenly as possible between rise and fall.
+At least four updates and a nonempty rise/fall/tail are required. Steps are
+zero-based and out-of-range steps raise rather than silently extending the cycle.
+`cycle(step)` returns `(lr, momentum)` without mutation. `apply` also supports
+SGD, Muon, LARS, and LAMB; pass `cycle_momentum=False` to change only the LR.
+There is no scheduler cursor: resume with the original configuration and global
+update index, together with the restored optimizer/model state. Count optimizer
+updates, not microbatches when accumulating gradients.
+
+This supplies the training policy used to investigate
+[super-convergence with AdamW](https://www.fast.ai/posts/2018-07-02-adam-weight-decay.html),
+not a convergence or scaling guarantee. Tune `max_lr` and regularization for the
+model and data. `pixi run --locked test-one-cycle` checks the schedule and actual
+GPU SGD/AdamW updates, including changing-beta bias correction and decoupled decay.
 
 ## Check it end to end
 

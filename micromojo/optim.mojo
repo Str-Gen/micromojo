@@ -3,6 +3,7 @@
 As upstream, SGD and Muon are configurations of LARS, and Adam and AdamW of LAMB.
 """
 
+from std.math import isfinite
 from .tensor import Tensor
 
 comptime F32 = Tensor[DType.float32]
@@ -242,3 +243,78 @@ def AdamW(
     weight_decay: Float64 = 0.01,
 ) raises -> LAMB:
     return LAMB(params, lr, b1, b2, eps, weight_decay, True)
+
+
+struct OneCycle(Copyable):
+    """Three-phase linear 1-cycle policy, evaluated before each optimizer update.
+
+    LR: max_lr/div -> max_lr -> max_lr/div -> max_lr/div/final_div.
+    Momentum: high -> low -> high, then held high during the final anneal.
+    Steps are zero-based in [0, total_steps); no hidden cursor or optimizer reset.
+    """
+
+    var total_steps: Int
+    var peak_step: Int
+    var anneal_step: Int
+    var max_lr: Float64
+    var initial_lr: Float64
+    var final_lr: Float64
+    var max_momentum: Float64
+    var min_momentum: Float64
+
+    def __init__(
+        out self,
+        total_steps: Int,
+        max_lr: Float64,
+        *,
+        div: Float64 = 10,
+        final_div: Float64 = 100,
+        anneal_pct: Float64 = 0.1,
+        max_momentum: Float64 = 0.95,
+        min_momentum: Float64 = 0.85,
+    ) raises:
+        if total_steps < 4 or not isfinite(max_lr) or not max_lr > 0:
+            raise Error("OneCycle needs at least four updates and a finite positive max_lr")
+        if not isfinite(div) or not isfinite(final_div) or not (div >= 1 and final_div >= 1):
+            raise Error("OneCycle divisors must be finite and at least one")
+        if not (anneal_pct > 0 and anneal_pct < 1):
+            raise Error("OneCycle anneal_pct must be between zero and one")
+        if not (min_momentum >= 0 and min_momentum <= max_momentum and max_momentum < 1):
+            raise Error("OneCycle needs 0 <= min_momentum <= max_momentum < 1")
+        self.total_steps = total_steps
+        self.anneal_step = total_steps - 1 - max(1, Int(Float64(total_steps - 1) * anneal_pct))
+        self.peak_step = self.anneal_step // 2
+        if self.peak_step < 1:
+            raise Error("OneCycle leaves too few updates before the final anneal")
+        self.max_lr = max_lr
+        self.initial_lr = max_lr / div
+        self.final_lr = self.initial_lr / final_div
+        self.max_momentum = max_momentum
+        self.min_momentum = min_momentum
+
+    def __call__(self, step: Int) raises -> Tuple[Float64, Float64]:
+        """Return (learning rate, momentum); steps outside the cycle are errors."""
+        if step < 0 or step >= self.total_steps:
+            raise Error("OneCycle step is outside [0, total_steps)")
+        if step > self.anneal_step:
+            var t = Float64(step - self.anneal_step) / Float64(self.total_steps - 1 - self.anneal_step)
+            return (self.initial_lr * (1 - t) + self.final_lr * t, self.max_momentum)
+        var t = Float64(step) / Float64(self.peak_step) if step <= self.peak_step else (
+            Float64(self.anneal_step - step) / Float64(self.anneal_step - self.peak_step)
+        )
+        return (self.initial_lr * (1 - t) + self.max_lr * t, self.max_momentum * (1 - t) + self.min_momentum * t)
+
+    def apply(self, mut optimizer: LARS, step: Int, *, cycle_momentum: Bool = True) raises:
+        var lr, momentum = self(step)
+        if cycle_momentum:
+            # SGD defaults to no momentum buffers; enabling momentum must create them.
+            if momentum != 0 and not optimizer.b:
+                optimizer.b = _zeros_like(optimizer.params)
+            optimizer.momentum = momentum
+        optimizer.lr = lr
+
+    def apply(self, mut optimizer: LAMB, step: Int, *, cycle_momentum: Bool = True) raises:
+        var lr, momentum = self(step)
+        optimizer.lr = lr
+        if cycle_momentum:
+            optimizer.b1 = momentum

@@ -4,4 +4,4 @@ from .device import Device
 from .tensor import Tensor
 from .random import RNG
 from .nn import Conv2d, Linear, cross_entropy, log_softmax, max_pool2d
-from .optim import Adam, AdamW, LAMB, LARS, Muon, Optimizer, SGD, newton_schulz
+from .optim import Adam, AdamW, LAMB, LARS, Muon, OneCycle, Optimizer, SGD, newton_schulz
