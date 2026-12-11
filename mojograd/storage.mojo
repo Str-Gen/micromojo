@@ -111,7 +111,7 @@ def _simd_evaluate[
 ](x: SIMD[DType.float32, w], y: SIMD[DType.float32, w], s: Float32, t: Float32) -> SIMD[
     DType.float32, w
 ]:
-    # Mirrors `_evaluate` exactly, including NaN and signed-zero handling.
+    # The one definition of these ops; `_evaluate` calls it with `w=1`.
     comptime if op == ADD:
         return x + y
     elif op == SUB:
@@ -1148,31 +1148,24 @@ def _evaluate[
         for j in range(i * _BLOCK, min((i + 1) * _BLOCK, n)):
             total += a[unsafe_offset=j]
         return total
-    elif op == SCALE:
-        return a[unsafe_offset=i] * s
+    elif op == SCALE or op == RELU:
+        var x = a[unsafe_offset=i]
+        return _simd_evaluate[op, 1](x, x, s, t)[0]
     elif op == INV_NORM:
         return 1 / (sqrt(a[unsafe_offset=i]) + s)
-    elif op == RELU:
-        var x = a[unsafe_offset=i]
-        return x if x > 0 else 0
     elif RECIPROCAL <= op <= LOG2 or op == SIGMOID or op == TANH:
         return _float_unary[op](a[unsafe_offset=i])
     else:
         var x = a[unsafe_offset=i if n != 1 else 0]
         var y = b[unsafe_offset=i if k != 1 else 0]
-        comptime if op == ADD:
-            return x + y
-        elif op == SUB:
-            return x - y
-        elif op == MUL:
-            return x * y
+        comptime if _simd_op[op]():
+            return _simd_evaluate[op, 1](x, y, s, t)[0]
         elif op == EQUAL:
             return 1 if x == y else 0
         elif op == MASK_EQUAL:
             return y if x == s else 0
-        elif op == AXPBY:
-            return s * x + t * y
-        elif op == LARS_RATIO or op == LAMB_RATIO:
+        else:
+            comptime assert op == LARS_RATIO or op == LAMB_RATIO
             var weight_norm = sqrt(x)
             var update_norm = sqrt(y)
             if weight_norm > 0 and update_norm > 0:
@@ -1181,11 +1174,6 @@ def _evaluate[
                 else:
                     return weight_norm / update_norm
             return 1
-        elif op == DIV_SQRT:
-            return x / (sqrt(y) + s)
-        else:
-            comptime assert op == RELU_BACK
-            return x if y > 0 else 0
 
 
 def _kernel[
