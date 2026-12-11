@@ -1317,9 +1317,9 @@ def _remap[
     dims: ImmPointer[Int64, _],
     rank: Int,
     repeats: Int,
-    kind: Int = _REDUCE_GENERAL,
-    groups: Int = 0,
-    inner: Int = 1,
+    kind: Int,
+    groups: Int,
+    inner: Int,
 ) -> Float32:
     comptime if reduce:
         if kind == _REDUCE_TRAILING:

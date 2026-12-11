@@ -96,14 +96,12 @@ struct _IndexMap(Copyable):
     var axes: List[_IndexAxis]
     var offset: Int
 
-    def __init__(
-        out self, var shape: List[Int], strides: List[Int], offset: Int = 0
-    ):
+    def __init__(out self, var shape: List[Int], strides: List[Int]):
         self.axes = List[_IndexAxis](capacity=len(shape))
         for axis in range(len(shape)):
             self.axes.append(_IndexAxis(strides[axis], 0, 1, shape[axis]))
         self.shape = shape^
-        self.offset = offset
+        self.offset = 0
 
     def is_interval(self, size: Int) -> Bool:
         var dense = _dense_strides(self.shape, size)
