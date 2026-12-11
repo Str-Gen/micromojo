@@ -1,6 +1,5 @@
 """Byte-level BPE for the ASCII prompt path of GGUF tokenizers."""
 
-from ._safe_header import _append_utf8
 from .gguf import GGUFArchive
 
 
@@ -16,9 +15,7 @@ def _symbols() raises -> List[String]:
         if not _direct_byte(byte):
             code = escaped
             escaped += 1
-        var data = List[UInt8]()
-        _append_utf8(data, code)
-        symbols.append(String(from_utf8=Span(data)))
+        symbols.append(String(Codepoint(unsafe_unchecked_codepoint=UInt32(code))))
     return symbols^
 
 
