@@ -2718,7 +2718,18 @@ struct _Array(Copyable):
 comptime _FUSION_STEPS = 3
 
 
-def _fused_pointwise(
+@always_inline
+def _fused_load[
+    w: Int
+](p: ImmPointer[Float32, _], index: Int, scalar: Bool) -> SIMD[DType.float32, w]:
+    if scalar:
+        return SIMD[DType.float32, w](p[unsafe_offset=0])
+    return p.unsafe_offset(index).unsafe_load[width=w]()
+
+
+def _fused_pointwise[
+    w: Int = 1
+](
     index: Int,
     a: ImmPointer[Float32, _],
     b: ImmPointer[Float32, _],
@@ -2726,32 +2737,34 @@ def _fused_pointwise(
     d: ImmPointer[Float32, _],
     program: UInt32,
     scalars: UInt32,
-) -> Float32:
-    var value = a[unsafe_offset=0 if scalars & 1 else index]
+) -> SIMD[DType.float32, w]:
+    """Lanes `[index, index + w)` of a fused chain; every lane gets the same
+    operations as a lone element would."""
+    var value = _fused_load[w](a, index, Bool(scalars & 1))
     comptime for step in range(_FUSION_STEPS):
         var instruction = (program >> UInt32(8 * step)) & 255
         var op = instruction & 15
         if op == RELU:
-            value = _simd_evaluate[RELU, 1](value, value, 1, 1)[0]
+            value = _simd_evaluate[RELU, w](value, value, 1, 1)
         elif op == RECIPROCAL:
-            value = _float_unary[RECIPROCAL](value)
+            value = _float_lanes[RECIPROCAL, w](value)
         elif op != 0:
             var slot = Int((instruction >> 4) & 3)
-            var i = 0 if scalars & (UInt32(1) << UInt32(slot)) else index
-            var rhs = b[unsafe_offset=i] if slot == 1 else (
-                c[unsafe_offset=i] if slot == 2 else d[unsafe_offset=i]
+            var scalar = Bool(scalars & (UInt32(1) << UInt32(slot)))
+            var rhs = _fused_load[w](
+                b if slot == 1 else (c if slot == 2 else d), index, scalar
             )
             var left = rhs if instruction & 64 else value
             var right = value if instruction & 64 else rhs
             match op:
                 case == ADD:
-                    value = left + right
+                    value = _simd_evaluate[ADD, w](left, right, 1, 1)
                 case == SUB:
-                    value = left - right
+                    value = _simd_evaluate[SUB, w](left, right, 1, 1)
                 case == MUL:
-                    value = left * right
+                    value = _simd_evaluate[MUL, w](left, right, 1, 1)
                 case == RELU_BACK:
-                    value = _simd_evaluate[RELU_BACK, 1](left, right, 1, 1)[0]
+                    value = _simd_evaluate[RELU_BACK, w](left, right, 1, 1)
     return value
 
 
@@ -2767,7 +2780,7 @@ def _fused_pointwise_kernel(
 ):
     var i = global_idx.x
     if i < Int(size):
-        dst[unsafe_offset=i] = _fused_pointwise(i, a, b, c, d, program, scalars)
+        dst[unsafe_offset=i] = _fused_pointwise(i, a, b, c, d, program, scalars)[0]
 
 
 def _run_fused_pointwise(
@@ -2814,13 +2827,25 @@ def _run_fused_pointwise(
         MutUntrackedOrigin
     ]()
     var out = data.unsafe_ptr()
+    comptime W = _SIMD_WIDTH
+    var chunks = _cpu_chunks(size, 4)
+    var chunk = ceildiv(ceildiv(size, chunks), W) * W
 
-    def element(i: Int) {imm}:
-        out[unsafe_offset=i] = _fused_pointwise(
-            i, pa, pb, pc, pd, program, scalars
-        )
+    def work(t: Int) {imm}:
+        var i = t * chunk
+        var stop = min(i + chunk, size)
+        while i + W <= stop:
+            out.unsafe_offset(i).unsafe_store(
+                _fused_pointwise[W](i, pa, pb, pc, pd, program, scalars)
+            )
+            i += W
+        while i < stop:
+            out[unsafe_offset=i] = _fused_pointwise(
+                i, pa, pb, pc, pd, program, scalars
+            )[0]
+            i += 1
 
-    _parallel_for(size, element, 4)
+    sync_parallelize(work, ceildiv(size, chunk))
     _ = a
     _ = b
     _ = c
