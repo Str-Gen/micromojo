@@ -1523,6 +1523,25 @@ comptime _REDUCE_TARGET_BLOCKS = 1024
 comptime _REDUCE_MIN_SPAN = 4 * _REDUCE_THREADS
 
 
+@always_inline
+def _block_sum(tid: Int, total: Float32) -> Float32:
+    """Sum one value per thread of a `_REDUCE_THREADS` block with a
+    shared-memory tree; every thread gets the result."""
+    var partial = stack_allocation[
+        _REDUCE_THREADS, Float32, address_space=AddressSpace.SHARED
+    ]()
+    partial[unsafe_offset=tid] = total
+    barrier()
+    comptime width = _REDUCE_THREADS // 2
+    comptime for level in range(8):
+        comptime half = width >> level
+        comptime if half > 0:
+            if tid < half:
+                partial[unsafe_offset=tid] += partial[unsafe_offset=tid + half]
+            barrier()
+    return partial[unsafe_offset=0]
+
+
 def _sum_block_kernel(
     src: ImmPointer[Float32, ImmUntrackedOrigin],
     dims: ImmPointer[Int64, ImmUntrackedOrigin],
@@ -1545,9 +1564,6 @@ def _sum_block_kernel(
     var start = chunk * Int(span)
     var stop = min(Int(repeats), start + Int(span))
     var tid = thread_idx.x
-    var partial = stack_allocation[
-        _REDUCE_THREADS, Float32, address_space=AddressSpace.SHARED
-    ]()
     var total: Float32 = 0
     if inner > 0:
         for i in range(start + tid, stop, _REDUCE_THREADS):
@@ -1561,17 +1577,9 @@ def _sum_block_kernel(
             total += src[
                 unsafe_offset=_reduction_offset(group, i, dims, Int(rank))
             ]
-    partial[unsafe_offset=tid] = total
-    barrier()
-    comptime width = _REDUCE_THREADS // 2
-    comptime for level in range(8):
-        comptime half = width >> level
-        comptime if half > 0:
-            if tid < half:
-                partial[unsafe_offset=tid] += partial[unsafe_offset=tid + half]
-            barrier()
+    var sum = _block_sum(tid, total)
     if tid == 0:
-        dst[unsafe_offset=block_idx.x] = partial[unsafe_offset=0]
+        dst[unsafe_offset=block_idx.x] = sum
 
 
 def _sum_rows_kernel(
@@ -1599,24 +1607,13 @@ def _sum_squares_kernel(
     var start = block_idx.x * Int(span)
     var stop = min(Int(size), start + Int(span))
     var tid = thread_idx.x
-    var partial = stack_allocation[
-        _REDUCE_THREADS, Float32, address_space=AddressSpace.SHARED
-    ]()
     var total: Float32 = 0
     for i in range(start + tid, stop, _REDUCE_THREADS):
         var x = src[unsafe_offset=i]
         total += x * x
-    partial[unsafe_offset=tid] = total
-    barrier()
-    comptime width = _REDUCE_THREADS // 2
-    comptime for level in range(8):
-        comptime half = width >> level
-        comptime if half > 0:
-            if tid < half:
-                partial[unsafe_offset=tid] += partial[unsafe_offset=tid + half]
-            barrier()
+    var sum = _block_sum(tid, total)
     if tid == 0:
-        dst[unsafe_offset=Int(slot) + block_idx.x] = partial[unsafe_offset=0]
+        dst[unsafe_offset=Int(slot) + block_idx.x] = sum
 
 
 def _clip_finish_kernel(
@@ -1627,23 +1624,12 @@ def _clip_finish_kernel(
     max_norm: Float32,
 ):
     var tid = thread_idx.x
-    var partial = stack_allocation[
-        _REDUCE_THREADS, Float32, address_space=AddressSpace.SHARED
-    ]()
     var total: Float32 = 0
     for i in range(tid, Int(count), _REDUCE_THREADS):
         total += partials[unsafe_offset=i]
-    partial[unsafe_offset=tid] = total
-    barrier()
-    comptime width = _REDUCE_THREADS // 2
-    comptime for level in range(8):
-        comptime half = width >> level
-        comptime if half > 0:
-            if tid < half:
-                partial[unsafe_offset=tid] += partial[unsafe_offset=tid + half]
-            barrier()
+    var sum = _block_sum(tid, total)
     if tid == 0:
-        var value = sqrt(partial[unsafe_offset=0])
+        var value = sqrt(sum)
         norm[unsafe_offset=0] = value
         coefficient[unsafe_offset=0] = min(
             Float32(1), max_norm / (value + Float32(1e-6))
