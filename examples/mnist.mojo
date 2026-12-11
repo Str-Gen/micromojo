@@ -2,14 +2,14 @@
 
     pixi run mnist -- [linear|cnn] [cpu|gpu] [steps]
 
-Reads the four IDX files from `$MNIST_DIR` (default ~/.cache/mojograd/mnist).
+Reads the four IDX files from `$MNIST_DIR` (default ~/.cache/micromojo/mnist).
 """
 
 from std.os import getenv
 from std.sys import argv
 from std.time import perf_counter_ns
 
-from mojograd import AdamW, Conv2d, Device, Linear, RNG, Tensor, cross_entropy, max_pool2d
+from micromojo import AdamW, Conv2d, Device, Linear, RNG, Tensor, cross_entropy, max_pool2d
 
 comptime F32 = Tensor[DType.float32]
 
@@ -115,7 +115,7 @@ def main() raises:
     var kind = String(args[1]) if len(args) > 1 else "linear"
     var device = Device.gpu() if len(args) > 2 and args[2] == "gpu" else Device()
     var steps = Int(args[3]) if len(args) > 3 else 300
-    var dir = getenv("MNIST_DIR", getenv("HOME") + "/.cache/mojograd/mnist")
+    var dir = getenv("MNIST_DIR", getenv("HOME") + "/.cache/micromojo/mnist")
     var rng = RNG(0)
     print(kind, "on", device.name())
     if kind == "cnn":

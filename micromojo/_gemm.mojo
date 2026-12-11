@@ -308,7 +308,7 @@ def _gemm_kernel[
         Float32,
         address_space=AddressSpace.SHARED,
         alignment=16,
-        name="mojograd_gemm_smem",
+        name="micromojo_gemm_smem",
     ]()
     var Bs = As.unsafe_offset(stages * LoadA.SLICE)
 

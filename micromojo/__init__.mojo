@@ -1,4 +1,4 @@
-"""mojograd: tensors, autograd, layers and optimizers on any MAX device."""
+"""micromojo: tensors, autograd, layers and optimizers on any MAX device."""
 
 from .device import Device
 from .tensor import Tensor

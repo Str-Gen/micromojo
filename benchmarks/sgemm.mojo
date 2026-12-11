@@ -1,10 +1,10 @@
 """Kernel-level FP32 GEMM micro-benchmark against a cuBLAS reference.
 
 Run with `pixi run -e bench bench-sgemm [iterations] [filter]`. Each case
-checks mojograd's `gpu_gemm` against cuBLAS on random inputs, then times
+checks micromojo's `gpu_gemm` against cuBLAS on random inputs, then times
 both with back-to-back launches and one synchronization, so the numbers
 reflect device throughput rather than host overhead. cuBLAS is only a
-measuring stick: mojograd never links it.
+measuring stick: micromojo never links it.
 """
 
 from std.random import random_float64, seed
@@ -14,7 +14,7 @@ from max.gpu.host import DeviceBuffer, DeviceContext
 from layout import TileTensor, row_major
 from linalg.matmul.vendor import blas as vendor_blas
 
-from mojograd._gemm import gpu_gemm
+from micromojo._gemm import gpu_gemm
 
 
 @fieldwise_init
@@ -38,7 +38,7 @@ def _random(ctx: DeviceContext, count: Int) raises -> DeviceBuffer[DType.float32
     return dev^
 
 
-def _mojograd(
+def _micromojo(
     ctx: DeviceContext,
     shape: Case,
     a: DeviceBuffer[DType.float32],
@@ -96,7 +96,7 @@ def _run[
     comptime if reference:
         _cublas(ctx, shape, a, b, c)
     else:
-        _mojograd(ctx, shape, a, b, c)
+        _micromojo(ctx, shape, a, b, c)
 
 
 def _time[
@@ -170,7 +170,7 @@ def main() raises:
     cases.append(Case("odd-NN", 3001, 2999, 1531, False, False))
 
     print(
-        "case                  m     n     k   mojograd_TF  cublas_TF  ratio "
+        "case                  m     n     k   micromojo_TF cublas_TF  ratio "
         " err/sqrt(k)"
     )
     for shape in cases:
@@ -180,7 +180,7 @@ def main() raises:
         var b = _random(ctx, shape.k * shape.n)
         var c = ctx.enqueue_create_buffer[DType.float32](shape.m * shape.n)
         var ref_c = ctx.enqueue_create_buffer[DType.float32](shape.m * shape.n)
-        _mojograd(ctx, shape, a, b, c)
+        _micromojo(ctx, shape, a, b, c)
         _cublas(ctx, shape, a, b, ref_c)
         ctx.synchronize()
         var err = _max_error(ctx, c, ref_c, shape.m * shape.n, shape.k)

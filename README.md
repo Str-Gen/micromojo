@@ -1,4 +1,4 @@
-# mojograd
+# micromojo
 
 A small Mojo tensor library: tensors, reverse-mode autograd, layers, optimizers and an FP32 SGEMM. The same code runs on CPU and GPU. Semantics follow [tinygrad](https://docs.tinygrad.org/tensor/).
 
@@ -8,17 +8,17 @@ A small Mojo tensor library: tensors, reverse-mode autograd, layers, optimizers 
 
 | File | Contents |
 |---|---|
-| `mojograd/device.mojo` | `Device`, upload and download, `launch`, strided offsets |
-| `mojograd/tensor.mojo` | `Tensor[dtype]`: pointwise, reductions, movement, matmul, im2col, autograd |
-| `mojograd/_gemm.mojo` | FP32 GEMM, `C = op(A) @ op(B)`, batched |
-| `mojograd/nn.mojo` | `Linear`, `Conv2d`, `max_pool2d`, `log_softmax`, `cross_entropy` |
-| `mojograd/optim.mojo` | `LARS` (`SGD`, `Muon`) and `LAMB` (`Adam`, `AdamW`), as in tinygrad |
-| `mojograd/random.mojo` | Seeded host RNG for initialization and shuffling |
+| `micromojo/device.mojo` | `Device`, upload and download, `launch`, strided offsets |
+| `micromojo/tensor.mojo` | `Tensor[dtype]`: pointwise, reductions, movement, matmul, im2col, autograd |
+| `micromojo/_gemm.mojo` | FP32 GEMM, `C = op(A) @ op(B)`, batched |
+| `micromojo/nn.mojo` | `Linear`, `Conv2d`, `max_pool2d`, `log_softmax`, `cross_entropy` |
+| `micromojo/optim.mojo` | `LARS` (`SGD`, `Muon`) and `LAMB` (`Adam`, `AdamW`), as in tinygrad |
+| `micromojo/random.mojo` | Seeded host RNG for initialization and shuffling |
 
 `Tensor` takes its element type as a parameter. Float-only ops such as `exp` and FP32-only ops such as `matmul` check the type at compile time. `Tensor.map[f]` runs any `def(S, S) -> S` elementwise on either device.
 
 ```mojo
-from mojograd import AdamW, Device, Linear, RNG, Tensor, cross_entropy
+from micromojo import AdamW, Device, Linear, RNG, Tensor, cross_entropy
 
 var device = Device.gpu()  # or Device()
 var rng = RNG(0)
@@ -32,7 +32,15 @@ opt.step()
 
 ## Check it end to end
 
-`examples/mnist.mojo` trains a linear classifier or a small CNN on MNIST on either device. Point `MNIST_DIR` at the four extracted IDX files (default `~/.cache/mojograd/mnist`).
+`examples/mnist.mojo` trains a linear classifier or a small CNN on MNIST on either device. It reads the four extracted IDX files from `MNIST_DIR` (default `~/.cache/micromojo/mnist`):
+
+```sh
+export MNIST_DIR="${MNIST_DIR:-$HOME/.cache/micromojo/mnist}"
+mkdir -p "$MNIST_DIR" && cd "$MNIST_DIR"
+for name in {train,t10k}-{images-idx3,labels-idx1}-ubyte; do
+    [ -s "$name" ] || curl -fL "https://storage.googleapis.com/cvdf-datasets/mnist/$name.gz" | gzip -dc > "$name"
+done
+```
 
 ```sh
 pixi run mnist -- linear cpu 300
@@ -52,4 +60,4 @@ CPU and GPU loss curves agree to about 1e-3.
 
 `pixi run -e bench bench-sgemm` compares the GPU SGEMM with cuBLAS.
 
-The rest of the earlier implementation is in git history at `main` (`1a7ba4c`), as listed in [parked/README.md](parked/README.md).
+micromojo was extracted from mojograd. The fuller tinygrad-parity implementation (ONNX, GGUF, LLM decode, sharding, TinyJit, checkpoints, the parity gate) is in this repository's history at `1a7ba4c`.
