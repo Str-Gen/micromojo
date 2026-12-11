@@ -1939,7 +1939,8 @@ def jit_symbolic(fixture: Fixture) raises:
     assert_equal(jit.compilation_count(), 0)
     var extents = [2, 4, 3, 2]
     var labels = ["size_2", "size_4", "size_3", "size_2_again"]
-    var compilations = [1, 2, 3, 3]
+    # One symbolic plan serves every binding, as tinygrad's jit cache does.
+    var compilations = [1, 1, 1, 1]
     for i in range(len(extents)):
         var a = left.slice([Slice(), Slice(stop=extents[i])])
         var b = right.slice([Slice(stop=extents[i])])
@@ -1948,7 +1949,7 @@ def jit_symbolic(fixture: Fixture) raises:
         fixture.emit(labels[i], result.to_tensor())
     with assert_raises():
         _ = jit([small.copy(), bad.copy()])
-    assert_equal(jit.compilation_count(), 3)
+    assert_equal(jit.compilation_count(), 1)
 
 
 def _captured_train_step(

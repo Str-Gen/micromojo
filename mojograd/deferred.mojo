@@ -6,7 +6,7 @@ from std.memory import ArcPointer
 from std.time import perf_counter_ns
 
 from .layout import Slice, _Layout, _expand, _permute, _size, _slice
-from .pointwise import RECIPROCAL
+from .pointwise import RECIPROCAL, SQRT
 from .reduction import _Reduction, _all_axes, _swap_last_axes
 from .storage import (
     GPU,
@@ -183,6 +183,8 @@ struct _Expression:
             return "matmul"
         if self.op == RECIPROCAL:
             return "reciprocal"
+        if self.op == SQRT:
+            return "sqrt"
         if self.op == RELU:
             return "relu"
         if self.op == RELU_BACK:
@@ -279,6 +281,8 @@ struct _Expression:
                 return self._operand(0).matmul(self._operand(1))
             case == RECIPROCAL:
                 return self._operand(0).reciprocal()
+            case == SQRT:
+                return self._operand(0).sqrt()
             case == RELU:
                 return self._operand(0).relu()
             case == RELU_BACK:
@@ -475,6 +479,9 @@ struct DeferredTensor(Copyable):
 
     def reciprocal(self) -> Self:
         return self._unary[RECIPROCAL]()
+
+    def sqrt(self) -> Self:
+        return self._unary[SQRT]()
 
     def relu(self) -> Self:
         return self._unary[RELU]()
@@ -736,6 +743,13 @@ def _propagate(
                 )
                 update = grad * (
                     output * output * grad._filled(_Layout([], 1), -1)
+                )
+            case == SQRT:
+                var output = _expression_view(
+                    (node.copy(), _Layout(node[].shape.copy(), node[].size))
+                )
+                update = grad * (
+                    output.reciprocal() * grad._filled(_Layout([], 1), 0.5)
                 )
             case == _SUM:
                 var plan = _Reduction(input[1].shape, node[].sum_axes, True)

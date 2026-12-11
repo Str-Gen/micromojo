@@ -332,7 +332,7 @@ BEHAVIORS = [
      "oracle-pass", "blocked", "FP32 fresh buffers and reversed views replay a fused plan with explicit cache invalidation"),
     ("jit_symbolic", 18, "TinyJit", "backend/test_symbolic_jit::TestSymbolicJit.test_matmul",
      "Dimension + TinyJit", "tests/run_fixtures.mojo:jit_symbolic",
-     "oracle-pass", "blocked", "bounded shared matmul extent, one native schedule per concrete binding, invalid bindings rejected"),
+     "oracle-pass", "blocked", "bounded shared matmul extent, one symbolic native schedule for every binding, invalid bindings rejected"),
     ("jit_training", 18, "TinyJit", "backend/test_jit::TestJit.test_jit_assign",
      "TinyJit + DeferredTensor.sgd_step", "tests/run_fixtures.mojo:jit_training",
      "oracle-pass", "blocked", "captured FP32 loss, first-order gradient, rebound state and repeated SGD updates"),

@@ -1,7 +1,23 @@
 from std.math import isnan
 from std.sys import argv
 from std.testing import assert_almost_equal, assert_equal, assert_raises
-from mojograd import AdamW, GPU, Muon, SGD, Slice, Tensor, TypedTensor
+from mojograd import (
+    AdamW,
+    CustomKernel,
+    DeferredTensor,
+    Dimension,
+    GPU,
+    Muon,
+    RNG,
+    SGD,
+    Slice,
+    Tensor,
+    TinyJit,
+    TypedTensor,
+    cross_entropy,
+    linear,
+)
+from mojograd.layout import _Layout
 from mojograd.storage import _Buffer
 
 
@@ -288,6 +304,154 @@ def test_movement_edges(factory: Factory) raises:
     assert_equal(leaf.sgd(1).values(), [2, -3, -2])
 
 
+# A full AdamW step captured once and replayed at several batch sizes.
+comptime _B1: Float32 = 0.9
+comptime _B2: Float32 = 0.999
+comptime _EPS: Float32 = 1e-8
+comptime _LR: Float32 = 0.01
+comptime _WD: Float32 = 0.01
+
+
+def _leaf(value: Tensor) raises -> Tensor:
+    return Tensor.from_typed(value.detach().as_typed(), requires_grad=True)
+
+
+def _linear_forward(inputs: List[Tensor]) raises -> Tensor:
+    return linear(inputs[0], inputs[1])
+
+
+def _linear_backward(
+    index: Int, grad: Tensor, inputs: List[Tensor]
+) raises -> Tensor:
+    var x = _leaf(inputs[0])
+    var w = _leaf(inputs[1])
+    var targets: List[Tensor] = [x.copy(), w.copy()]
+    return linear(x, w).gradient(targets, grad)[index].copy()
+
+
+def _labels(value: Tensor) raises -> TypedTensor[.int32]:
+    return value.detach().as_typed().cast[.int32]()
+
+
+def _xent_forward(inputs: List[Tensor]) raises -> Tensor:
+    return cross_entropy(inputs[0], _labels(inputs[1]))
+
+
+def _xent_backward(
+    index: Int, grad: Tensor, inputs: List[Tensor]
+) raises -> Tensor:
+    var logits = _leaf(inputs[0])
+    var targets: List[Tensor] = [logits.copy()]
+    return cross_entropy(logits, _labels(inputs[1])).gradient(targets, grad)[
+        0
+    ].copy()
+
+
+def _scalar(like: DeferredTensor, value: Float32) raises -> DeferredTensor:
+    return like._filled(_Layout([], 1), value)
+
+
+def _captured_adamw_step(
+    inputs: List[DeferredTensor], state: List[DeferredTensor]
+) raises -> List[DeferredTensor]:
+    """state: w1, b1, w2, b2, then their first and second moments, then the
+    two beta powers."""
+    var lin = CustomKernel("linear", _linear_forward, _linear_backward)
+    var xent = CustomKernel("cross_entropy", _xent_forward, _xent_backward)
+    ref x = inputs[0]
+    var batch = x.shape()[0]
+    var h = DeferredTensor.custom_kernel(lin, [x.copy(), state[0].copy()], [batch, 8])
+    h = (h + state[1]).relu()
+    var logits = DeferredTensor.custom_kernel(
+        lin, [h.copy(), state[2].copy()], [batch, 3]
+    ) + state[3]
+    var loss = DeferredTensor.custom_kernel(
+        xent, [logits.copy(), inputs[1].copy()], []
+    )
+    var params: List[DeferredTensor] = [
+        state[0].copy(), state[1].copy(), state[2].copy(), state[3].copy()
+    ]
+    var grads = loss.gradient(params)
+    ref one = state[12]
+    var power1 = state[12] * _scalar(one, _B1)
+    var power2 = state[13] * _scalar(one, _B2)
+    var c1 = (_scalar(one, 1) - power1).reciprocal()
+    var c2 = (_scalar(one, 1) - power2).reciprocal()
+    for i in range(4):
+        ref g = grads[i]
+        var first = state[4 + i] * _scalar(one, _B1) + g * _scalar(one, 1 - _B1)
+        var second = state[8 + i] * _scalar(one, _B2) + (g * g) * _scalar(
+            one, 1 - _B2
+        )
+        var direction = (first * c1) / ((second * c2).sqrt() + _scalar(
+            one, _EPS
+        )) + state[i] * _scalar(one, _WD)
+        state[i].assign(state[i] - direction * _scalar(one, _LR))
+        state[4 + i].assign(first)
+        state[8 + i].assign(second)
+    state[12].assign(power1)
+    state[13].assign(power2)
+    return [loss^]
+
+
+def _batch_mean(
+    inputs: List[DeferredTensor], state: List[DeferredTensor]
+) raises -> List[DeferredTensor]:
+    var rows = inputs[0].shape()[0]
+    return [inputs[0].sum() * _scalar(inputs[0], 1 / Float32(rows))]
+
+
+def test_captured_fallback(factory: Factory) raises:
+    # 1/batch is not affine in the batch, so each extent gets its own plan.
+    var jit = TinyJit[_batch_mean]([[Dimension("batch", 1, 8)]])
+    for rows in [2, 4, 2]:
+        var data = List[Float32](length=rows, fill=3)
+        var mean = jit([DeferredTensor(factory.tensor(data^, [rows]))])
+        assert_equal(mean[0].item(), 3)
+    assert_equal(jit.compilation_count(), 2)
+
+
+def test_captured_adamw(factory: Factory) raises:
+    var rng = RNG(7)
+    var w1 = Tensor.from_typed(rng.uniform([8, 6], -0.5, 0.5, device=factory.device), requires_grad=True)
+    var b1 = Tensor.from_typed(rng.uniform([8], -0.5, 0.5, device=factory.device), requires_grad=True)
+    var w2 = Tensor.from_typed(rng.uniform([3, 8], -0.5, 0.5, device=factory.device), requires_grad=True)
+    var b2 = Tensor.from_typed(rng.uniform([3], -0.5, 0.5, device=factory.device), requires_grad=True)
+    var params: List[Tensor] = [w1.copy(), b1.copy(), w2.copy(), b2.copy()]
+    var state = List[DeferredTensor]()
+    for p in params:
+        state.append(DeferredTensor(p, requires_grad=True))
+    for _ in range(2):
+        for p in params:
+            state.append(DeferredTensor(factory.tensor(List[Float32](length=p.numel(), fill=0), p.shape())))
+    state.append(DeferredTensor(factory.tensor([1], [1])))
+    state.append(DeferredTensor(factory.tensor([1], [1])))
+    var optimizer = AdamW(params, lr=_LR, weight_decay=_WD, b1=_B1, b2=_B2, eps=_EPS)
+    var batch = Dimension("batch", 1, 8)
+    var jit = TinyJit[_captured_adamw_step](
+        [[batch.copy(), Dimension(6)], [batch.copy()]]
+    )
+    for step, rows in enumerate([5, 3, 7, 4]):
+        var x = Tensor.from_typed(rng.uniform([rows, 6], -1, 1, device=factory.device))
+        var labels = List[Float32](capacity=rows)
+        for r in range(rows):
+            labels.append(Float32((r + step) % 3))
+        var y = factory.tensor(labels.copy(), [rows])
+        var eager_loss = cross_entropy(linear(linear(x, w1, b1.copy()).relu(), w2, b2.copy()), y.as_typed().cast[.int32]())
+        eager_loss.backward()
+        optimizer.optimizer.step()
+        optimizer.optimizer.zero_grad()
+        var captured = jit([DeferredTensor(x), DeferredTensor(y)], state)
+        assert_almost_equal(captured[0].item(), eager_loss.item(), atol=2e-6)
+        for i in range(4):
+            var expected = params[i].values()
+            var actual = state[i].values()
+            for j in range(len(expected)):
+                assert_almost_equal(actual[j], expected[j], atol=2e-6)
+    # The batch changed three times within its bounds; one plan served all.
+    assert_equal(jit.compilation_count(), 1)
+
+
 def main() raises:
     var factory = Factory(None)
     if len(argv()) > 1 and argv()[1] == "gpu":
@@ -305,6 +469,8 @@ def main() raises:
     test_matmul(factory)
     test_broadcast(factory)
     test_optimizer_edges(factory)
+    test_captured_adamw(factory)
+    test_captured_fallback(factory)
     check_optimizers(
         factory,
         [2, 3],
