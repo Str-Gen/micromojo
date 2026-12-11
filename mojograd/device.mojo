@@ -10,11 +10,14 @@ by-reference capture would read the launcher's stack after it returned.
 from std.memory import ArcPointer
 from std.sys import has_accelerator, simd_width_of
 from std.utils import IndexList
-from max.algorithm import elementwise
+from std.math import ceildiv
+from std.sys import num_logical_cores
+from max.algorithm import elementwise, sync_parallelize
 from max.gpu.host import DeviceBuffer, DeviceContext
 from layout import Coord
 
 comptime MAX_RANK = 6
+comptime _GRAIN = 1 << 14  # work units per CPU task
 comptime Dims = IndexList[MAX_RANK]
 comptime Ptr[dt: DType] = MutPointer[Scalar[dt], MutUntrackedOrigin]
 comptime Kernel = (def[width: Int, alignment: Int = 1](Coord[...]) -> None)
@@ -70,15 +73,35 @@ struct Device(Copyable, Equatable):
         self.ctx[].synchronize()
         return res^
 
-    def launch[F: Kernel & RegisterPassable & ImplicitlyCopyable, //](self, n: Int, f: F) raises:
-        """Run `f` over `[0, n)` on this device. The single CPU/GPU branch."""
+    def launch[F: Kernel & RegisterPassable & ImplicitlyCopyable, //](self, n: Int, f: F, cost: Int = 1) raises:
+        """Run `f` over `[0, n)` on this device. The single CPU/GPU branch.
+
+        `cost` estimates work per index. MAX's CPU `elementwise` sizes its
+        thread split for cheap elements, so costly ones get an explicit split.
+        """
         if n <= 0:
             return
+        comptime W = simd_width_of[DType.float32]()
         if self.is_gpu:
             comptime if has_accelerator():
                 elementwise[1, target="gpu"](f, Coord(n), self.ctx[])
+        elif cost <= 1:
+            elementwise[W, target="cpu"](f, Coord(n), self.ctx[])
         else:
-            elementwise[simd_width_of[DType.float32](), target="cpu"](f, Coord(n), self.ctx[])
+            var tasks = max(1, min(4 * num_logical_cores(), n * cost // _GRAIN, n))
+            var span = ceildiv(n, tasks)
+
+            def task(t: Int) {var}:
+                var i = t * span
+                var stop = min(i + span, n)
+                while i + W <= stop:
+                    f[W](Coord(i))
+                    i += W
+                while i < stop:
+                    f[1](Coord(i))
+                    i += 1
+
+            sync_parallelize(task, ceildiv(n, span))
 
 
 @always_inline
@@ -87,8 +110,9 @@ def offset(i: Int, shape: Dims, strides: Dims) -> Int:
     var o = 0
     var r = i
     comptime for d in reversed(range(MAX_RANK)):
-        o += (r % shape[d]) * strides[d]
-        r //= shape[d]
+        if shape[d] != 1:  # padded axes would cost a division each
+            o += (r % shape[d]) * strides[d]
+            r //= shape[d]
     return o
 
 

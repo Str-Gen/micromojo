@@ -4,7 +4,7 @@ A small Mojo tensor library: tensors, reverse-mode autograd, layers, optimizers 
 
 ## One code path for every device
 
-`Device()` is the host, through MAX's `DeviceContext(api="cpu")`. `Device.gpu()` is a GPU. Tensors live in `DeviceBuffer`s on both. Each op is a single closure that `Device.launch` hands to MAX's `elementwise`, so no kernel is written twice. The only per-device branch outside `launch` is the GEMM: our pipelined SGEMM on GPU and MAX's `linalg` matmul on CPU, behind one `gemm` call.
+`Device()` is the host, through MAX's `DeviceContext(api="cpu")`. `Device.gpu()` is a GPU. Tensors live in `DeviceBuffer`s on both. Each op is a single closure that `Device.launch` hands to MAX's `elementwise`, so no kernel is written twice. `launch` takes a per-index cost hint: MAX's CPU `elementwise` sizes its thread split for cheap elements, so costly kernels (reductions, `col2im`) are split with `sync_parallelize`. The only per-device branch outside `launch` is the GEMM: our pipelined SGEMM on GPU and MAX's `linalg` matmul on CPU, plus a split-K path for weight gradients with a deep reduction, behind one `gemm` call.
 
 | File | Contents |
 |---|---|
@@ -43,9 +43,9 @@ On a Ryzen 9 5950X and an RTX 5090, 300 AdamW steps at batch 128 give:
 
 | Model | Device | Train time | Test accuracy (first 2,000) |
 |---|---|---|---|
-| linear | CPU | 1.1 s | 88.4% |
+| linear | CPU | 0.39 s | 88.4% |
 | linear | GPU | 0.13 s | 88.4% |
-| CNN | CPU | 22 s | 96.4% |
+| CNN | CPU | 9.4 s | 96.5% |
 | CNN | GPU | 0.76 s | 96.4% |
 
 CPU and GPU loss curves agree to about 1e-3.

@@ -120,14 +120,22 @@ def _pointwise[op: Int, dt: DType](
     var po = ptr(res)
     var pa = ptr(a)
     var pb = ptr(b)
+    # Operands laid out like the output skip the index arithmetic.
+    var flat = Dims(0)
+    var stride = 1
+    for d in reversed(range(MAX_RANK)):
+        flat[d] = stride if shape[d] != 1 else 0
+        stride *= shape[d]
+    var da = sa == flat
+    var db = sb == flat
 
     def body[w: Int, al: Int = 1](c: Coord) {var}:
         var i0 = Int(c[0])
         comptime for l in range(w):
             var i = i0 + l
             po[unsafe_offset=i] = _apply[op, dt](
-                pa[unsafe_offset=offset(i, shape, sa)],
-                pb[unsafe_offset=offset(i, shape, sb)],
+                pa[unsafe_offset=i if da else offset(i, shape, sa)],
+                pb[unsafe_offset=i if db else offset(i, shape, sb)],
                 s,
                 t,
             )
@@ -170,7 +178,7 @@ def _reduce[op: Int, dt: DType](
                     acc = max(acc, v)
             po[unsafe_offset=i0 + l] = acc
 
-    device.launch(n_out * parts, body)
+    device.launch(n_out * parts, body, chunk)
 
 
 def _im2col[dt: DType](device: Device, res: DeviceBuffer[dt], x: DeviceBuffer[dt], g: List[Int]) raises:
@@ -230,7 +238,7 @@ def _col2im[dt: DType](device: Device, res: DeviceBuffer[dt], cols: DeviceBuffer
                     acc += pc[unsafe_offset=row * (C * KH * KW) + (ch * KH + kh) * KW + kw]
             po[unsafe_offset=i] = acc
 
-    device.launch(g[0] * C * H * W, body)
+    device.launch(g[0] * C * H * W, body, KH * KW)
 
 
 # ---------------------------------------------------------------- graph

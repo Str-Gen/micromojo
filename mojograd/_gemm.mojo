@@ -690,6 +690,69 @@ def cpu_gemm[
     _ = scratch^
 
 
+
+# Skinny outputs with a deep reduction (weight gradients over a large batch)
+# leave MAX's output-tiled CPU matmul with only a few tiles to spread across
+# cores. These shapes split the reduction across threads instead.
+comptime _DEEP_MAX_OUTPUT = 1 << 15
+comptime _DEEP_MIN_DEPTH = 1 << 13
+comptime _DEEP_MIN_SPAN = 1 << 10
+
+
+def cpu_deep_gemm_shape(m: Int, n: Int, k: Int, batches: Int) -> Bool:
+    return batches == 1 and m * n <= _DEEP_MAX_OUTPUT and k >= _DEEP_MIN_DEPTH
+
+
+def cpu_deep_gemm_at(
+    a: ImmPointer[Float32, _],
+    b: ImmPointer[Float32, _],
+    c: MutPointer[Float32, _],
+    m: Int,
+    n: Int,
+    k: Int,
+):
+    """`c[m, n] = a[k, m].T @ b[k, n]` as per-thread outer-product partials
+    over slices of `k`, summed in slice order."""
+    comptime W = simd_width_of[DType.float32]()
+    var chunks = max(1, min(num_logical_cores(), k // _DEEP_MIN_SPAN))
+    var span = ceildiv(k, chunks)
+    var size = m * n
+    var partial = List[Float32](length=chunks * size, fill=0)
+    var acc_base = partial.unsafe_ptr()
+
+    def work(t: Int) {imm}:
+        var acc = acc_base.unsafe_offset(t * size)
+        for kk in range(t * span, min(k, (t + 1) * span)):
+            var a_row = a.unsafe_offset(kk * m)
+            var b_row = b.unsafe_offset(kk * n)
+            for i in range(m):
+                var av = a_row[unsafe_offset=i]
+                var c_row = acc.unsafe_offset(i * n)
+                var j = 0
+                while j + W <= n:
+                    var cv = c_row.unsafe_offset(j).unsafe_load[width=W]()
+                    var bv = b_row.unsafe_offset(j).unsafe_load[width=W]()
+                    c_row.unsafe_offset(j).unsafe_store(
+                        bv.fma(SIMD[DType.float32, W](av), cv)
+                    )
+                    j += W
+                while j < n:
+                    c_row[unsafe_offset=j] += av * b_row[unsafe_offset=j]
+                    j += 1
+
+    sync_parallelize(work, chunks)
+    var stride = ceildiv(size, num_logical_cores())
+
+    def reduce(r: Int) {imm}:
+        for e in range(r * stride, min(size, (r + 1) * stride)):
+            var total: Float32 = 0
+            for t in range(chunks):
+                total += acc_base[unsafe_offset=t * size + e]
+            c[unsafe_offset=e] = total
+
+    sync_parallelize(reduce, ceildiv(size, stride))
+    _ = partial^
+
 def gemm[
     transpose_a: Bool, transpose_b: Bool
 ](
@@ -709,4 +772,8 @@ def gemm[
         comptime if has_accelerator():
             gpu_gemm[transpose_a, transpose_b](device.ctx[], a, b, c, m, n, k, batches)
         return
+    comptime if transpose_a and not transpose_b:
+        if cpu_deep_gemm_shape(m, n, k, batches):
+            cpu_deep_gemm_at(ptr(a), ptr(b), ptr(c), m, n, k)
+            return
     cpu_gemm[transpose_a, transpose_b](ptr(a), ptr(b), ptr(c), m, n, k, batches)
