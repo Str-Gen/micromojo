@@ -2375,7 +2375,9 @@ struct _Array(Copyable):
             # Small products: a sequential-K loop beats MAX's packing overhead
             # and keeps the per-element summation order of the reference path.
             return self._run[op](b, size, cols, inner, rows)
-        var result = List[Float32](length=size, fill=0)
+        # Both CPU GEMMs write every output element; the worker threads
+        # first-touch the pages instead of a serial zero fill.
+        var result = List[Float32](unsafe_uninit_length=size)
         comptime if transpose_a and not transpose_b:
             if cpu_deep_gemm_shape(rows, cols, inner, batches):
                 cpu_deep_gemm_at(
