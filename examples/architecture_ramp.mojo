@@ -102,7 +102,7 @@ def main() raises:
     probe("attention / causal recurrent linear ELU+1", causal, sequence, sequence_labels, 3)
 
     var scan = SelectiveSSM(device, rng)
-    check_scan(scan, sequence)
+    check_scan(scan, device)
     check_sequence_causality(scan, sequence)
     var sequence_target = sequence * 0.4
     run_probe("SSM / input-selective recurrence", scan, sequence, Objective(sequence_target, mse))

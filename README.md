@@ -211,8 +211,8 @@ orchestration, and scalar assertions/update references.
 
 Additional checks compare linear and online attention against dense GPU
 formulations for outputs and Q/K/V gradients. The selective scan is compared
-with an independent quadratic expansion of the recurrence for outputs and all
-parameter gradients. RoPE checks cover norm preservation, the identity at
+with an independent expansion of the recurrence for outputs, input gradients,
+and all parameter gradients. RoPE checks cover norm preservation, the identity at
 position zero, and dot-product preservation under a common rotation. Causal
 linear attention, selective SSM, Mamba, and the decoders check that changing the
 last token cannot change earlier outputs. MoE routing checks include ties.
@@ -228,8 +228,18 @@ learned timestep-conditioned noise predictor. It does not run reverse sampling
 or claim a complete U-Net. The Mamba-style probe uses state size 3, convolution
 width 3, delta rank 1, and expansion factor 1. Its recurrence follows the
 [Mamba reference](https://github.com/state-spaces/mamba/blob/main/mamba_ssm/ops/selective_scan_interface.py):
-`A_bar = exp(delta*A)` and `injection = delta*B*x`; the scan and depthwise
-convolution are unrolled tensor compositions, not optimized scan kernels.
+`A_bar = exp(delta*A)` and `injection = delta*B*x`. The depthwise convolution
+multiplies the current sequence and two left-padded shifts by per-channel
+weights.
+
+The five-token ramp uses the unrolled affine recurrence. Above 16 tokens,
+the scan combines adjacent updates in time order as `(c*a, c*b+d)`, scans
+their endpoints recursively, then fills in the intervening states. Autograd
+propagates gradients back through the same tree. This reduces sequential
+work at the cost of more live intermediate tensors. Run
+`pixi run --locked test-sequence` on CPU and available GPU targets to compare
+the convolution and scan with the token loops, including a 1,025-token scan
+and input and parameter gradients for a 257-token Mamba block.
 
 Linear attention uses `ELU(x)+1` kernel features; it is a different attention
 rule from softmax, not an exact softmax acceleration. The standalone RoPE probe

@@ -133,8 +133,59 @@ struct Attention(Model):
         return p^
 
 
+def compose_affine(a: F32, b: F32, c: F32, d: F32) raises -> Tuple[F32, F32]:
+    """Apply (a, b) first, then (c, d)."""
+    return (c * a, c * b + d)
+
+
+def unrolled_scan(a: F32, b: F32) raises -> F32:
+    """Inclusive states along axis 1, starting from zero."""
+    var states = List[F32]()
+    var shape = b.shape()
+    var length = shape.pop(1)
+    var state = F32.full(shape^, 0, b.device())
+    for t in range(length):
+        state = a.select(1, t) * state + b.select(1, t)
+        states.append(state.copy())
+    return F32.stack(states, 1)
+
+
+def affine_scan(a: F32, b: F32) raises -> F32:
+    """Scan adjacent pairs in parallel. Autograd traverses the same tree in reverse."""
+    if a.shape() != b.shape() or a.ndim() < 2 or a.numel() == 0:
+        raise Error("expected matching affine coefficients with nonempty batch and time axes")
+    var shape = a.shape()
+    var length = shape[1]
+    if length <= 16:
+        return unrolled_scan(a, b)
+
+    # A dummy final token cannot affect the real prefixes.
+    var count = (length + 1) // 2
+    var zero = F32.full([shape[0], 1, a.numel() // (shape[0] * length)], 0, a.device())
+
+    def pairs(x: F32) raises {imm} -> F32:
+        var flat = x.reshape([shape[0], length, -1])
+        if length % 2:
+            flat = F32.cat([flat^, zero.copy()], 1)
+        return flat.reshape([shape[0], count, 2, -1])
+
+    var paired_a = pairs(a)
+    var paired_b = pairs(b)
+    var even_a = paired_a.select(2, 0)
+    var even_b = paired_b.select(2, 0)
+    # Pair endpoints give odd states. Each even state needs only the preceding endpoint.
+    var combined = compose_affine(even_a, even_b, paired_a.select(2, 1), paired_b.select(2, 1))
+    var odd = affine_scan(combined[0], combined[1])
+    var previous = F32.cat([zero^, odd.narrow(1, 0, count - 1)], 1)
+    var even = even_a * previous + even_b
+    var states = F32.stack([even^, odd^], 2).reshape([shape[0], count * 2, -1])
+    if length % 2:
+        states = states.narrow(1, 0, length)
+    return states.reshape(shape^)
+
+
 struct SelectiveSSM(Model):
-    """Mamba-1 selective recurrence, state size 3, no parallel scan kernel."""
+    """Mamba-1 selective recurrence with state size 3."""
 
     var log_a: F32
     var skip: F32
@@ -151,44 +202,35 @@ struct SelectiveSSM(Model):
         self.input_b = Linear(WIDTH, 3, device, rng)
         self.input_c = Linear(WIDTH, 3, device, rng)
 
-    def terms(self, x: List[F32]) raises -> Tuple[List[F32], List[F32], List[F32]]:
-        var decay = List[F32]()
-        var injection = List[F32]()
-        var readout = List[F32]()
-        var a = -self.log_a.exp()
-        for xt in x:
-            var dt = softplus(self.delta_out(self.delta_in(xt))).reshape([BATCH, WIDTH, 1])
-            var bt = self.input_b(xt).reshape([BATCH, 1, 3])
-            decay.append((dt * a).exp())
-            # Mamba reference uses exp(delta*A) and delta*B*x for discretization.
-            injection.append(dt * bt * xt.reshape([BATCH, WIDTH, 1]))
-            readout.append(self.input_c(xt).reshape([BATCH, 1, 3]))
-        return (decay^, injection^, readout^)
+    def terms(self, rows: F32) raises -> Tuple[F32, F32, F32]:
+        var dt = softplus(self.delta_out(self.delta_in(rows))).reshape([-1, WIDTH, 1])
+        var bt = self.input_b(rows).reshape([-1, 1, 3])
+        var decay = (dt * -self.log_a.exp()).exp()
+        var injection = dt * bt * rows.reshape([-1, WIDTH, 1])
+        return (decay^, injection^, self.input_c(rows).reshape([-1, 1, 3]))
 
     def __call__(self, x: F32) raises -> F32:
-        var rows = [x.select(1, t) for t in range(TOKENS)]
-        var terms = self.terms(rows)
-        var state = F32.full([BATCH, WIDTH, 3], 0, x.device())
-        var result = List[F32]()
-        for t in range(TOKENS):
-            state = terms[0][t] * state + terms[1][t]
-            var y = (state * terms[2][t]).sum(-1) + rows[t] * self.skip
-            result.append(y^)
-        return F32.stack(result, 1)
+        var shape = x.shape()
+        var terms = self.terms(x.reshape([-1, WIDTH]))
+        var states = affine_scan(
+            terms[0].reshape([shape[0], shape[1], WIDTH, 3]),
+            terms[1].reshape([shape[0], shape[1], WIDTH, 3]),
+        )
+        return (states * terms[2].reshape([shape[0], shape[1], 1, 3])).sum(-1) + x * self.skip
 
     def reference(self, x: F32) raises -> F32:
         # Independent O(T^2) expansion: sum every past input times intervening decays.
         var selection = selectors(x.device())
-        var terms = self.terms([token(x, mask) for mask in selection])
+        var terms = [self.terms(token(x, mask)) for mask in selection]
         var result = F32.full([BATCH, TOKENS, WIDTH], 0, x.device())
         for t in range(TOKENS):
             var state = F32.full([BATCH, WIDTH, 3], 0, x.device())
             for s in range(t + 1):
-                var contribution = terms[1][s].copy()
+                var contribution = terms[s][1].copy()
                 for j in range(s + 1, t + 1):
-                    contribution = contribution * terms[0][j]
+                    contribution = contribution * terms[j][0]
                 state = state + contribution
-            var y = (state * terms[2][t]).sum(-1) + token(x, selection[t]) * self.skip
+            var y = (state * terms[t][2]).sum(-1) + token(x, selection[t]) * self.skip
             result = result + y.reshape([BATCH, 1, WIDTH]) * selection[t]
         return result^
 
@@ -199,6 +241,17 @@ struct SelectiveSSM(Model):
         p.extend(self.input_b.parameters())
         p.extend(self.input_c.parameters())
         return p^
+
+
+def causal_depthwise3(x: F32, weights: List[F32], bias: F32) raises -> F32:
+    """Left-pad [batch, time, channels] once. Tap zero uses the current token."""
+    var shape = x.shape()
+    var padding = F32.full([shape[0], 2, shape[2]], 0, x.device())
+    var padded = F32.cat([padding^, x.copy()], 1)
+    var y = bias + x * weights[0]
+    for lag in range(1, 3):
+        y = y + padded.narrow(1, 2 - lag, shape[1]) * weights[lag]
+    return y^
 
 
 struct Mamba(Model):
@@ -222,18 +275,13 @@ struct Mamba(Model):
         self.scan = SelectiveSSM(device, rng)
 
     def __call__(self, x: F32) raises -> F32:
-        var u = self.input(x.reshape([-1, WIDTH])).reshape([BATCH, TOKENS, WIDTH])
-        var z = self.gate(x.reshape([-1, WIDTH])).reshape([BATCH, TOKENS, WIDTH])
-        var rows = List[F32]()
-        for t in range(TOKENS):
-            var y = self.bias.expand([BATCH, WIDTH])
-            for lag in range(min(t + 1, 3)):
-                y = y + u.select(1, t - lag) * self.conv[lag]
-            rows.append(y^)
-        var convolved = F32.stack(rows, 1)
+        var rows = x.reshape([-1, WIDTH])
+        var u = self.input(rows).reshape(x.shape())
+        var z = self.gate(rows).reshape(x.shape())
+        var convolved = causal_depthwise3(u, self.conv, self.bias)
         var scanned = self.scan(silu(convolved))
         var gated = scanned * silu(z)
-        return x + self.output(gated.reshape([-1, WIDTH])).reshape([BATCH, TOKENS, WIDTH])
+        return x + self.output(gated.reshape([-1, WIDTH])).reshape(x.shape())
 
     def parameters(self) -> List[F32]:
         var p = self.input.parameters()
@@ -291,9 +339,11 @@ def check_attention(device: Device, kind: Int) raises:
     print("  GPU dense reference: forward + dQ/dK/dV PASS")
 
 
-def check_scan(model: SelectiveSSM, x: F32) raises:
+def check_scan(model: SelectiveSSM, device: Device) raises:
     var params = model.parameters()
     var rng = RNG(85)
+    var x = rng.uniform([BATCH, TOKENS, WIDTH], -0.5, 0.5, device)
+    params.append(x.copy())
     var seed = rng.uniform(x.shape(), -1, 1, x.device(), requires_grad=False)
     var actual = model(x)
     var reference = model.reference(x)
@@ -307,7 +357,7 @@ def check_scan(model: SelectiveSSM, x: F32) raises:
     for i in range(len(params)):
         close(params[i].grad(), gradients[i], 5e-5)
         params[i].zero_grad()
-    print("  GPU expanded recurrence reference: forward + all parameter gradients PASS")
+    print("  GPU expanded recurrence reference: forward + input and all parameter gradients PASS")
 
 
 def check_rope(device: Device) raises:

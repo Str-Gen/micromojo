@@ -22,6 +22,7 @@ ramp = { cmd = "build/architecture-ramp", depends-on = ["build-ramp"] }
 test-gemm = "mojo run -I . tests/test_gemm.mojo"
 test-nn = "mojo run -I . tests/test_nn.mojo"
 test-moe = "mojo run -I . -I examples tests/test_moe.mojo"
+test-sequence = "mojo run -I . -I examples tests/test_sequence.mojo"
 test-movement = "mojo run -I . tests/test_movement.mojo"
 test-one-cycle = "mkdir -p build && mojo build -O3 -I . tests/test_one_cycle.mojo -o build/test-one-cycle && build/test-one-cycle"
 
