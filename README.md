@@ -6,6 +6,11 @@ A small Mojo tensor library: tensors, reverse-mode autograd, layers, optimizers 
 
 `Device()` is the host, through MAX's `DeviceContext(api="cpu")`. `Device.gpu()` is a GPU. Tensors live in `DeviceBuffer`s on both. Each op is a single closure that `Device.launch` hands to MAX's `elementwise`, so no kernel is written twice. `launch` takes a per-index cost hint: MAX's CPU `elementwise` sizes its thread split for cheap elements, so costly kernels (reductions, `col2im`) are split with `sync_parallelize`. GEMM has its own scheduling behind one `gemm` call. The CPU uses MAX's `linalg` matmul and a split-K path for weight gradients with a deep reduction. NVIDIA GPUs use a pipelined SGEMM. Apple silicon and other GPU targets use 32×32 tiles with static shared memory. Both GPU schedules share operand indexing and edge masking.
 
+For contiguous `[batch, channels, spatial...]` tensors, sums that keep only
+channels walk each spatial plane directly. BatchNorm statistics and broadcast
+bias gradients use this path on CPU and GPU. Chunk boundaries and addition
+order match the general reduction. Run `pixi run --locked test-nn` to check it.
+
 For repeated steps, `Device.gpu(cache_bytes=64 << 20)` or
 `Device(cache_bytes=64 << 20)` lets tensor operations reuse up to 64 MiB
 of FP32 output storage. The default is zero. Copies of a device share

@@ -6,7 +6,7 @@ closure that runs on CPU and GPU alike through `Device.launch`.
 """
 
 from std.atomic import Atomic, Ordering
-from std.math import exp, expm1, log, log1p, sqrt, tanh
+from std.math import ceildiv, exp, expm1, log, log1p, sqrt, tanh
 from std.memory import ArcPointer
 from std.sys import size_of
 from max.gpu.host import DeviceBuffer
@@ -133,6 +133,41 @@ def _axis(axis: Int, rank: Int) raises -> Int:
 
 
 # ---------------------------------------------------------------- kernels
+
+
+def _channel_sum[dt: DType](
+    device: Device, res: DeviceBuffer[dt], a: DeviceBuffer[dt],
+    channels: Int, spatial: Int, n_red: Int, parts: Int,
+) raises:
+    """Sum [batch, channels, spatial...] over batch and spatial axes.
+
+    Keep the generic reduction's partitioning and addition order. Decode
+    each chunk's first index once, then skip the other channels at each
+    plane boundary, including when a chunk starts partway through a plane.
+    """
+    var po = ptr(res)
+    var pa = ptr(a)
+    var chunk = ceildiv(n_red, parts)
+    var skip = (channels - 1) * spatial
+
+    def body[w: Int, al: Int = 1](c: Coord) {var}:
+        comptime for lane in range(w):
+            var i = Int(c[0]) + lane
+            var channel, part = divmod(i, parts)
+            var lo = part * chunk
+            var batch, pos = divmod(lo, spatial)
+            var idx = (batch * channels + channel) * spatial + pos
+            var acc = pa[unsafe_offset=idx]
+            for _ in range(lo + 1, min(lo + chunk, n_red)):
+                pos += 1
+                idx += 1
+                if pos == spatial:
+                    pos = 0
+                    idx += skip
+                acc += pa[unsafe_offset=idx]
+            po[unsafe_offset=i] = acc
+
+    device.launch(channels * parts, body, chunk)
 
 
 def _reduce[op: Int, dt: DType](
@@ -592,11 +627,18 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
             parts = max(1, min(n_red // 1024, (1 << 14) // max(n_out, 1)))
             parts = (n_red + (n_red + parts - 1) // parts - 1) // ((n_red + parts - 1) // parts)
         var res = Self._raw(self.device(), [n_out, parts])
-        var st = _contiguous(shape)
-        _reduce[op](
-            self.node[].device, res.node[].buf[], self.node[].buf[], n_out,
-            dims(out_shape), st, dims(red_shape), st, n_red, parts,
-        )
+        # Singleton axes may be kept or reduced without changing the layout.
+        if op == SUM and len(shape) >= 3 and n_out > 0 and out_shape[1] == n_out and shape[1] == n_out:
+            _channel_sum(
+                self.node[].device, res.node[].buf[], self.node[].buf[],
+                n_out, n_red // shape[0], n_red, parts,
+            )
+        else:
+            var st = _contiguous(shape)
+            _reduce[op](
+                self.node[].device, res.node[].buf[], self.node[].buf[], n_out,
+                dims(out_shape), st, dims(red_shape), st, n_red, parts,
+            )
         if parts > 1:
             res = res._fold[op]([1])
         return res.reshape(out_shape^).detach()

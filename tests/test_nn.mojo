@@ -74,6 +74,32 @@ def activations(device: Device) raises:
     assert_equal(tiny.grad().item(), Float64(1))
 
 
+def channel_sums(device: Device) raises:
+    # Non-square planes and a split reduction with a short last chunk.
+    # The 17 channels exercise both full CPU SIMD groups and a tail.
+    for shape in [[3, 17, 2, 7], [37, 17, 11, 13], [1, 3, 1, 19], [7, 1, 4, 1]]:
+        var spatial = shape[2] * shape[3]
+        var n = shape[0] * shape[1] * spatial
+        var data = [Float32(i % 97 - 41) for i in range(n)]
+        var expected = List[Float32](length=shape[1], fill=0)
+        for i in range(n):
+            expected[i // spatial % shape[1]] += data[i]
+        var x = F32(data, [shape[0], shape[1], shape[2], shape[3]], device)
+        close(x._sum([0, 2, 3], keepdim=False), expected)
+        close(x.reshape([shape[0], shape[1], spatial])._sum([0, 2], keepdim=False), expected)
+        var volume = x.reshape([shape[0], shape[1], 1, shape[2], shape[3]])
+        close(volume._mean([0, 2, 3, 4]), [v / Float32(shape[0] * spatial) for v in expected])
+        var bias = F32.full([1, shape[1], 1, 1], 0, device, requires_grad=True)
+        (bias * x).sum().backward()
+        close(bias.grad(), expected)
+
+    # Reducing channels while keeping another axis must use the generic path.
+    var other = F32([Float32(i) for i in range(12)], [2, 1, 3, 2], device)
+    close(other._sum([0, 1, 3], keepdim=False), [14, 22, 30])
+    close(other._sum([0, 2, 3], keepdim=False), [66])
+    close(other.reshape([1, 2, 3, 2])._sum([0, 1, 2], keepdim=False), [30, 36])
+
+
 def normalization(device: Device) raises:
     var x = F32([2, 2, -1, 1], [2, 2], device, requires_grad=True)
     var layer = LayerNorm(2, device)
@@ -231,6 +257,7 @@ def check(device: Device) raises:
     check_dropout(device)
     expert_routes(device)
     activations(device)
+    channel_sums(device)
     normalization(device)
     attention(device, causal=False)
     attention(device, causal=True)
