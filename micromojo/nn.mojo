@@ -5,7 +5,7 @@ from std.math import ceil, sqrt
 from layout import Coord
 from .device import Device, ptr
 from .random import RNG
-from .tensor import Tensor
+from .tensor import SILU, Tensor
 
 comptime F32 = Tensor[DType.float32]
 
@@ -112,8 +112,9 @@ struct ExpertRoutes(Movable):
         return rows._grouped_matmul(F32.stack(weights), self.offsets)
 
 
+@fieldwise_init
 struct Conv2d(Copyable):
-    """NCHW convolution as im2col followed by one GEMM."""
+    """NCHW convolution using one GEMM, with im2col for patch extraction when needed."""
 
     var weight: F32
     var bias: F32
@@ -143,6 +144,11 @@ struct Conv2d(Copyable):
     def __call__(self, x: F32) raises -> F32:
         var s = x.shape()
         var w = self.weight.shape()
+        # For a single image, pointwise convolution is already a matrix
+        # product in NCHW order. No patch extraction or output transpose.
+        if s[0] == 1 and w[2] == 1 and w[3] == 1 and self.stride == 1 and self.padding == 0:
+            var y = self.weight.reshape([w[0], w[1]]) @ x.reshape([s[1], s[2] * s[3]])
+            return y.reshape([1, w[0], s[2], s[3]]) + self.bias.reshape([1, w[0], 1, 1])
         var oh = (s[2] + 2 * self.padding - self.dilation * (w[2] - 1) - 1) // self.stride + 1
         var ow = (s[3] + 2 * self.padding - self.dilation * (w[3] - 1) - 1) // self.stride + 1
         var cols = x.im2col((w[2], w[3]), self.stride, self.padding, self.dilation)
@@ -209,6 +215,9 @@ def tanh(x: Tensor[_]) raises -> type_of(x):
 
 
 def silu(x: Tensor[_]) raises -> type_of(x):
+    # Keep the composition for autograd, but stream inference in one pass.
+    if not x.requires_grad():
+        return x._unary[SILU]()
     return x * sigmoid(x)
 
 

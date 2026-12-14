@@ -197,6 +197,37 @@ On a Ryzen 9 5950X and an RTX 5090, 300 AdamW steps at batch 128 give:
 
 CPU and GPU loss curves agree to about 1e-3.
 
+## YOLOv8n object detection
+
+[examples/yolov8.mojo](examples/yolov8.mojo) runs the nano model from
+[tinygrad's YOLOv8 example](https://github.com/tinygrad/tinygrad/blob/master/examples/yolov8.py)
+on one local image. OpenCV and Safetensors handle image and checkpoint I/O
+through Python. The model runs in FP32 with micromojo. Install the optional
+packages into the ignored build directory with uv, then run from the repo root.
+
+```sh
+pixi run --locked uv pip install --python .pixi/envs/default/bin/python \
+  --target build/yolopy numpy opencv-python-headless safetensors
+curl -fL https://gitlab.com/r3sist/yolov8_weights/-/raw/master/yolov8n.safetensors \
+  -o build/yolov8n.safetensors
+pixi run --locked yolov8 -- photo.jpg build/yolov8n.safetensors build/boxes.jpg cpu
+```
+
+Use `gpu` for the GPU. The terminal prints each class, confidence and
+left, top, right, bottom coordinates in original image pixels. Use the original
+FP16 nano checkpoint above. The Python Safetensors reader rejects the
+offsets in tinygrad's converted `yolov8n_f32.safetensors` file.
+
+Follow `features` to see how channel splits, residual paths and nearest-neighbor
+upsampling combine features at strides 8, 16 and 32. For a 640×640 input
+these give 80² + 40² + 20² = 8,400 candidate locations. In `detect`, each
+box side is the mean of a learned distribution over 16 distances. The host
+keeps scores ≥ 0.25 and compares the top 300 candidates for same-class
+overlap, matching tinygrad's pairwise suppression rule.
+Run `pixi run --locked test-yolov8` to check pooling, upsampling and
+suppression without a checkpoint or Python packages.
+See the [YOLOv8n latency comparison](benchmarks/yolov8.md) for CPU and GPU measurements against tinygrad.
+
 ## GPU architecture ramp
 
 ```sh

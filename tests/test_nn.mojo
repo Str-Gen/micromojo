@@ -1,6 +1,6 @@
 from std.sys import has_accelerator
 from std.testing import assert_equal, assert_true, assert_raises
-from micromojo import BatchNorm, Device, LayerNorm, RMSNorm, RNG, Tensor
+from micromojo import BatchNorm, Conv2d, Device, LayerNorm, RMSNorm, RNG, Tensor
 from micromojo.nn import (
     ExpertRoutes, batch_norm, bce_with_logits, dropout, elu, gelu, l1_loss, l2_norm, layer_norm, leaky_relu,
     log_softmax, mish, mse_loss, poisson_nll, prelu, scaled_dot_product_attention,
@@ -32,6 +32,7 @@ def pointwise(device: Device) raises:
     # Exercise full SIMD vectors and a tail with distinct values in each lane.
     var data = [Float32(i - 16) for i in range(33)]
     var x = F32(data, [1, 33], device, requires_grad=True)
+    close(silu(x.detach()), silu(x).values())
     var y = x.affine(2, 1).relu()
     check_function(
         x, y, [max(2 * v + 1, Float32(0)) for v in data],
@@ -48,12 +49,27 @@ def pointwise(device: Device) raises:
             _ = x.map[difference](F32.full([], 1, Device()))
 
 
+def pointwise_conv(device: Device) raises:
+    var x = F32([1, 2, 3, 4, 5, 6], [1, 2, 1, 3], device, requires_grad=True)
+    var w = F32([1, 2, -1, 0, 0, 3], [3, 2, 1, 1], device, requires_grad=True)
+    var b = F32([1, 2, -1], [3], device, requires_grad=True)
+    var conv = Conv2d(w.copy(), b.copy(), 1, 0, 1)
+    var y = conv(x)
+    assert_equal(y.shape(), [1, 3, 1, 3])
+    close(y, [10, 13, 16, 1, 0, -1, 11, 14, 17])
+    y.sum().backward()
+    close(x.grad(), [0, 0, 0, 5, 5, 5])
+    close(w.grad(), [6, 15, 6, 15, 6, 15])
+    close(b.grad(), [3, 3, 3])
+
+
 def activations(device: Device) raises:
     # Scalar references at saturation, either side of zero and the ramp’s chosen subgradient at zero.
     var x = F32([-1000, -1, 0, 1, 1000], [5], device, requires_grad=True)
     check_function(x, sigmoid(x), [0, 0.2689414, 0.5, 0.7310586, 1], [0, 0.1966119, 0.25, 0.1966119, 0])
     check_function(x, tanh(x), [-1, -0.761594, 0, 0.761594, 1], [0, 0.419974, 1, 0.419974, 0])
     check_function(x, softplus(x), [0, 0.313262, 0.693147, 1.313262, 1000], [0, 0.2689414, 0.5, 0.7310586, 1])
+    close(silu(x.detach()), silu(x).values())
     check_function(x, silu(x), [0, -0.268941, 0, 0.731059, 1000], [0, 0.0723295, 0.5, 0.927671, 1])
     check_function(x, mish(x), [0, -0.303401, 0, 0.865098, 1000], [0, 0.0592168, 0.6, 1.049036, 1])
     check_function(x, gelu(x), [0, -0.158808, 0, 0.841192, 1000], [0, -0.082964, 0.5, 1.082964, 1])
@@ -254,6 +270,7 @@ def check_dropout(device: Device) raises:
 
 def check(device: Device) raises:
     pointwise(device)
+    pointwise_conv(device)
     check_dropout(device)
     expert_routes(device)
     activations(device)

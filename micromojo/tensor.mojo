@@ -33,6 +33,7 @@ comptime TANH = 15
 comptime SOFTPLUS_BACK = 16
 comptime AFFINE_RELU = 17
 comptime ADD_RELU = 18
+comptime SILU = 19
 # Graph-only opcodes.
 comptime LEAF = 100
 comptime SUM = 101
@@ -68,6 +69,8 @@ def _apply_unary[op: Int, dt: DType, w: Int](
             return log(a)
         elif op == SOFTPLUS:
             return max(a, SIMD[dt, w](0)) + log1p(exp(-abs(a)))
+        elif op == SILU:
+            return a * exp(-_apply_unary[SOFTPLUS](-a, s, t))
         elif op == TANH:
             return tanh(a)
         else:

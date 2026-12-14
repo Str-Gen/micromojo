@@ -14,11 +14,14 @@ max-core = "==26.7.0"
 mojo-compiler = "==1.2.0"
 
 [tasks]
+build-yolov8 = "mkdir -p build && mojo build -O3 -I . examples/yolov8.mojo -o build/yolov8"
+yolov8 = { cmd = "PYTHONPATH=build/yolopy build/yolov8", depends-on = ["build-yolov8"] }
 # End-to-end check: pixi run mnist -- [linear|cnn] [cpu|gpu] [steps]
 build-mnist = "mkdir -p build && mojo build -O3 -I . examples/mnist.mojo -o build/mnist"
 mnist = { cmd = "build/mnist", depends-on = ["build-mnist"] }
 build-ramp = "mkdir -p build && mojo build -O3 -I . examples/architecture_ramp.mojo -o build/architecture-ramp"
 ramp = { cmd = "build/architecture-ramp", depends-on = ["build-ramp"] }
+test-yolov8 = "mojo run -I . -I examples tests/test_yolov8.mojo"
 test-resume = "mojo run -I . -I examples tests/test_resume.mojo"
 test-recompute = "mkdir -p build && mojo build -O3 -I . -I examples tests/test_recompute.mojo -o build/test-recompute && build/test-recompute"
 test-bf16 = "mojo run -I . tests/test_bf16.mojo"
