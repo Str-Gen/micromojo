@@ -41,7 +41,7 @@ struct Residual(Model):
     def block(self, x: F32, *, training: Bool = True, update_stats: Bool = True) raises -> F32:
         var h = self.bn1(self.c1(x), training=training, update_stats=update_stats).relu()
         h = self.bn2(self.c2(h), training=training, update_stats=update_stats)
-        return (h + x).relu()
+        return h.add_relu(x)
 
     def __call__(self, x: F32) raises -> F32:
         return self.head(self.block(x).mean(-1).mean(-1))

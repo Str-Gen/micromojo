@@ -31,6 +31,8 @@ comptime MAXIMUM = 13
 comptime SOFTPLUS = 14
 comptime TANH = 15
 comptime SOFTPLUS_BACK = 16
+comptime AFFINE_RELU = 17
+comptime ADD_RELU = 18
 # Graph-only opcodes.
 comptime LEAF = 100
 comptime SUM = 101
@@ -54,6 +56,8 @@ def _apply_unary[op: Int, dt: DType, w: Int](
 ) -> SIMD[dt, w]:
     comptime if op == AFFINE:
         return a * s + t
+    elif op == AFFINE_RELU:
+        return _apply_unary[RELU](_apply_unary[AFFINE](a, s, t), s, t)
     elif op == RELU:
         return max(a, SIMD[dt, w](0))
     else:
@@ -75,6 +79,8 @@ def _apply_unary[op: Int, dt: DType, w: Int](
 def _apply[op: Int, dt: DType](a: Scalar[dt], b: Scalar[dt]) -> Scalar[dt]:
     comptime if op == ADD:
         return a + b
+    elif op == ADD_RELU:
+        return max(a + b, Scalar[dt](0))
     elif op == SUB:
         return a - b
     elif op == MUL:
@@ -231,7 +237,7 @@ def _col2im[dt: DType](device: Device, res: DeviceBuffer[dt], cols: DeviceBuffer
 
 
 struct _Node[dt: DType](Movable):
-    var buf: DeviceBuffer[Self.dt]
+    var buf: ArcPointer[DeviceBuffer[Self.dt]]
     var device: Device
     var shape: List[Int]
     var tracked: Bool
@@ -243,7 +249,7 @@ struct _Node[dt: DType](Movable):
     var indices: Optional[ArcPointer[_Node[.int32]]]  # Saved data, outside the parent traversal.
     var visited: Bool
 
-    def __init__(out self, var buf: DeviceBuffer[Self.dt], device: Device, var shape: List[Int], tracked: Bool):
+    def __init__(out self, var buf: ArcPointer[DeviceBuffer[Self.dt]], device: Device, var shape: List[Int], tracked: Bool):
         self.buf = buf^
         self.device = device.copy()
         self.shape = shape^
@@ -280,7 +286,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
     ) raises:
         if len(values) != Self._checked_size(shape):
             raise Error("values do not match shape")
-        self.node = ArcPointer(_Node(device.upload(values), device, shape^, requires_grad))
+        self.node = ArcPointer(_Node(ArcPointer(device.upload(values)), device, shape^, requires_grad))
 
     @staticmethod
     def _checked_size(shape: List[Int]) raises -> Int:
@@ -296,7 +302,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
     @staticmethod
     def _raw(device: Device, var shape: List[Int]) raises -> Self:
         var n = Self._checked_size(shape)
-        return Self(ArcPointer(_Node(device.alloc[Self.dtype](n), device, shape^, False)))
+        return Self(ArcPointer(_Node(device._storage[Self.dtype](n), device, shape^, False)))
 
     @staticmethod
     def full(var shape: List[Int], value: Float64, device: Device, *, requires_grad: Bool = False) raises -> Self:
@@ -330,7 +336,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         return self.node[].tracked
 
     def values(self) raises -> List[Self.S]:
-        return self.node[].device.download(self.node[].buf, self.numel())
+        return self.node[].device.download(self.node[].buf[], self.numel())
 
     def item(self) raises -> Self.S:
         if self.numel() != 1:
@@ -422,6 +428,10 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
     def _unary[op: Int](self, s: Self.S = 0, t: Self.S = 0) raises -> Self:
         # Unary operations preserve the dense layout, including scalar tails.
         var res = Self._raw(self.node[].device, self.shape())
+        self._unary_into[op](res, s, t)
+        return res^
+
+    def _unary_into[op: Int](self, res: Self, s: Self.S, t: Self.S) raises:
         var src = ptr(self.node[].buf)
         var dst = ptr(res.node[].buf)
 
@@ -431,7 +441,6 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
             dst.unsafe_offset(i).unsafe_store(_apply_unary[op](x, s, t))
 
         self.node[].device.launch(res.numel(), body)
-        return res^
 
     # ------------------------------------------------------------ pointwise
 
@@ -453,6 +462,23 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         var t = Scalar[DType.float64](shift).cast[Self.dtype]()
         var res = self._unary[AFFINE](s, t)
         return self._result(res^, AFFINE, [self.copy()], scale=scale)
+
+    def affine_relu(self, scale: Float64, shift: Float64 = 0) raises -> Self:
+        """Apply ReLU after an affine transformation in one pass."""
+        var res = self._unary[AFFINE_RELU](scale.cast[Self.dtype](), shift.cast[Self.dtype]())
+        return self._result(res^, AFFINE_RELU, [self.copy()], scale=scale)
+
+    def affine_relu_into(self, dst: Self, scale: Float64, shift: Float64 = 0) raises:
+        """Inference only. Overwrite an untracked output, reusing its storage."""
+        if self.requires_grad() or dst.requires_grad():
+            raise Error("affine_relu_into requires untracked tensors")
+        if self.node[].shape != dst.node[].shape or not (self.device() == dst.device()):
+            raise Error("affine_relu_into needs the same shape and device")
+        self._unary_into[AFFINE_RELU](dst, scale.cast[Self.dtype](), shift.cast[Self.dtype]())
+
+    def add_relu(self, other: Self) raises -> Self:
+        """Add broadcast-compatible tensors and apply ReLU in one pass."""
+        return self._result(self._map[ADD_RELU](other), ADD_RELU, [self.copy(), other.copy()])
 
     def __mul__(self, scale: Float64) raises -> Self:
         return self.affine(scale)
@@ -526,6 +552,15 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         var n = res.numel()
         var flat_a = self.numel() == n
         var flat_b = other.numel() == n
+        if flat_a and flat_b and not a.device.is_gpu:
+            # Keep runtime broadcast indexing out of the dense SIMD loop.
+            def dense[w: Int, al: Int = 1](c: Coord) {var}:
+                comptime for l in range(w):
+                    var i = Int(c[0]) + l
+                    po[unsafe_offset=i] = f(pa[unsafe_offset=i], pb[unsafe_offset=i])
+
+            a.device.launch(n, dense)
+            return res^
 
         def body[w: Int, al: Int = 1](c: Coord) {var}:
             comptime for l in range(w):
@@ -559,7 +594,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         var res = Self._raw(self.device(), [n_out, parts])
         var st = _contiguous(shape)
         _reduce[op](
-            self.node[].device, res.node[].buf, self.node[].buf, n_out,
+            self.node[].device, res.node[].buf[], self.node[].buf[], n_out,
             dims(out_shape), st, dims(red_shape), st, n_red, parts,
         )
         if parts > 1:
@@ -909,7 +944,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         var ow = (s[3] + 2 * padding - dilation * (kw - 1) - 1) // stride + 1
         var g: List[Int] = [s[0], s[1], s[2], s[3], kh, kw, stride, padding, dilation, oh, ow]
         var res = Self._raw(self.device(), [s[0] * oh * ow, s[1] * kh * kw])
-        _im2col(self.node[].device, res.node[].buf, self.node[].buf, g)
+        _im2col(self.node[].device, res.node[].buf[], self.node[].buf[], g)
         return self._result(res^, IM2COL, [self.copy()], g^)
 
     # ------------------------------------------------------------ autograd
@@ -981,9 +1016,9 @@ def _matmul[dt: DType](a: Tensor[dt], b: Tensor[dt], res: Tensor[dt], ta: Bool, 
     comptime F32 = DeviceBuffer[DType.float32]
     var batches = a.node[].shape[0] if a.ndim() == 3 else 1
     ref d = a.node[].device
-    ref x = rebind[F32](a.node[].buf)
-    ref y = rebind[F32](b.node[].buf)
-    ref z = rebind[F32](res.node[].buf)
+    ref x = rebind[F32](a.node[].buf[])
+    ref y = rebind[F32](b.node[].buf[])
+    ref z = rebind[F32](res.node[].buf[])
     if ta and tb:
         gemm[True, True](d, x, y, z, m, n, k, batches)
     elif ta:
@@ -1010,7 +1045,7 @@ def _grouped_product[ta: Bool, tb: Bool, dt: DType](
     else:
         res = Tensor[dt]._raw(a.device(), [rows, n])
     grouped_gemm[ta, tb](
-        a.node[].device, rebind[Buf](a.node[].buf), rebind[Buf](b.node[].buf), rebind[Buf](res.node[].buf), offsets.node[].buf,
+        a.node[].device, rebind[Buf](a.node[].buf[]), rebind[Buf](b.node[].buf[]), rebind[Buf](res.node[].buf[]), offsets.node[].buf[],
         groups, rows, width, n,
     )
     return res^
@@ -1025,6 +1060,11 @@ def _adjoint[dt: DType](
     ref a = p[0]
     if op == ADD:
         return [g._sum_to(a.node[].shape), g._sum_to(p[1].node[].shape)]
+    if op == ADD_RELU:
+        var masked = res._map[RELU_BACK](g)
+        return [masked._sum_to(a.node[].shape), masked._sum_to(p[1].node[].shape)]
+    if op == AFFINE_RELU:
+        return [res._map[RELU_BACK](g)._unary[AFFINE](res.node[].scale.cast[dt]())]
     if op == SUB:
         return [g._sum_to(a.node[].shape), g._unary[AFFINE](-1)._sum_to(p[1].node[].shape)]
     if op == MUL:
@@ -1089,7 +1129,7 @@ def _adjoint[dt: DType](
             return _matmul_adjoint[.bfloat16](Bool(args[0]), Bool(args[1]), g, a, p[1])
     if op == IM2COL:
         var gx = Tensor[dt]._raw(a.device(), a.shape())
-        _col2im(a.node[].device, gx.node[].buf, g.node[].buf, args)
+        _col2im(a.node[].device, gx.node[].buf[], g.node[].buf[], args)
         return [gx^]
     raise Error("no adjoint for op")
 

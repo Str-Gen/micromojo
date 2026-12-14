@@ -18,7 +18,7 @@ from ramp_sequence import (
 
 def main() raises:
     comptime mse = mse_loss[.float32]
-    var device = Device.gpu()
+    var device = Device.gpu(cache_bytes=16 << 20)
     print("Architecture ramp on", device.name(), "(FP32, GPU only)")
     var rng = RNG(42)
     var x = rng.uniform([BATCH, WIDTH], -1, 1, device, requires_grad=False)

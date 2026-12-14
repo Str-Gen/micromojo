@@ -7,8 +7,9 @@ closures capture by value (`{var}`): a GPU may read host memory, so a
 by-reference capture would read the launcher's stack after it returned.
 """
 
+from std.atomic import Atomic
 from std.memory import ArcPointer
-from std.sys import has_accelerator, simd_width_of
+from std.sys import has_accelerator, simd_width_of, size_of
 from std.utils import IndexList
 from std.math import ceildiv
 from std.sys import num_logical_cores
@@ -23,13 +24,44 @@ comptime Ptr[dt: DType] = MutPointer[Scalar[dt], MutUntrackedOrigin]
 comptime Kernel = (def[width: Int, alignment: Int = 1](Coord[...]) -> None)
 
 
+struct _BufferCache(Movable):
+    """Exact-size FP32 allocations belonging to one stream."""
+
+    var buffers: List[ArcPointer[DeviceBuffer[.float32]]]
+    var capacity: Int
+    var remaining: Int
+    var busy: Atomic[Int32]
+
+    def __init__(out self, budget: Int):
+        self.buffers = []
+        self.capacity = budget // size_of[Float32]()
+        self.remaining = self.capacity
+        self.busy = Atomic[Int32](0)
+
+    def acquire(mut self, ctx: DeviceContext, n: Int) raises -> ArcPointer[DeviceBuffer[.float32]]:
+        for buf in self.buffers:
+            # Only the cache owns this allocation. Earlier launches on this
+            # stream finish reading it before a subsequent write can run.
+            if len(buf[]) == n and buf.count() == 1:
+                return buf.copy()
+        # Eviction only drops our reference. Live tensors keep their storage.
+        while self.buffers and (self.remaining < n or len(self.buffers) >= 32):
+            self.remaining += len(self.buffers.pop(0)[])
+        var buf = ArcPointer(ctx.enqueue_create_buffer[.float32](n))
+        self.remaining -= n
+        self.buffers.append(buf.copy())
+        return buf^
+
+
 struct Device(Copyable, Equatable):
     """A CPU or GPU stream. Copies share the stream."""
 
     var ctx: ArcPointer[DeviceContext]
     var is_gpu: Bool
+    var _cache: ArcPointer[_BufferCache]
 
-    def __init__(out self, *, gpu: Bool = False, ordinal: Int = 0) raises:
+    def __init__(out self, *, gpu: Bool = False, ordinal: Int = 0, cache_bytes: Int = 0) raises:
+        self._cache = ArcPointer(_BufferCache(cache_bytes))
         self.is_gpu = gpu
         if gpu:
             comptime if not has_accelerator():
@@ -39,8 +71,8 @@ struct Device(Copyable, Equatable):
             self.ctx = ArcPointer(DeviceContext(api="cpu"))
 
     @staticmethod
-    def gpu(ordinal: Int = 0) raises -> Self:
-        return Self(gpu=True, ordinal=ordinal)
+    def gpu(ordinal: Int = 0, *, cache_bytes: Int = 0) raises -> Self:
+        return Self(gpu=True, ordinal=ordinal, cache_bytes=cache_bytes)
 
     def __eq__(self, other: Self) -> Bool:
         if self.is_gpu != other.is_gpu:
@@ -55,6 +87,17 @@ struct Device(Copyable, Equatable):
 
     def alloc[dt: DType](self, n: Int) raises -> DeviceBuffer[dt]:
         return self.ctx[].enqueue_create_buffer[dt](max(n, 1))
+
+    def _storage[dt: DType](self, n: Int) raises -> ArcPointer[DeviceBuffer[dt]]:
+        comptime if dt == .float32:
+            ref cache = self._cache[]
+            var expected = Int32(0)
+            if 0 < n <= cache.capacity and cache.busy.compare_exchange(expected, 1):
+                try:
+                    return rebind[ArcPointer[DeviceBuffer[dt]]](cache.acquire(self.ctx[], n))
+                finally:
+                    cache.busy.store(0)
+        return ArcPointer(self.alloc[dt](n))
 
     def upload[dt: DType](self, data: List[Scalar[dt]]) raises -> DeviceBuffer[dt]:
         var buf = self.alloc[dt](len(data))
@@ -142,3 +185,8 @@ def ptr[dt: DType](buf: DeviceBuffer[dt]) -> Ptr[dt]:
     tensor handles rather than owned by `buf`'s binding, so the origin is
     untracked: callers keep a handle alive across the launch."""
     return buf.unsafe_ptr().unsafe_mut_cast[True]().unsafe_origin_cast[MutUntrackedOrigin]()
+
+
+@always_inline
+def ptr[dt: DType](buf: ArcPointer[DeviceBuffer[dt]]) -> Ptr[dt]:
+    return ptr(buf[])
