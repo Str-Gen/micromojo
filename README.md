@@ -4,7 +4,7 @@ A small Mojo tensor library: tensors, reverse-mode autograd, layers, optimizers 
 
 ## One code path for every device
 
-`Device()` is the host, through MAX's `DeviceContext(api="cpu")`. `Device.gpu()` is a GPU. Tensors live in `DeviceBuffer`s on both. Each op is a single closure that `Device.launch` hands to MAX's `elementwise`, so no kernel is written twice. `launch` takes a per-index cost hint: MAX's CPU `elementwise` sizes its thread split for cheap elements, so costly kernels (reductions, `col2im`) are split with `sync_parallelize`. The only per-device branch outside `launch` is the GEMM: our pipelined SGEMM on GPU and MAX's `linalg` matmul on CPU, plus a split-K path for weight gradients with a deep reduction, behind one `gemm` call.
+`Device()` is the host, through MAX's `DeviceContext(api="cpu")`. `Device.gpu()` is a GPU. Tensors live in `DeviceBuffer`s on both. Each op is a single closure that `Device.launch` hands to MAX's `elementwise`, so no kernel is written twice. `launch` takes a per-index cost hint: MAX's CPU `elementwise` sizes its thread split for cheap elements, so costly kernels (reductions, `col2im`) are split with `sync_parallelize`. GEMM has its own scheduling behind one `gemm` call. The CPU uses MAX's `linalg` matmul and a split-K path for weight gradients with a deep reduction. NVIDIA GPUs use a pipelined SGEMM. Apple silicon and other GPU targets use 32×32 tiles with static shared memory. Both GPU schedules share operand indexing and edge masking.
 
 | File | Contents |
 |---|---|
@@ -272,6 +272,6 @@ universal ranking:
 [DeepSeek-V4](https://arxiv.org/abs/2606.19348), and
 [Qwen3.5-Omni](https://arxiv.org/abs/2604.15804).
 
-`pixi run -e bench bench-sgemm` compares the GPU SGEMM with cuBLAS.
+`pixi run --locked test-gemm` checks batched GPU SGEMM against scalar products for all four transpose combinations, including partial tiles and nonzero beta. On Linux with NVIDIA, `pixi run --locked -e bench bench-sgemm` compares SGEMM with cuBLAS.
 
 micromojo was extracted from mojograd. The fuller tinygrad-parity implementation (ONNX, GGUF, LLM decode, sharding, TinyJit, checkpoints, the parity gate) is in this repository's history at `1a7ba4c`.

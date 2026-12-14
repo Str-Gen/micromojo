@@ -1,4 +1,4 @@
-"""FP32 GEMM backends: a register-blocked GPU kernel and MAX's CPU matmul.
+"""FP32 GEMM backends: register-blocked GPU kernels and MAX's CPU matmul.
 
 Every variant computes `C[b] = op(A[b]) @ op(B[b])` for row-major batches where
 `op` is the identity or a transpose, with these storage layouts:
@@ -8,13 +8,15 @@ Every variant computes `C[b] = op(A[b]) @ op(B[b])` for row-major batches where
 | `MAT`   | `[b, m, k]` | `[b, k, n]` |
 | `MAT_AT`| `[b, k, m]` | `[b, k, n]` |
 | `MAT_BT`| `[b, m, k]` | `[b, n, k]` |
+| both    | `[b, k, m]` | `[b, n, k]` |
 
 No vendor BLAS is involved on either backend.
 """
 
 from max.algorithm import sync_parallelize
 from std.math import ceildiv
-from std.sys import num_logical_cores, simd_width_of
+from std.sys import has_accelerator, num_logical_cores, simd_width_of
+from std.sys.info import default_accelerator
 from std.memory import stack_allocation
 from std.utils import StaticTuple
 from max.gpu import block_idx, global_idx, thread_idx
@@ -33,11 +35,10 @@ from max.gpu.host import (
     FuncAttribute,
 )
 from layout import TileTensor, row_major
-from std.sys import has_accelerator
 from .device import Device, ptr
 from linalg.matmul import matmul as _cpu_matmul
 
-# A block computes a BM x BN output tile from BK-deep slices of A and B, with
+# In the NVIDIA pipeline a block computes a BM x BN output tile from BK-deep slices of A and B, with
 # STAGES slices in flight. Warps tile the block in 64 x 64 pieces and each lane
 # owns an 8 x 16 sub-tile (two 4-row and four 4-column runs). Two shapes are
 # instantiated:
@@ -65,7 +66,7 @@ def _threads[bm: Int, bn: Int]() -> Int:
 struct _Loader[k_contig: Bool, vec: Bool, outer: Int, threads: Int](
     TrivialRegisterPassable
 ):
-    """One thread's share of the asynchronous copies for one operand slice.
+    """One thread's share of the copies for one operand slice.
 
     The slice is `outer` wide (BM for A, BN for B) and BK deep, stored K-major
     in shared memory with rows of `outer + 4` floats: the padding keeps rows
@@ -79,8 +80,7 @@ struct _Loader[k_contig: Bool, vec: Bool, outer: Int, threads: Int](
     outer indices t // 8 + (threads / 8) l, so a warp reads whole 32-byte
     sectors. An outer-contiguous operand (`[k, outer]`) copies 16-byte runs
     when `vec` promises the outer extent is a multiple of 4, and single
-    elements otherwise. Out-of-range copies read zero bytes, which the
-    hardware zero-fills.
+    elements otherwise. Out-of-range elements are zero-filled.
     """
 
     var src: Pointer[
@@ -153,11 +153,12 @@ struct _Loader[k_contig: Bool, vec: Bool, outer: Int, threads: Int](
 
     @always_inline
     def issue[
-        checked: Bool = True
+        checked: Bool = True, pipelined: Bool = True
     ](mut self, dst: _SharedPtr, k_left: Int):
         """Copy the current slice into `dst`, then advance one slice.
         `k_left` is the number of k rows remaining from this slice on;
         `checked=False` promises a full slice inside the operand."""
+        comptime assert pipelined or (checked and not Self.WIDE)
         var out = dst.unsafe_offset(Int(self.dst))
         var left = Int32(k_left)
         comptime for l in range(Self.COPIES):
@@ -175,9 +176,12 @@ struct _Loader[k_contig: Bool, vec: Bool, outer: Int, threads: Int](
                     ok = self.mask != 0 and self.k_first + Int32(
                         l * Self.K_STRIDE
                     ) < left
-                async_copy[Self.BYTES, fill = Float32(0)](
-                    from_, to, src_size=Int32(Self.BYTES) if ok else Int32(0)
-                )
+                comptime if pipelined:
+                    async_copy[Self.BYTES, fill = Float32(0)](
+                        from_, to, src_size=Int32(Self.BYTES) if ok else Int32(0)
+                    )
+                else:
+                    to[] = from_[] if ok else Float32(0)
         self.src = self.src.unsafe_offset(Int(self.step))
 
 
@@ -502,6 +506,69 @@ def _tail_splits(tiles: Int, slots: Int, k: Int) -> Int:
 comptime _LARGE_MIN_WAVES = 2
 
 
+# One 4x4 register tile per thread, with a single static shared slice.
+# No warp-size assumptions, asynchronous copies or dynamic shared memory.
+comptime _TILE = 32
+comptime _SIDE = _TILE // 4
+
+
+def _tiled_gemm[transpose_a: Bool, transpose_b: Bool](
+    a: ImmPointer[Float32, ImmUntrackedOrigin],
+    b: ImmPointer[Float32, ImmUntrackedOrigin],
+    c: MutPointer[Float32, MutUntrackedOrigin],
+    m: Int64,
+    n: Int64,
+    k: Int64,
+    alpha: Float32,
+    beta: Float32,
+):
+    comptime threads = _SIDE * _SIDE
+    comptime LoadA = _Loader[not transpose_a, False, _TILE, threads]
+    comptime LoadB = _Loader[transpose_b, False, _TILE, threads]
+    var rows = Int(m)
+    var cols = Int(n)
+    var depth = Int(k)
+    var batch, tile_m, tile_n = _tile_coords(
+        block_idx.x, ceildiv(rows, _TILE), ceildiv(cols, _TILE)
+    )
+    var tid = thread_idx.x
+    var row = tile_m * _TILE
+    var col = tile_n * _TILE
+    var load_a = LoadA.make(a, batch * rows * depth, row, rows, depth, 0, tid)
+    var load_b = LoadB.make(b, batch * depth * cols, col, cols, depth, 0, tid)
+    var sa = stack_allocation[
+        LoadA.SLICE, Float32, address_space=AddressSpace.SHARED, alignment=16
+    ]()
+    var sb = stack_allocation[
+        LoadB.SLICE, Float32, address_space=AddressSpace.SHARED, alignment=16
+    ]()
+    var local_row = tid // _SIDE * 4
+    var local_col = tid % _SIDE * 4
+    comptime Vec = SIMD[.float32, 4]
+    var acc = StaticTuple[Vec, 4](fill=Vec(0))
+    for start in range(0, depth, BK):
+        load_a.issue[pipelined=False](sa, depth - start)
+        load_b.issue[pipelined=False](sb, depth - start)
+        barrier()
+        comptime for kk in range(BK):
+            var av = _ld4(sa, kk * LoadA.STRIDE + local_row)
+            var bv = _ld4(sb, kk * LoadB.STRIDE + local_col)
+            comptime for i in range(4):
+                acc[i] = Vec(av[i]).fma(bv, acc[i])
+        barrier()
+
+    comptime for i in range(4):
+        var y = row + local_row + i
+        comptime for j in range(4):
+            var x = col + local_col + j
+            if y < rows and x < cols:
+                var index = (batch * rows + y) * cols + x
+                var value = alpha * acc[i][j]
+                if beta != 0:
+                    value += beta * c[unsafe_offset=index]
+                c[unsafe_offset=index] = value
+
+
 def gpu_gemm[
     transpose_a: Bool, transpose_b: Bool
 ](
@@ -518,28 +585,35 @@ def gpu_gemm[
 ) raises:
     """Enqueue `c = alpha * op(a) @ op(b) + beta * c` on `ctx`'s stream.
 
-    Whole waves of output tiles run one block per tile. Tiles left over for a
-    final, mostly idle wave (or all tiles, when there are too few to fill the
-    GPU) split the reduction across blocks, and a second pass sums the
-    partials in a fixed order, so results are deterministic.
+    The portable schedule uses one block per tile. The NVIDIA pipeline can
+    split a partial final wave across blocks and sum in a fixed order.
     """
-    var sms = ctx.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
-    var large = ceildiv(m, 256) * ceildiv(n, 128) * batches >= (
-        _LARGE_MIN_WAVES * sms
-    )
-    if m % 4 == 0 and n % 4 == 0 and k % 4 == 0:
-        if large:
-            _launch[transpose_a, transpose_b, True, 256, 128, 4, 1](
-                ctx, a, b, c, m, n, k, batches, alpha, beta, sms
-            )
-        else:
-            _launch[transpose_a, transpose_b, True, 128, 128, 4, 2](
-                ctx, a, b, c, m, n, k, batches, alpha, beta, sms
-            )
-    else:
-        _launch[transpose_a, transpose_b, False, 128, 128, 4, 2](
-            ctx, a, b, c, m, n, k, batches, alpha, beta, sms
+    # Keep the NVVM kernel and its dynamic shared-memory opt-in out of
+    # other targets at compile time.
+    comptime if not default_accelerator().is_nvidia_gpu():
+        ctx.enqueue_function[_tiled_gemm[transpose_a, transpose_b]](
+            a, b, c, Int64(m), Int64(n), Int64(k), alpha, beta,
+            grid_dim=ceildiv(m, _TILE) * ceildiv(n, _TILE) * batches,
+            block_dim=_SIDE * _SIDE,
         )
+    else:
+        var sms = ctx.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
+        var large = ceildiv(m, 256) * ceildiv(n, 128) * batches >= (
+            _LARGE_MIN_WAVES * sms
+        )
+        if m % 4 == 0 and n % 4 == 0 and k % 4 == 0:
+            if large:
+                _launch[transpose_a, transpose_b, True, 256, 128, 4, 1](
+                    ctx, a, b, c, m, n, k, batches, alpha, beta, sms
+                )
+            else:
+                _launch[transpose_a, transpose_b, True, 128, 128, 4, 2](
+                    ctx, a, b, c, m, n, k, batches, alpha, beta, sms
+                )
+        else:
+            _launch[transpose_a, transpose_b, False, 128, 128, 4, 2](
+                ctx, a, b, c, m, n, k, batches, alpha, beta, sms
+            )
 
 
 def _launch[

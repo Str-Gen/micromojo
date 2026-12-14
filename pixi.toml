@@ -6,7 +6,7 @@ channels = [
     "https://conda.modular.com/max",
     "https://prefix.dev/modular-community",
 ]
-platforms = ["linux-64"]
+platforms = ["linux-64", "osx-arm64"]
 
 [dependencies]
 mojo = "==1.2.0"
@@ -19,12 +19,16 @@ build-mnist = "mkdir -p build && mojo build -O3 -I . examples/mnist.mojo -o buil
 mnist = { cmd = "build/mnist", depends-on = ["build-mnist"] }
 build-ramp = "mkdir -p build && mojo build -O3 -I . examples/architecture_ramp.mojo -o build/architecture-ramp"
 ramp = { cmd = "build/architecture-ramp", depends-on = ["build-ramp"] }
+test-gemm = "mojo run -I . tests/test_gemm.mojo"
 test-nn = "mojo run -I . tests/test_nn.mojo"
 test-movement = "mojo run -I . tests/test_movement.mojo"
 test-one-cycle = "mkdir -p build && mojo build -O3 -I . tests/test_one_cycle.mojo -o build/test-one-cycle && build/test-one-cycle"
 
 # Opt-in environment for kernel micro-benchmarks. cuBLAS is only a reference
 # ceiling for `bench-sgemm`; micromojo itself never links a vendor BLAS.
+[feature.bench]
+platforms = ["linux-64"]
+
 [feature.bench.dependencies]
 libcublas = ">=13"
 # ptxas and cuobjdump: register counts and SASS for kernel inspection.
