@@ -6,7 +6,7 @@ selective scan claims the IO/memory properties of a specialized GPU kernel.
 
 from std.math import sin, cos
 from std.testing import assert_true, assert_equal
-from micromojo import Device, Linear, RNG, log_softmax
+from micromojo import Tensor, Device, Linear, RNG, log_softmax
 from ramp_common import BATCH, TOKENS, WIDTH, F32, I32, Model, sigmoid, softplus, finite
 
 
@@ -49,23 +49,23 @@ def linear_attention(q: F32, k: F32, v: F32) raises -> F32:
     return numerator / (denominator + 1e-6)
 
 
-def causal_linear(q: F32, k: F32, v: F32, selection: List[F32]) raises -> F32:
+def causal_linear(q: F32, k: F32, v: F32) raises -> F32:
     var state = F32.full([BATCH, 4, 4], 0, q.device())
     var normalizer = F32.full([BATCH, 4], 0, q.device())
-    var result = F32.full([BATCH, TOKENS, 4], 0, q.device())
+    var result = List[F32]()
     for t in range(TOKENS):
-        var qt = token(q, selection[t])
-        var kt = token(k, selection[t])
-        var vt = token(v, selection[t])
+        var qt = q.select(1, t)
+        var kt = k.select(1, t)
+        var vt = v.select(1, t)
         state = state + kt.reshape([BATCH, 4, 1]) * vt.reshape([BATCH, 1, 4])
         normalizer = normalizer + kt
         var numerator = (qt.reshape([BATCH, 1, 4]) @ state).reshape([BATCH, 4])
         var y = numerator / ((qt * normalizer).sum(-1, keepdim=True) + 1e-6)
-        result = result + y.reshape([BATCH, 1, 4]) * selection[t]
-    return result^
+        result.append(y^)
+    return F32.stack(result, 1)
 
 
-def online_softmax(q: F32, k: F32, v: F32, selection: List[F32]) raises -> F32:
+def online_softmax(q: F32, k: F32, v: F32) raises -> F32:
     """One-key tiles with online max/normalizer, exact dense attention equations.
 
     Autograd retains this unfused graph. This is NOT a FlashAttention kernel.
@@ -74,8 +74,8 @@ def online_softmax(q: F32, k: F32, v: F32, selection: List[F32]) raises -> F32:
     var denominator = F32.full([BATCH, TOKENS, 1], 0, q.device())
     var numerator = F32.full([BATCH, TOKENS, 4], 0, q.device())
     for t in range(TOKENS):
-        var kt = token(k, selection[t]).reshape([BATCH, 1, 4])
-        var vt = token(v, selection[t]).reshape([BATCH, 1, 4])
+        var kt = k.narrow(1, t, 1)
+        var vt = v.narrow(1, t, 1)
         var score = q.matmul(kt, transpose_b=True) * 0.5
         # Treat stability shifts as constants; quotient invariance preserves gradients.
         var next_max = maximum.maximum(score)
@@ -95,7 +95,6 @@ struct Attention(Model):
     var value: Linear
     var head: Linear
     var kind: Int
-    var selection: List[F32]
     var rotation: F32
 
     def __init__(out self, device: Device, mut rng: RNG, kind: Int) raises:
@@ -104,7 +103,6 @@ struct Attention(Model):
         self.value = Linear(WIDTH, 4, device, rng)
         self.head = Linear(4, 3, device, rng)
         self.kind = kind
-        self.selection = selectors(device)
         self.rotation = rotations(device)
 
     def __call__(self, x: F32) raises -> F32:
@@ -116,9 +114,9 @@ struct Attention(Model):
         if self.kind == 2:
             y = linear_attention(feature_map(q), feature_map(k), v)
         elif self.kind == 3:
-            y = causal_linear(feature_map(q), feature_map(k), v, self.selection)
+            y = causal_linear(feature_map(q), feature_map(k), v)
         elif self.kind == 4:
-            y = online_softmax(q, k, v, self.selection)
+            y = online_softmax(q, k, v)
         else:
             if self.kind == 1:
                 q = rope(q, self.rotation)
@@ -143,7 +141,6 @@ struct SelectiveSSM(Model):
     var delta_out: Linear
     var input_b: Linear
     var input_c: Linear
-    var selection: List[F32]
 
     def __init__(out self, device: Device, mut rng: RNG) raises:
         self.log_a = rng.uniform([WIDTH, 3], -0.5, 0.5, device)
@@ -152,15 +149,13 @@ struct SelectiveSSM(Model):
         self.delta_out = Linear(1, WIDTH, device, rng)
         self.input_b = Linear(WIDTH, 3, device, rng)
         self.input_c = Linear(WIDTH, 3, device, rng)
-        self.selection = selectors(device)
 
-    def terms(self, x: F32) raises -> Tuple[List[F32], List[F32], List[F32]]:
+    def terms(self, x: List[F32]) raises -> Tuple[List[F32], List[F32], List[F32]]:
         var decay = List[F32]()
         var injection = List[F32]()
         var readout = List[F32]()
         var a = -self.log_a.exp()
-        for t in range(TOKENS):
-            var xt = token(x, self.selection[t])
+        for xt in x:
             var dt = softplus(self.delta_out(self.delta_in(xt))).reshape([BATCH, WIDTH, 1])
             var bt = self.input_b(xt).reshape([BATCH, 1, 3])
             decay.append((dt * a).exp())
@@ -170,18 +165,20 @@ struct SelectiveSSM(Model):
         return (decay^, injection^, readout^)
 
     def __call__(self, x: F32) raises -> F32:
-        var terms = self.terms(x)
+        var rows = [x.select(1, t) for t in range(TOKENS)]
+        var terms = self.terms(rows)
         var state = F32.full([BATCH, WIDTH, 3], 0, x.device())
-        var result = F32.full([BATCH, TOKENS, WIDTH], 0, x.device())
+        var result = List[F32]()
         for t in range(TOKENS):
             state = terms[0][t] * state + terms[1][t]
-            var y = (state * terms[2][t]).sum(-1) + token(x, self.selection[t]) * self.skip
-            result = result + y.reshape([BATCH, 1, WIDTH]) * self.selection[t]
-        return result^
+            var y = (state * terms[2][t]).sum(-1) + rows[t] * self.skip
+            result.append(y^)
+        return F32.stack(result, 1)
 
     def reference(self, x: F32) raises -> F32:
         # Independent O(T^2) expansion: sum every past input times intervening decays.
-        var terms = self.terms(x)
+        var selection = selectors(x.device())
+        var terms = self.terms([token(x, mask) for mask in selection])
         var result = F32.full([BATCH, TOKENS, WIDTH], 0, x.device())
         for t in range(TOKENS):
             var state = F32.full([BATCH, WIDTH, 3], 0, x.device())
@@ -190,8 +187,8 @@ struct SelectiveSSM(Model):
                 for j in range(s + 1, t + 1):
                     contribution = contribution * terms[0][j]
                 state = state + contribution
-            var y = (state * terms[2][t]).sum(-1) + token(x, self.selection[t]) * self.skip
-            result = result + y.reshape([BATCH, 1, WIDTH]) * self.selection[t]
+            var y = (state * terms[2][t]).sum(-1) + token(x, selection[t]) * self.skip
+            result = result + y.reshape([BATCH, 1, WIDTH]) * selection[t]
         return result^
 
     def parameters(self) -> List[F32]:
@@ -212,7 +209,6 @@ struct Mamba(Model):
     var conv: List[F32]
     var bias: F32
     var scan: SelectiveSSM
-    var selection: List[F32]
 
     def __init__(out self, device: Device, mut rng: RNG) raises:
         self.input = Linear(WIDTH, WIDTH, device, rng)
@@ -223,17 +219,17 @@ struct Mamba(Model):
             self.conv.append(rng.uniform([WIDTH], -0.3, 0.3, device))
         self.bias = F32.full([WIDTH], 0, device, requires_grad=True)
         self.scan = SelectiveSSM(device, rng)
-        self.selection = selectors(device)
 
     def __call__(self, x: F32) raises -> F32:
         var u = self.input(x.reshape([-1, WIDTH])).reshape([BATCH, TOKENS, WIDTH])
         var z = self.gate(x.reshape([-1, WIDTH])).reshape([BATCH, TOKENS, WIDTH])
-        var convolved = F32.full([BATCH, TOKENS, WIDTH], 0, x.device())
+        var rows = List[F32]()
         for t in range(TOKENS):
             var y = self.bias.expand([BATCH, WIDTH])
             for lag in range(min(t + 1, 3)):
-                y = y + token(u, self.selection[t - lag]) * self.conv[lag]
-            convolved = convolved + y.reshape([BATCH, 1, WIDTH]) * self.selection[t]
+                y = y + u.select(1, t - lag) * self.conv[lag]
+            rows.append(y^)
+        var convolved = F32.stack(rows, 1)
         var scanned = self.scan(convolved * sigmoid(convolved))
         var gated = scanned * z * sigmoid(z)
         return x + self.output(gated.reshape([-1, WIDTH])).reshape([BATCH, TOKENS, WIDTH])
@@ -262,12 +258,11 @@ def check_attention(device: Device, kind: Int) raises:
     var k = rng.uniform([BATCH, TOKENS, 4], -0.5, 0.5, device)
     var v = rng.uniform([BATCH, TOKENS, 4], -0.5, 0.5, device)
     var seed = rng.uniform([BATCH, TOKENS, 4], -1, 1, device, requires_grad=False)
-    var selection = selectors(device)
     var reference: F32
     var actual: F32
     if kind == 4:
         reference = log_softmax(q.matmul(k, transpose_b=True) * 0.5).exp() @ v
-        actual = online_softmax(q, k, v, selection)
+        actual = online_softmax(q, k, v)
     else:
         var pq = feature_map(q)
         var pk = feature_map(k)
@@ -278,7 +273,7 @@ def check_attention(device: Device, kind: Int) raises:
                 for j in range(TOKENS):
                     mask.append(Float32(1) if j <= i else Float32(0))
             scores = scores * F32(mask, [1, TOKENS, TOKENS], device)
-            actual = causal_linear(pq, pk, v, selection)
+            actual = causal_linear(pq, pk, v)
         else:
             actual = linear_attention(pq, pk, v)
         reference = (scores @ v) / (scores.sum(-1, keepdim=True) + 1e-6)
@@ -327,9 +322,9 @@ def check_rope(device: Device) raises:
     print("  RoPE norm / position-zero identity / dot-product invariants PASS")
 
 
-def check_sequence_causality[M: Model](model: M, x: F32) raises:
+def check_sequence_causality[M: Model](model: M, x: Tensor[M.dtype]) raises:
     var selection = selectors(x.device())
-    var altered = x + selection[TOKENS - 1] * 0.7
+    var altered = x + (selection[TOKENS - 1] * 0.7).cast[M.dtype]()
     var original = model(x).reshape([BATCH, TOKENS, -1])
     var changed = model(altered).reshape([BATCH, TOKENS, -1])
     for t in range(TOKENS - 1):

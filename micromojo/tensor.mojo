@@ -1,19 +1,20 @@
 """Dense tensors with reverse-mode autograd.
 
 `Tensor[dtype]` is a handle to a shared graph node. Values are always
-contiguous; movement ops copy through strided reads. Every kernel below is one
+contiguous; movement ops copy through strided or indexed offsets. Every kernel below is one
 closure that runs on CPU and GPU alike through `Device.launch`.
 """
 
+from std.atomic import Atomic, Ordering
 from std.math import exp, log, sqrt
 from std.memory import ArcPointer
+from std.sys import size_of
 from max.gpu.host import DeviceBuffer
 from layout import Coord
 from .device import Device, Dims, MAX_RANK, dims, offset, ptr, strides_for
 from ._gemm import gemm
 
 # Pointwise opcodes: one kernel template, `res = f(a, b)` with scalars s, t.
-comptime COPY = 0
 comptime ADD = 1
 comptime SUB = 2
 comptime MUL = 3
@@ -36,13 +37,15 @@ comptime PERMUTE = 104
 comptime EXPAND = 105
 comptime MATMUL = 106
 comptime IM2COL = 107
+comptime NARROW = 108
+comptime CAT = 109
+comptime GATHER = 110
+comptime SCATTER = 111
 
 
 @always_inline
 def _apply[op: Int, dt: DType](a: Scalar[dt], b: Scalar[dt], s: Scalar[dt], t: Scalar[dt]) -> Scalar[dt]:
-    comptime if op == COPY:
-        return a
-    elif op == ADD:
+    comptime if op == ADD:
         return a + b
     elif op == SUB:
         return a - b
@@ -98,7 +101,7 @@ def _broadcast(a: List[Int], b: List[Int]) raises -> List[Int]:
 def _axis(axis: Int, rank: Int) raises -> Int:
     var a = axis + rank if axis < 0 else axis
     if a < 0 or a >= rank:
-        raise Error("axis res of range")
+        raise Error("axis out of range")
     return a
 
 
@@ -254,6 +257,7 @@ struct _Node[dt: DType](Movable):
     var parents: List[ArcPointer[Self]]
     var args: List[Int]
     var scale: Float64
+    var indices: Optional[ArcPointer[_Node[.int32]]]  # Saved data, outside the parent traversal.
     var visited: Bool
 
     def __init__(out self, var buf: DeviceBuffer[Self.dt], device: Device, var shape: List[Int], tracked: Bool):
@@ -266,6 +270,7 @@ struct _Node[dt: DType](Movable):
         self.parents = []
         self.args = []
         self.scale = 0
+        self.indices = None
         self.visited = False
 
 
@@ -290,13 +295,24 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
     def __init__(
         out self, values: List[Self.S], var shape: List[Int], device: Device, *, requires_grad: Bool = False
     ) raises:
-        if len(values) != _size(shape):
+        if len(values) != Self._checked_size(shape):
             raise Error("values do not match shape")
         self.node = ArcPointer(_Node(device.upload(values), device, shape^, requires_grad))
 
     @staticmethod
+    def _checked_size(shape: List[Int]) raises -> Int:
+        if len(shape) > MAX_RANK:
+            raise Error("tensor rank exceeds MAX_RANK")
+        var limit = Int.MAX // size_of[Self.S]()
+        for d in shape:
+            if d < 0 or d > limit:
+                raise Error("invalid tensor extent")
+            limit //= max(d, 1)
+        return _size(shape)
+
+    @staticmethod
     def _raw(device: Device, var shape: List[Int]) raises -> Self:
-        var n = _size(shape)
+        var n = Self._checked_size(shape)
         return Self(ArcPointer(_Node(device.alloc[Self.dtype](n), device, shape^, False)))
 
     @staticmethod
@@ -397,9 +413,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         """Overwrite this tensor's storage in place; every handle sees it."""
         if value.shape() != self.shape() or not (value.device() == self.device()):
             raise Error("assign needs the same shape and device")
-        var s = dims(self.shape())
-        var st = _contiguous(self.shape())
-        _pointwise[COPY](self.node[].device, self.node[].buf, s, self.numel(), value.node[].buf, st, value.node[].buf, st)
+        self._move[True](value, _contiguous(self.node[].shape))
 
     # ------------------------------------------------------------ graph plumbing
 
@@ -593,7 +607,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
                 known *= shape[i]
         if infer >= 0:
             shape[infer] = self.numel() // max(known, 1)
-        if _size(shape) != self.numel():
+        if Self._checked_size(shape) != self.numel():
             raise Error("reshape changes the element count")
         ref n = self.node[]
         var res = Self(ArcPointer(_Node(n.buf.copy(), n.device, shape^, False)))
@@ -606,10 +620,148 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         shape.append(-1)
         return self.reshape(shape^)
 
-    def _gather(self, var shape: List[Int], src: Dims) raises -> Self:
+    def _move[write: Bool](self, block: Self, strides: Dims, base: Int = 0) raises:
+        """Copy between a contiguous block and strided positions in self. Writes must be disjoint."""
+        var data = ptr(self.node[].buf)
+        var flat = ptr(block.node[].buf)
+        var shape = dims(block.node[].shape)
+        var direct = strides == _contiguous(block.node[].shape)
+
+        def body[w: Int, al: Int = 1](c: Coord) {var}:
+            comptime for l in range(w):
+                var i = Int(c[0]) + l
+                # SAFETY: the caller bounds the strided region within self.
+                var j = base + (i if direct else offset(i, shape, strides))
+                comptime if write:
+                    data[unsafe_offset=j] = flat[unsafe_offset=i]
+                else:
+                    flat[unsafe_offset=i] = data[unsafe_offset=j]
+
+        self.node[].device.launch(block.numel(), body)
+
+    def _gather(self, var shape: List[Int], src: Dims, base: Int = 0) raises -> Self:
         var res = Self._raw(self.device(), shape^)
-        _pointwise[COPY](self.node[].device, res.node[].buf, dims(res.shape()), res.numel(), self.node[].buf, src, self.node[].buf, src)
+        self._move[False](res, src, base)
         return res^
+
+    def narrow(self, axis: Int, start: Int, length: Int) raises -> Self:
+        """Take length consecutive entries from start along axis."""
+        var a = _axis(axis, self.ndim())
+        var shape = self.shape()
+        if start < 0 or length < 0 or start > shape[a] - length:
+            raise Error("slice out of range")
+        var strides = _contiguous(shape)
+        var base = start * strides[MAX_RANK - self.ndim() + a]
+        shape[a] = length
+        return self._result(self._gather(shape^, strides, base), NARROW, [self.copy()], [base])
+
+    def select(self, axis: Int, index: Int) raises -> Self:
+        """Take one position and remove its axis."""
+        return self._reduced(self.narrow(axis, index, 1), self._axes(axis), False)
+
+    def split(self, size: Int, axis: Int = 0) raises -> List[Self]:
+        """Split into blocks of at most size elements along axis."""
+        if size <= 0:
+            raise Error("split size must be positive")
+        var n = self.node[].shape[_axis(axis, self.ndim())]
+        return [self.narrow(axis, i, min(size, n - i)) for i in range(0, n, size)]
+
+    @staticmethod
+    def cat(parts: List[Self], axis: Int = 0) raises -> Self:
+        """Concatenate along an existing axis."""
+        if not parts:
+            raise Error("cat needs at least one tensor")
+        ref first = parts[0]
+        var a = _axis(axis, first.ndim())
+        var shape = first.shape()
+        var total = 0
+        for x in parts:
+            if x.ndim() != first.ndim() or not (x.device() == first.device()):
+                raise Error("cat needs matching ranks and devices")
+            shape[a] = x.node[].shape[a]
+            if shape != x.node[].shape:
+                raise Error("cat shapes differ outside axis")
+            if shape[a] > Int.MAX - total:
+                raise Error("cat axis too large")
+            total += shape[a]
+        shape[a] = total
+        var strides = _contiguous(shape)
+        var res = Self._raw(first.device(), shape^)
+        var base = 0
+        for x in parts:
+            res._move[True](x, strides, base)
+            base += x.node[].shape[a] * strides[MAX_RANK - first.ndim() + a]
+        return first._result(res^, CAT, parts, [a])
+
+    @staticmethod
+    def stack(parts: List[Self], axis: Int = 0) raises -> Self:
+        """Join equal shapes along a new axis."""
+        var blocks = List[Self]()
+        for x in parts:
+            var shape = x.shape()
+            shape.insert(_axis(axis, x.ndim() + 1), 1)
+            blocks.append(x.reshape(shape^))
+        return Self.cat(blocks, axis)
+
+    def gather(self, indices: Tensor[.int32], axis: Int = 0) raises -> Self:
+        """Replace one axis by the entire index shape. Out-of-range IDs read as zero."""
+        return self._indexed[False](indices, axis, 0)
+
+    def scatter_add(self, indices: Tensor[.int32], size: Int, axis: Int = 0) raises -> Self:
+        """Adjoint of gather. Sum into an axis of length size, ignoring out-of-range IDs.
+        The axis is relative to the output rank.
+        """
+        return self._indexed[True](indices, axis, size)
+
+    def _indexed[scatter: Bool](self, indices: Tensor[.int32], axis: Int, size: Int) raises -> Self:
+        if not (indices.device() == self.device()) or size < 0:
+            raise Error("indexing needs matching devices and a nonnegative axis size")
+        var shape = self.shape()
+        var span = indices.ndim() if scatter else 1
+        var a = _axis(axis, self.ndim() - span + 1)
+        var extent = size
+        var inner = 1
+        for i in range(a + span, self.ndim()):
+            inner *= shape[i]
+        var res: Self
+        comptime if scatter:
+            for d in indices.node[].shape:
+                if shape.pop(a) != d:
+                    raise Error("scatter source does not match index shape")
+            shape.insert(a, size)
+            res = Self.full(shape^, 0, self.device())
+        else:
+            extent = shape.pop(a)
+            for d in reversed(indices.node[].shape):
+                shape.insert(a, d)
+            res = Self._raw(self.device(), shape^)
+
+        # Both directions traverse [outer, count, inner] and address [outer, extent, inner].
+        var count = indices.numel()
+        var ids = ptr(indices.node[].buf)
+        var src = ptr(self.node[].buf)
+        var dst = ptr(res.node[].buf)
+
+        def body[w: Int, al: Int = 1](c: Coord) {var}:
+            comptime for l in range(w):
+                var i = Int(c[0]) + l
+                var row = i // inner
+                # SAFETY: empty blocks never launch. Check the ID before forming its offset.
+                var k = Int(ids[unsafe_offset=row % count])
+                if k < 0 or k >= extent:
+                    comptime if not scatter:
+                        dst[unsafe_offset=i] = 0
+                    continue
+                var j = (row // count * extent + k) * inner + i % inner
+                comptime if scatter:
+                    _ = Atomic[Self.S].fetch_add[ordering=Ordering.RELAXED](dst.unsafe_offset(j), src[unsafe_offset=i])
+                else:
+                    dst[unsafe_offset=i] = src[unsafe_offset=j]
+
+        self.node[].device.launch(self.numel() if scatter else res.numel(), body)
+        if self.requires_grad():
+            res.node[].indices = indices.node.copy()
+        return self._result(res^, SCATTER if scatter else GATHER, [self.copy()], [a])
 
     def permute(self, order: List[Int]) raises -> Self:
         var shape = List[Int]()
@@ -704,7 +856,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
             var parents = List[Self]()
             for p in node[].parents:
                 parents.append(Self(p.copy()).detach())
-            var grads = _adjoint(node[].op, node[].args, node[].scale, Self(node.copy()).detach(), g, parents)
+            var grads = _adjoint(Self(node.copy()), g, parents)
             for j in range(len(parents)):
                 ref p = node[].parents[j][]
                 if not p.tracked or not grads[j]:
@@ -734,10 +886,12 @@ def _matmul[dt: DType](a: Tensor[dt], b: Tensor[dt], res: Tensor[dt], ta: Bool, 
 
 
 def _adjoint[dt: DType](
-    op: Int, args: List[Int], scale: Float64, res: Tensor[dt], g: Tensor[dt], p: List[Tensor[dt]]
+    res: Tensor[dt], g: Tensor[dt], p: List[Tensor[dt]]
 ) raises -> List[Optional[Tensor[dt]]]:
     """Gradients of one node's parents given the node's output gradient `g`."""
-    var a = p[0].copy()
+    var op = res.node[].op
+    ref args = res.node[].args
+    ref a = p[0]
     if op == ADD:
         return [g._sum_to(a.shape()), g._sum_to(p[1].shape())]
     if op == SUB:
@@ -749,7 +903,7 @@ def _adjoint[dt: DType](
         var gb = g._map[MUL](a)._map[DIV](b._map[MUL](b))._unary[AFFINE](-1)
         return [g._map[DIV](b)._sum_to(a.shape()), gb._sum_to(b.shape())]
     if op == AFFINE:
-        return [g._unary[AFFINE](Scalar[DType.float64](scale).cast[dt]())]
+        return [g._unary[AFFINE](res.node[].scale.cast[dt]())]
     if op == EXP:
         return [g._map[MUL](res)]
     if op == LOG:
@@ -766,6 +920,23 @@ def _adjoint[dt: DType](
         return [hit._map[MUL](g.reshape(res.shape()).detach()._map[DIV](count))]
     if op == RESHAPE:
         return [g.reshape(a.shape()).detach()]
+    if case .Some(saved) = res.node[].indices:
+        var ids = Tensor[.int32](saved.copy())
+        if op == GATHER:
+            return [g.scatter_add(ids, a.node[].shape[args[0]], args[0])]
+        return [g.gather(ids, args[0])]
+    if op == NARROW:
+        var gx = Tensor[dt].full(a.shape(), 0, a.device())
+        gx._move[True](g, _contiguous(a.node[].shape), args[0])
+        return [gx^]
+    if op == CAT:
+        var grads = List[Optional[Tensor[dt]]]()
+        var start = 0
+        for x in p:
+            var length = x.node[].shape[args[0]]
+            grads.append(g.narrow(args[0], start, length))
+            start += length
+        return grads^
     if op == PERMUTE:
         var inverse = List[Int](length=len(args), fill=0)
         for i in range(len(args)):

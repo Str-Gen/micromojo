@@ -13,7 +13,9 @@ comptime VOCAB = 11
 
 
 trait Model(Movable):
-    def __call__(self, x: F32) raises -> F32:
+    comptime dtype: DType = .float32
+
+    def __call__(self, x: Tensor[Self.dtype]) raises -> F32:
         ...
 
     def parameters(self) -> List[F32]:
@@ -83,7 +85,7 @@ def finite(x: F32) raises:
         assert_true(isfinite(value), "nonfinite tensor")
 
 
-def check_gradients[M: Model](model: M, x: F32, objective: Objective, params: List[F32]) raises:
+def check_gradients[M: Model](model: M, x: Tensor[M.dtype], objective: Objective, params: List[F32]) raises:
     """Central directional differences for each parameter tensor, on GPU."""
     var rng = RNG(991)
     var max_error: Float64 = 0
@@ -117,7 +119,7 @@ def check_gradients[M: Model](model: M, x: F32, objective: Objective, params: Li
     print("  gradient checks", len(params), "max absolute error", max_error)
 
 
-def run_probe[M: Model](name: String, model: M, x: F32, objective: Objective) raises:
+def run_probe[M: Model](name: String, model: M, x: Tensor[M.dtype], objective: Objective) raises:
     print("RUN", name)
     var params = model.parameters()
     var opt = AdamW(params, lr=1e-3, weight_decay=0)
@@ -183,5 +185,5 @@ def run_probe[M: Model](name: String, model: M, x: F32, objective: Objective) ra
     print("PASS", name, "parameters", count, "tensors", len(params))
 
 
-def probe[M: Model](name: String, model: M, x: F32, labels: I32, classes: Int) raises:
+def probe[M: Model](name: String, model: M, x: Tensor[M.dtype], labels: I32, classes: Int) raises:
     run_probe(name, model, x, Objective(labels.one_hot(classes), 1))

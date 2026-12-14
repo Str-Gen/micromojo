@@ -111,6 +111,8 @@ struct Autoencoder(Model):
 
 
 struct Embedding(Model):
+    comptime dtype = DType.int32
+
     var table: F32
     var head: Linear
 
@@ -118,9 +120,8 @@ struct Embedding(Model):
         self.table = rng.uniform([VOCAB, WIDTH], -0.3, 0.3, device)
         self.head = Linear(WIDTH, 3, device, rng)
 
-    def __call__(self, x: F32) raises -> F32:
-        var embedded = (x.reshape([-1, VOCAB]) @ self.table).reshape([BATCH, 5, WIDTH])
-        return self.head(embedded.mean(1))
+    def __call__(self, x: I32) raises -> F32:
+        return self.head(self.table.gather(x).mean(1))
 
     def parameters(self) -> List[F32]:
         var p: List[F32] = [self.table.copy()]
@@ -131,21 +132,17 @@ struct Embedding(Model):
 struct Siamese(Model):
     var encoder: Linear
     var projection: Linear
-    var first: F32
-    var second: F32
 
     def __init__(out self, device: Device, mut rng: RNG) raises:
         self.encoder = Linear(WIDTH, 7, device, rng)
         self.projection = Linear(7, 4, device, rng)
-        self.first = I32([0], [1], device).one_hot(2).reshape([1, 2, 1])
-        self.second = I32([1], [1], device).one_hot(2).reshape([1, 2, 1])
 
     def __call__(self, x: F32) raises -> F32:
         var z = self.projection(tanh(self.encoder(x.reshape([-1, WIDTH]))))
         z = z / (z.square().sum(-1, keepdim=True) + 1e-6).sqrt()
         z = z.reshape([BATCH, 2, 4])
-        var a = (z * self.first).sum(1)
-        var b = (z * self.second).sum(1)
+        var a = z.select(1, 0)
+        var b = z.select(1, 1)
         return a.matmul(b, transpose_b=True) / 0.2
 
     def parameters(self) -> List[F32]:

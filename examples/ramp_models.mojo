@@ -64,25 +64,21 @@ struct Residual(Model):
 struct LSTM(Model):
     var input_gates: List[Linear]
     var recurrent: List[F32]
-    var selectors: List[F32]
     var head: Linear
 
     def __init__(out self, device: Device, mut rng: RNG) raises:
         self.input_gates = []
         self.recurrent = []
-        self.selectors = []
         for _ in range(4):
             self.input_gates.append(Linear(WIDTH, WIDTH, device, rng))
             self.recurrent.append(rng.uniform([WIDTH, WIDTH], -0.3, 0.3, device))
-        for t in range(TOKENS):
-            self.selectors.append(I32([Int32(t)], [1], device).one_hot(TOKENS).reshape([1, TOKENS, 1]))
         self.head = Linear(WIDTH, 3, device, rng)
 
     def __call__(self, x: F32) raises -> F32:
         var h = F32.full([BATCH, WIDTH], 0, x.device())
         var c = F32.full([BATCH, WIDTH], 0, x.device())
         for t in range(TOKENS):
-            var xt = (x * self.selectors[t]).sum(1)
+            var xt = x.select(1, t)
             var gates = List[F32]()
             for i in range(4):
                 gates.append(self.input_gates[i](xt) + h @ self.recurrent[i])
@@ -101,6 +97,8 @@ struct LSTM(Model):
 
 struct Transformer(Model):
     """One pre-norm causal block; modern=True adds RMSNorm, GQA, RoPE, SwiGLU."""
+
+    comptime dtype = DType.int32
 
     var modern: Bool
     var moe: Bool
@@ -122,7 +120,6 @@ struct Transformer(Model):
     var expert_up: List[F32]
     var expert_gate: List[F32]
     var expert_down: List[F32]
-    var expert_selectors: List[F32]
     var tie_order: F32
 
     def __init__(out self, device: Device, mut rng: RNG, modern: Bool, moe: Bool = False) raises:
@@ -162,13 +159,11 @@ struct Transformer(Model):
         self.expert_up = []
         self.expert_gate = []
         self.expert_down = []
-        self.expert_selectors = []
         if moe:
-            for e in range(4):
+            for _ in range(4):
                 self.expert_up.append(rng.uniform([WIDTH, 13], -0.3, 0.3, device))
                 self.expert_gate.append(rng.uniform([WIDTH, 13], -0.3, 0.3, device))
                 self.expert_down.append(rng.uniform([13, WIDTH], -0.3, 0.3, device))
-                self.expert_selectors.append(I32([Int32(e)], [1], device).one_hot(4))
         var ties = List[Float32]()
         for i in range(4):
             for j in range(4):
@@ -192,7 +187,7 @@ struct Transformer(Model):
             for e in range(4):
                 var gate = z @ self.expert_gate[e]
                 var expert = ((z @ self.expert_up[e]) * gate * sigmoid(gate)) @ self.expert_down[e]
-                var weight = (weights * self.expert_selectors[e]).sum(-1, keepdim=True)
+                var weight = weights.narrow(-1, e, 1)
                 result = result + expert * weight
             return result^
         var ff = z @ self.up
@@ -210,9 +205,8 @@ struct Transformer(Model):
         var rows = x.permute([2, 0, 1, 3]).reshape([TOKENS, BATCH * count, 4])
         return (rows @ self.rotations).reshape([TOKENS, BATCH, count, 4]).permute([1, 2, 0, 3])
 
-    def __call__(self, x: F32) raises -> F32:
-        # One-hot @ weight is an exact dense embedding with a weight gradient.
-        var h = (x.reshape([-1, VOCAB]) @ self.embedding).reshape([BATCH, TOKENS, WIDTH])
+    def __call__(self, x: I32) raises -> F32:
+        var h = self.embedding.gather(x)
         if not self.modern:
             h = h + self.position
         var z = norm(h, self.scales[0], self.biases[0], self.modern).reshape([-1, WIDTH])
@@ -261,8 +255,8 @@ struct Transformer(Model):
         return p^
 
 
-def check_causality(model: Transformer, x: F32) raises:
-    var altered = I32([0, 1, 2, 3, 9, 4, 3, 2, 1, 10], [BATCH, TOKENS], x.device()).one_hot(VOCAB)
+def check_causality(model: Transformer, x: I32) raises:
+    var altered = I32([0, 1, 2, 3, 9, 4, 3, 2, 1, 10], [BATCH, TOKENS], x.device())
     var original = model(x).values()
     var changed = model(altered).values()
     var final_difference: Float64 = 0

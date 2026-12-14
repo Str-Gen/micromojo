@@ -61,8 +61,7 @@ def main() raises:
     run_probe("autoencoder / denoising", Autoencoder(device, rng), corrupted, Objective(x))
 
     var ids = I32([0, 1, 1, 3, 4, 4, 3, 2, 1, 0], [BATCH, TOKENS], device)
-    var tokens = ids.one_hot(VOCAB)
-    probe("embedding / repeated ids + mean pooling", Embedding(device, rng), tokens, labels, 3)
+    probe("embedding / repeated ids + mean pooling", Embedding(device, rng), ids, labels, 3)
     var pairs = x.reshape([BATCH, 1, WIDTH]).expand([BATCH, 2, WIDTH])
     pairs = pairs + rng.uniform(pairs.shape(), -0.1, 0.1, device, requires_grad=False)
     var positives = I32([0, 1], [BATCH], device)
@@ -113,18 +112,17 @@ def main() raises:
 
     # Preserve the previously exercised full decoder compositions.
     var language_ids = I32([0, 1, 2, 3, 4, 4, 3, 2, 1, 0], [BATCH, TOKENS], device)
-    var language_tokens = language_ids.one_hot(VOCAB)
     var next_ids = I32([1, 2, 3, 4, 5, 3, 2, 1, 0, 6], [BATCH * TOKENS], device)
     var transformer = Transformer(device, rng, False)
-    check_causality(transformer, language_tokens)
-    probe("decoder / causal Transformer + LayerNorm + MHA", transformer, language_tokens, next_ids, VOCAB)
+    check_causality(transformer, language_ids)
+    probe("decoder / causal Transformer + LayerNorm + MHA", transformer, language_ids, next_ids, VOCAB)
     var modern = Transformer(device, rng, True)
-    check_causality(modern, language_tokens)
-    probe("decoder / RMSNorm + shared KV + RoPE + SwiGLU", modern, language_tokens, next_ids, VOCAB)
+    check_causality(modern, language_ids)
+    probe("decoder / RMSNorm + shared KV + RoPE + SwiGLU", modern, language_ids, next_ids, VOCAB)
     var moe = Transformer(device, rng, True, True)
     check_routing(moe, device)
-    check_causality(moe, language_tokens)
-    probe("decoder / top-2 MoE (dense execution)", moe, language_tokens, next_ids, VOCAB)
+    check_causality(moe, language_ids)
+    probe("decoder / top-2 MoE (dense execution)", moe, language_ids, next_ids, VOCAB)
 
     check_attention(device, 4)
     probe(
@@ -139,4 +137,4 @@ def main() raises:
     print(
         "Online-softmax equations passed; this eager autograd graph does not provide FlashAttention memory/IO behavior."
     )
-    print("Known later boundary: native sparse MoE dispatch still lacks indexed gather/scatter-add autograd.")
+    print("Known later boundary: the MoE probe still evaluates all four experts.")

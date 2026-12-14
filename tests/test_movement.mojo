@@ -1,0 +1,97 @@
+from std.sys import has_accelerator
+from std.testing import assert_equal, assert_raises
+from micromojo import Device, Tensor
+
+comptime F32 = Tensor[.float32]
+comptime I32 = Tensor[.int32]
+
+
+def expect(x: F32, values: List[Float32]) raises:
+    assert_equal(x.values(), values)
+
+
+def check(device: Device) raises:
+    var x = F32([Float32(i) for i in range(12)], [2, 3, 2], device, requires_grad=True)
+    var y = x.select(-2, 1)
+    assert_equal(y.shape(), List[Int]([2, 2]))
+    expect(y, [2, 3, 8, 9])
+    (y * F32([1, 2, 3, 4], [2, 2], device)).sum().backward()
+    expect(x.grad(), [0, 0, 1, 2, 0, 0, 0, 0, 3, 4, 0, 0])
+    with assert_raises():
+        _ = x.narrow(1, 2, 2)
+    with assert_raises():
+        _ = x.select(-4, 0)
+
+    x.zero_grad()
+    var parts = x.split(2, 1)
+    var joined = F32.cat([parts[1].copy(), parts[0].copy(), parts[1].copy()], -2)
+    expect(joined, [4, 5, 0, 1, 2, 3, 4, 5, 10, 11, 6, 7, 8, 9, 10, 11])
+    (joined * F32([Float32(i) for i in range(16)], joined.shape(), device)).sum().backward()
+    expect(x.grad(), [2, 3, 4, 5, 6, 8, 10, 11, 12, 13, 22, 24])
+    expect(F32.stack([y.copy(), y.copy()], -1), [2, 2, 3, 3, 8, 8, 9, 9])
+    with assert_raises():
+        _ = F32.cat(parts, 0)
+
+    var ids = I32([2, 0, 2, 1], [2, 2], device, requires_grad=True)
+    var gathered = x.gather(ids, -2)
+    assert_equal(gathered.shape(), List[Int]([2, 2, 2, 2]))
+    expect(gathered, [4, 5, 0, 1, 4, 5, 2, 3, 10, 11, 6, 7, 10, 11, 8, 9])
+    var seed = F32([Float32(i) for i in range(16)], gathered.shape(), device, requires_grad=True)
+    var scattered = seed.scatter_add(ids, 3, -2)
+    expect(scattered, [2, 3, 6, 7, 4, 6, 10, 11, 14, 15, 20, 22])
+    x.zero_grad()
+    (gathered * seed.detach()).sum().backward()
+    expect(x.grad(), scattered.values())
+    (scattered * x.detach()).sum().backward()
+    expect(seed.grad(), gathered.values())
+
+    assert_equal((gathered * seed).sum().item(), (x * scattered).sum().item())
+    with assert_raises():
+        _ = seed.scatter_add(ids.reshape([4]), 3, 1)
+    with assert_raises():
+        _ = x.gather(ids, 3)
+    with assert_raises():
+        _ = F32.stack([x.copy(), y.copy()])
+
+    with assert_raises():
+        _ = x.gather(I32.full([1, 1, 1, 1, 1], 0, device))
+    with assert_raises():
+        _ = seed.scatter_add(ids, Int.MAX, 1)
+
+    var table = F32([1, 2, 3, 4, 5, 6], [3, 2], device, requires_grad=True)
+    var dense = (ids.one_hot(3).reshape([-1, 3]) @ table).reshape([2, 2, 2])
+    var lookup = table.gather(ids)
+    var weights = F32([1, 3, 2, 7, 4, 9, 6, 8], lookup.shape(), device)
+    expect(lookup, dense.values())
+    (dense * weights).sum().backward()
+    var reference = table.grad()
+    table.zero_grad()
+    (lookup * weights).sum().backward()
+    expect(table.grad(), reference.values())
+    with assert_raises():
+        _ = ids.grad()
+
+    # Backward retains temporary IDs and adds to the existing table gradient.
+    table.gather(I32([1, 1], [2], device)).sum().backward()
+    expect(table.grad(), [2, 7, 8, 10, 5, 12])
+
+    var bad = I32([-1, 1, 3, 2147483647], [4], device)
+    expect(table.gather(bad), [0, 0, 3, 4, 0, 0, 0, 0])
+    expect(weights.reshape([4, 2]).scatter_add(bad, 3), [0, 0, 2, 7, 0, 0])
+    var empty = I32([], [0], device)
+    expect(table.gather(empty).scatter_add(empty, 3), [0, 0, 0, 0, 0, 0])
+    expect(table.gather(I32([2], [], device)), [5, 6])
+
+    # Many concurrent updates to one destination, with temporary IDs.
+    var ones = F32.full([131072], 1, device)
+    expect(ones.scatter_add(I32.full([131072], 1, device), 2), [0, 131072])
+    print("movement PASS", device.name())
+
+
+def main() raises:
+    check(Device())
+    comptime if has_accelerator():
+        var gpu = Device.gpu()
+        check(gpu)
+        with assert_raises():
+            _ = F32.full([3], 1, gpu).gather(I32([0], [1], Device()))

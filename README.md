@@ -30,6 +30,26 @@ loss.backward()
 opt.step()
 ```
 
+## Tensor movement
+
+`x.narrow(axis, start, length)` takes a contiguous range along an axis.
+`x.select(axis, index)` removes that axis. Starts and positions are zero-based.
+`x.split(size, axis=0)` returns consecutive blocks, including a shorter final
+block if needed. `Tensor.cat(parts, axis=0)` joins along an existing axis and
+`Tensor.stack(parts, axis=0)` inserts a new one. Negative axes count from the end.
+
+For `x` shaped `[B, N, D]` and same-device Int32 `ids` shaped `[P, Q]`,
+`x.gather(ids, axis=1)` has shape `[B, P, Q, D]`. The entire ID shape replaces
+the axis, with the same selection for every batch. The adjoint
+`updates.scatter_add(ids, N, axis=1)` sums into a zeroed `[B, N, D]` tensor.
+Both axes refer to the rank of the tensor containing the length-`N` axis.
+The default axis is 0, so `table.gather(token_ids)` is an embedding lookup.
+
+IDs outside `[0, N)` gather zeros and contribute nothing to scatter-add.
+IDs receive no gradients. Keep their contents unchanged until backward finishes.
+Repeated destinations use atomic addition, so floating-point summation order
+can vary. Run `pixi run --locked test-movement` for CPU and available GPU checks.
+
 ## 1-cycle training
 
 `OneCycle`, beside the optimizers, implements the original three-phase linear
@@ -115,7 +135,7 @@ GPU is an error, never a CPU fallback. No dataset or Python framework is needed.
 | 6–8 | Binary logistic, multinomial logistic, Poisson regression | Binary logit NLL, categorical cross-entropy, log-rate NLL |
 | 9–21 | Identity, ReLU, leaky ReLU, PReLU, sigmoid, tanh, ELU, SELU, softplus, SiLU, GELU (tanh approximation), Mish, softsign | Identically initialized 8 → 11 → 9 → 3 DNNs; PReLU has a learned slope |
 | 22–24 | Bottleneck, tied-weight, denoising autoencoders | 8 → 3 → 8 reconstruction; shared encoder/decoder weight gradients; clean targets from corrupted inputs |
-| 25 | Embedding network | Repeated token ids, one-hot embedding matmul, mean pooling, classifier |
+| 25 | Embedding network | Repeated token ids, indexed embedding lookup, mean pooling, classifier |
 | 26 | Siamese embedding network | Shared encoder, L2-normalized embeddings, cosine InfoNCE with in-batch negatives |
 | 27–28 | CNN; residual CNN + training BatchNorm | Padded convolution, max pooling, skip connection, normalization, global average pooling |
 | 29–30 | Diffusion MLP; diffusion residual CNN | Time-conditioned epsilon prediction with Gaussian noise and MSE |
@@ -194,8 +214,8 @@ uses head dimension 4. The modern decoder uses two query heads and one KV head
 (the MQA endpoint of GQA). BatchNorm uses batch statistics without inference
 running statistics. Dropout, caches, mixed precision, distributed training,
 large shapes, full convergence, and speed measurements are outside this ramp.
-Unrolled sequence probes extract tokens with dense masks, so their execution
-does not establish linear-time scaling even when the recurrence itself is linear.
+Unrolled sequences use selection and stacking. Each selection backward still
+materializes a full input gradient, so training can scale quadratically in sequence length.
 
 The online-softmax probe evaluates exact softmax attention with one-key tiles.
 It launches ordinary tensor operations, and eager autograd retains their graph;
@@ -204,11 +224,9 @@ recomputation-based backward memory behavior. A real FlashAttention forward /
 backward integration is the next execution capability to add. Passing this
 reference is not reported as passing native FlashAttention.
 
-A later known boundary remains natively sparse MoE: one-hot embeddings and
-pairwise top-2 masks express the equations, but all four experts are evaluated.
-Actual token dispatch still needs indexed gather/scatter-add autograd, routing
-and packing. The private `Tensor._gather` supports strided movement, not an index
-tensor; arbitrary `Tensor.map` operations are untracked. Beyond these boundaries,
+The MoE probe computes pairwise top-2 masks and evaluates all four experts.
+Sparse execution still needs routing and packing to group tokens by expert
+before dispatch and combine their outputs with scatter-add. Beyond these boundaries,
 the roadmap remains DeepSeek-V3-style latent attention/shared experts and
 frontier compressed sparse attention, hyper-connections, hybrid attention, and
 multimodal components. Those later architectures are not implemented or tested.
