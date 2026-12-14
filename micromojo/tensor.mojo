@@ -14,7 +14,7 @@ from layout import Coord
 from .device import Device, Dims, MAX_RANK, dims, offset, ptr, strides_for
 from ._gemm import gemm, grouped_gemm
 
-# Pointwise opcodes: one kernel template, `res = f(a, b)` with scalars s, t.
+# Pointwise opcodes.
 comptime ADD = 1
 comptime SUB = 2
 comptime MUL = 3
@@ -49,7 +49,30 @@ comptime BF16_MATMUL = 113
 
 
 @always_inline
-def _apply[op: Int, dt: DType](a: Scalar[dt], b: Scalar[dt], s: Scalar[dt], t: Scalar[dt]) -> Scalar[dt]:
+def _apply_unary[op: Int, dt: DType, w: Int](
+    a: SIMD[dt, w], s: Scalar[dt], t: Scalar[dt]
+) -> SIMD[dt, w]:
+    comptime if op == AFFINE:
+        return a * s + t
+    elif op == RELU:
+        return max(a, SIMD[dt, w](0))
+    else:
+        comptime assert dt.is_floating_point(), "transcendental functions need a float dtype"
+        comptime if op == EXP:
+            return exp(a)
+        elif op == LOG:
+            return log(a)
+        elif op == SOFTPLUS:
+            return max(a, SIMD[dt, w](0)) + log1p(exp(-abs(a)))
+        elif op == TANH:
+            return tanh(a)
+        else:
+            comptime assert op == SQRT
+            return sqrt(a)
+
+
+@always_inline
+def _apply[op: Int, dt: DType](a: Scalar[dt], b: Scalar[dt]) -> Scalar[dt]:
     comptime if op == ADD:
         return a + b
     elif op == SUB:
@@ -62,28 +85,14 @@ def _apply[op: Int, dt: DType](a: Scalar[dt], b: Scalar[dt], s: Scalar[dt], t: S
         return Scalar[dt](1) if a == b else Scalar[dt](0)
     elif op == GT:
         return Scalar[dt](1) if a > b else Scalar[dt](0)
-    elif op == AFFINE:
-        return a * s + t
-    elif op in (EXP, LOG, SQRT, SOFTPLUS, SOFTPLUS_BACK, TANH):
-        comptime assert dt.is_floating_point(), "transcendental functions need a float dtype"
-        comptime if op == EXP:
-            return exp(a)
-        elif op == LOG:
-            return log(a)
-        elif op == SOFTPLUS:
-            return max(a, Scalar[dt](0)) + log1p(exp(-abs(a)))
-        elif op == SOFTPLUS_BACK:
-            # sigmoid(x) = 1 - exp(-softplus(x)), using the saved output.
-            return -expm1(-a) * b
-        elif op == TANH:
-            return tanh(a)
-        else:
-            return sqrt(a)
-    elif op == RELU:
-        return max(a, Scalar[dt](0))
+    elif op == SOFTPLUS_BACK:
+        comptime assert dt.is_floating_point()
+        # sigmoid(x) = 1 - exp(-softplus(x)), using the saved output.
+        return -expm1(-a) * b
     elif op == RELU_BACK:
         return b if a > 0 else Scalar[dt](0)
     else:
+        comptime assert op == MAXIMUM
         return max(a, b)
 
 
@@ -118,44 +127,6 @@ def _axis(axis: Int, rank: Int) raises -> Int:
 
 
 # ---------------------------------------------------------------- kernels
-
-
-def _pointwise[op: Int, dt: DType](
-    device: Device,
-    res: DeviceBuffer[dt],
-    shape: Dims,
-    n: Int,
-    a: DeviceBuffer[dt],
-    sa: Dims,
-    b: DeviceBuffer[dt],
-    sb: Dims,
-    s: Scalar[dt] = 0,
-    t: Scalar[dt] = 0,
-) raises:
-    var po = ptr(res)
-    var pa = ptr(a)
-    var pb = ptr(b)
-    # Operands laid out like the output skip the index arithmetic.
-    var flat = Dims(0)
-    var stride = 1
-    for d in reversed(range(MAX_RANK)):
-        flat[d] = stride if shape[d] != 1 else 0
-        stride *= shape[d]
-    var da = sa == flat
-    var db = sb == flat
-
-    def body[w: Int, al: Int = 1](c: Coord) {var}:
-        var i0 = Int(c[0])
-        comptime for l in range(w):
-            var i = i0 + l
-            po[unsafe_offset=i] = _apply[op, dt](
-                pa[unsafe_offset=i if da else offset(i, shape, sa)],
-                pb[unsafe_offset=i if db else offset(i, shape, sb)],
-                s,
-                t,
-            )
-
-    device.launch(n, body)
 
 
 def _reduce[op: Int, dt: DType](
@@ -290,8 +261,8 @@ def _topo[dt: DType](node: ArcPointer[_Node[dt]], mut order: List[ArcPointer[_No
     if node[].visited or not node[].tracked:
         return
     node[].visited = True
-    for i in range(len(node[].parents)):
-        _topo(node[].parents[i].copy(), order)
+    for parent in node[].parents:
+        _topo(parent, order)
     order.append(node.copy())
 
 
@@ -423,7 +394,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
 
     def assign(self, value: Self) raises:
         """Overwrite this tensor's storage in place; every handle sees it."""
-        if value.shape() != self.shape() or not (value.device() == self.device()):
+        if value.node[].shape != self.node[].shape or not (value.device() == self.device()):
             raise Error("assign needs the same shape and device")
         self._move[True](value, _contiguous(self.node[].shape))
 
@@ -445,21 +416,22 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
                 n.parents.append(p.node.copy())
         return res^
 
-    def _map[op: Int](self, other: Self, s: Self.S = 0, t: Self.S = 0) raises -> Self:
-        """Untracked broadcast pointwise op."""
-        if not (self.device() == other.device()):
-            raise Error("tensors are on different devices")
-        var shape = _broadcast(self.shape(), other.shape())
-        var res = Self._raw(self.device(), shape.copy())
-        _pointwise[op](
-            self.node[].device, res.node[].buf, dims(shape), res.numel(),
-            self.node[].buf, strides_for(self.shape(), shape),
-            other.node[].buf, strides_for(other.shape(), shape), s, t,
-        )
-        return res^
+    def _map[op: Int](self, other: Self) raises -> Self:
+        return self.map[_apply[op, Self.dtype]](other)
 
     def _unary[op: Int](self, s: Self.S = 0, t: Self.S = 0) raises -> Self:
-        return self._map[op](self, s, t)
+        # Unary operations preserve the dense layout, including scalar tails.
+        var res = Self._raw(self.node[].device, self.shape())
+        var src = ptr(self.node[].buf)
+        var dst = ptr(res.node[].buf)
+
+        def body[w: Int, al: Int = 1](c: Coord) {var}:
+            var i = Int(c[0])
+            var x = src.unsafe_offset(i).unsafe_load[width=w]()
+            dst.unsafe_offset(i).unsafe_store(_apply_unary[op](x, s, t))
+
+        self.node[].device.launch(res.numel(), body)
+        return res^
 
     # ------------------------------------------------------------ pointwise
 
@@ -538,28 +510,39 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
 
     def map[f: def(Scalar[Self.dtype], Scalar[Self.dtype]) thin -> Scalar[Self.dtype]](self, other: Self) raises -> Self:
         """Untracked broadcast pointwise op from a user function; runs on any device."""
-        var shape = _broadcast(self.shape(), other.shape())
-        var res = Self._raw(self.device(), shape.copy())
+        ref a = self.node[]
+        ref b = other.node[]
+        if not (a.device == b.device):
+            raise Error("tensors are on different devices")
+        var res = Self._raw(a.device, _broadcast(a.shape, b.shape))
+        ref shape = res.node[].shape
         var po = ptr(res.node[].buf)
-        var pa = ptr(self.node[].buf)
-        var pb = ptr(other.node[].buf)
+        var pa = ptr(a.buf)
+        var pb = ptr(b.buf)
         var d = dims(shape)
-        var sa = strides_for(self.shape(), shape)
-        var sb = strides_for(other.shape(), shape)
+        var sa = strides_for(a.shape, shape)
+        var sb = strides_for(b.shape, shape)
+        # A nonempty dense operand needs indexing only if broadcasting repeats it.
+        var n = res.numel()
+        var flat_a = self.numel() == n
+        var flat_b = other.numel() == n
 
         def body[w: Int, al: Int = 1](c: Coord) {var}:
             comptime for l in range(w):
                 var i = Int(c[0]) + l
-                po[unsafe_offset=i] = f(pa[unsafe_offset=offset(i, d, sa)], pb[unsafe_offset=offset(i, d, sb)])
+                po[unsafe_offset=i] = f(
+                    pa[unsafe_offset=i if flat_a else offset(i, d, sa)],
+                    pb[unsafe_offset=i if flat_b else offset(i, d, sb)],
+                )
 
-        self.node[].device.launch(res.numel(), body)
+        a.device.launch(n, body)
         return res^
 
     # ------------------------------------------------------------ reductions
 
     def _fold[op: Int](self, axes: List[Int]) raises -> Self:
         """Untracked keepdim reduction over `axes`."""
-        var shape = self.shape()
+        ref shape = self.node[].shape
         var out_shape = shape.copy()
         var red_shape = List[Int](length=len(shape), fill=1)
         for a in axes:
@@ -830,7 +813,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
 
     def permute(self, order: List[Int]) raises -> Self:
         var shape = List[Int]()
-        var base = _contiguous(self.shape())
+        var base = _contiguous(self.node[].shape)
         var src = Dims(0)
         var off = MAX_RANK - self.ndim()
         for i in range(len(order)):
@@ -848,12 +831,12 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         return self.permute(order)
 
     def expand(self, var shape: List[Int]) raises -> Self:
-        var src = strides_for(self.shape(), shape)
+        var src = strides_for(self.node[].shape, shape)
         return self._result(self._gather(shape^, src), EXPAND, [self.copy()])
 
     def _sum_to(self, shape: List[Int]) raises -> Self:
         """Sum broadcast axes away so the result has `shape` (untracked)."""
-        if self.shape() == shape:
+        if self.node[].shape == shape:
             return self.copy()
         var axes = List[Int]()
         var lead = self.ndim() - len(shape)
@@ -866,16 +849,15 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
 
     def matmul[compute: DType = .float32](
         self, other: Self, *, transpose_a: Bool = False, transpose_b: Bool = False
-    ) raises -> Self:
+    ) raises -> Self where Self.dtype == DType.float32:
         """Rank-2 or batched rank-3 product. BF16 rounds both operands of
         each forward and backward product, keeping sums and graph edges FP32.
         """
-        comptime assert Self.dtype == .float32, "matmul needs FP32 graph tensors"
         comptime assert compute in (DType.float32, DType.bfloat16)
         if not (self.device() == other.device()):
             raise Error("matmul needs matching devices")
-        var a = self.shape()
-        var b = other.shape()
+        ref a = self.node[].shape
+        ref b = other.node[].shape
         if len(a) != len(b) or len(a) < 2 or len(a) > 3:
             raise Error("matmul needs two rank-2 or rank-3 operands")
         var r = len(a)
@@ -898,11 +880,12 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         comptime op = BF16_MATMUL if compute == .bfloat16 else MATMUL
         return self._result(res^, op, [self.copy(), other.copy()], [Int(transpose_a), Int(transpose_b)])
 
-    def _grouped_matmul(self, weights: Self, offsets: Tensor[.int32]) raises -> Self:
+    def _grouped_matmul(
+        self, weights: Self, offsets: Tensor[.int32]
+    ) raises -> Self where Self.dtype == DType.float32:
         """Packed rows times one matrix per range produced by ExpertRoutes."""
-        comptime assert Self.dtype == .float32
-        var shape = weights.shape()
-        if self.ndim() != 2 or len(shape) != 3 or shape[1] != self.shape()[1] or min(shape[1], shape[2]) < 1:
+        ref shape = weights.node[].shape
+        if self.ndim() != 2 or len(shape) != 3 or shape[1] != self.node[].shape[1] or min(shape[1], shape[2]) < 1:
             raise Error("grouped matmul needs [rows, k] and [experts, k, n]")
         if offsets.ndim() != 1 or offsets.numel() != shape[0] + 1 or not shape[0]:
             raise Error("grouped matmul needs one range per expert")
@@ -912,12 +895,12 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         res.node[].indices = offsets.node.copy()
         return self._result(res^, GROUPED, [self.copy(), weights.copy()])
 
-    def __matmul__(self, other: Self) raises -> Self:
+    def __matmul__(self, other: Self) raises -> Self where Self.dtype == DType.float32:
         return self.matmul(other)
 
     def im2col(self, kernel: Tuple[Int, Int], stride: Int = 1, padding: Int = 0, dilation: Int = 1) raises -> Self:
         """`[N, C, H, W]` to patch rows `[N*OH*OW, C*KH*KW]`."""
-        var s = self.shape()
+        ref s = self.node[].shape
         if len(s) != 4:
             raise Error("im2col needs NCHW input")
         var kh = kernel[0]
@@ -935,14 +918,14 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         if self.numel() != 1:
             raise Error("backward needs a scalar")
         var order = List[ArcPointer[_Node[Self.dtype]]]()
-        _topo(self.node.copy(), order)
+        _topo(self.node, order)
         for n in order:
             n[].visited = False
         if not self.node[].tracked:
             raise Error("backward on an untracked tensor")
         self.node[].grad = Self.full(self.shape(), 1, self.device()).node.copy()
         for i in reversed(range(len(order))):
-            var node = order[i].copy()
+            ref node = order[i]
             if node[].op == LEAF or not node[].grad:
                 continue
             var g = Self(node[].grad.value().copy())
@@ -996,7 +979,7 @@ def _bf16_matmul[dt: DType](
 
 def _matmul[dt: DType](a: Tensor[dt], b: Tensor[dt], res: Tensor[dt], ta: Bool, tb: Bool, m: Int, n: Int, k: Int) raises:
     comptime F32 = DeviceBuffer[DType.float32]
-    var batches = a.shape()[0] if a.ndim() == 3 else 1
+    var batches = a.node[].shape[0] if a.ndim() == 3 else 1
     ref d = a.node[].device
     ref x = rebind[F32](a.node[].buf)
     ref y = rebind[F32](b.node[].buf)
@@ -1017,9 +1000,9 @@ def _grouped_product[ta: Bool, tb: Bool, dt: DType](
     comptime assert dt == .float32
     comptime Buf = DeviceBuffer[.float32]
     var groups = offsets.numel() - 1
-    var rows = a.shape()[0]
-    var width = a.shape()[1]
-    var n = b.shape()[1 if ta or tb else 2]
+    var rows = a.node[].shape[0]
+    var width = a.node[].shape[1]
+    var n = b.node[].shape[1 if ta or tb else 2]
     var res: Tensor[dt]
     comptime if ta:
         # Empty experts still receive an explicit zero weight gradient.
@@ -1041,15 +1024,15 @@ def _adjoint[dt: DType](
     ref args = res.node[].args
     ref a = p[0]
     if op == ADD:
-        return [g._sum_to(a.shape()), g._sum_to(p[1].shape())]
+        return [g._sum_to(a.node[].shape), g._sum_to(p[1].node[].shape)]
     if op == SUB:
-        return [g._sum_to(a.shape()), g._unary[AFFINE](-1)._sum_to(p[1].shape())]
+        return [g._sum_to(a.node[].shape), g._unary[AFFINE](-1)._sum_to(p[1].node[].shape)]
     if op == MUL:
-        return [g._map[MUL](p[1])._sum_to(a.shape()), g._map[MUL](a)._sum_to(p[1].shape())]
+        return [g._map[MUL](p[1])._sum_to(a.node[].shape), g._map[MUL](a)._sum_to(p[1].node[].shape)]
     if op == DIV:
-        var b = p[1].copy()
+        ref b = p[1]
         var gb = g._map[MUL](a)._map[DIV](b._map[MUL](b))._unary[AFFINE](-1)
-        return [g._map[DIV](b)._sum_to(a.shape()), gb._sum_to(b.shape())]
+        return [g._map[DIV](b)._sum_to(a.node[].shape), gb._sum_to(b.node[].shape)]
     if op == AFFINE:
         return [g._unary[AFFINE](res.node[].scale.cast[dt]())]
     if op == EXP:
@@ -1068,7 +1051,7 @@ def _adjoint[dt: DType](
         return [g.reshape(res.shape()).detach().expand(a.shape()).detach()]
     if op == MAX:
         var hit = a._map[EQ](res)
-        var count = hit._fold[SUM](_folded_axes(a.shape(), res.shape()))
+        var count = hit._fold[SUM](_folded_axes(a.node[].shape, res.node[].shape))
         return [hit._map[MUL](g.reshape(res.shape()).detach()._map[DIV](count))]
     if op == RESHAPE:
         return [g.reshape(a.shape()).detach()]
@@ -1098,7 +1081,7 @@ def _adjoint[dt: DType](
             inverse[args[i] + len(args) if args[i] < 0 else args[i]] = i
         return [g.permute(inverse).detach()]
     if op == EXPAND:
-        return [g._sum_to(a.shape())]
+        return [g._sum_to(a.node[].shape)]
     comptime if dt == .float32:
         if op == MATMUL:
             return _matmul_adjoint[.float32](Bool(args[0]), Bool(args[1]), g, a, p[1])
@@ -1121,7 +1104,7 @@ def _folded_axes(full: List[Int], kept: List[Int]) -> List[Int]:
 
 def _matmul_adjoint[compute: DType, dt: DType](
     ta: Bool, tb: Bool, g: Tensor[dt], a: Tensor[dt], b: Tensor[dt]
-) raises -> List[Optional[Tensor[dt]]]:
+) raises -> List[Optional[Tensor[dt]]] where dt == DType.float32:
     var ga: Tensor[dt]
     var gb: Tensor[dt]
     if not ta and not tb:

@@ -24,6 +24,30 @@ def check_function(x: F32, y: F32, values: List[Float32], derivatives: List[Floa
     close(x.grad(), derivatives)
 
 
+def difference(a: Float32, b: Float32) -> Float32:
+    return a - b
+
+
+def pointwise(device: Device) raises:
+    # Exercise full SIMD vectors and a tail with distinct values in each lane.
+    var data = [Float32(i - 16) for i in range(33)]
+    var x = F32(data, [1, 33], device, requires_grad=True)
+    var y = x.affine(2, 1).relu()
+    check_function(
+        x, y, [max(2 * v + 1, Float32(0)) for v in data],
+        [Float32(2) if v >= 0 else Float32(0) for v in data],
+    )
+    var column = F32([1, 3], [2, 1], device)
+    var mapped = x.map[difference](column)
+    assert_equal(mapped.shape(), [2, 33])
+    close(mapped, [Float32(i % 33 - 17 - 2 * (i // 33)) for i in range(66)])
+    assert_true(not mapped.requires_grad())
+    close(x.map[difference](x), [Float32(0) for _ in range(33)])
+    if device.is_gpu:
+        with assert_raises():
+            _ = x.map[difference](F32.full([], 1, Device()))
+
+
 def activations(device: Device) raises:
     # Scalar references at saturation, either side of zero and the ramp’s chosen subgradient at zero.
     var x = F32([-1000, -1, 0, 1, 1000], [5], device, requires_grad=True)
@@ -203,6 +227,7 @@ def check_dropout(device: Device) raises:
 
 
 def check(device: Device) raises:
+    pointwise(device)
     check_dropout(device)
     expert_routes(device)
     activations(device)
