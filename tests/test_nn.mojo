@@ -1,9 +1,10 @@
 from std.sys import has_accelerator
 from std.testing import assert_equal, assert_true
-from micromojo import BatchNorm, Device, LayerNorm, RMSNorm, Tensor
+from micromojo import BatchNorm, Device, LayerNorm, RMSNorm, RNG, Tensor
 from micromojo.nn import (
     batch_norm, bce_with_logits, elu, gelu, l1_loss, l2_norm, layer_norm, leaky_relu,
-    mish, mse_loss, poisson_nll, prelu, selu, sigmoid, silu, softplus, softsign, tanh,
+    log_softmax, mish, mse_loss, poisson_nll, prelu, scaled_dot_product_attention,
+    selu, sigmoid, silu, softplus, softsign, tanh,
 )
 
 comptime F32 = Tensor[.float32]
@@ -85,6 +86,39 @@ def normalization(device: Device) raises:
     assert_true(not bn.running_mean.requires_grad() and not bn.running_var.requires_grad())
 
 
+def attention(device: Device, causal: Bool) raises:
+    var rng = RNG(83)
+    var q = rng.uniform([2, 3, 9], -1, 1, device)
+    var k = rng.uniform([2, 3, 9], -1, 1, device)
+    var v = rng.uniform([2, 3, 2], -1, 1, device)
+    var seed = rng.uniform([2, 3, 2], -1, 1, device, requires_grad=False)
+
+    # Keep the dense equation independent, with sqrt(9) = 3.
+    var scores = q.matmul(k, transpose_b=True) / 3.0
+    var actual: F32
+    if causal:
+        var mask = F32([0, -1e9, -1e9, 0, 0, -1e9, 0, 0, 0], [1, 3, 3], device)
+        scores = scores + mask
+        actual = scaled_dot_product_attention(q, k, v, mask=mask^)
+    else:
+        actual = scaled_dot_product_attention(q, k, v)
+    var expected = log_softmax(scores).exp() @ v
+    assert_equal(actual.shape(), expected.shape())
+    close(actual, expected.values())
+
+    (expected * seed).sum().backward()
+    var dq = q.grad()
+    var dk = k.grad()
+    var dv = v.grad()
+    q.zero_grad()
+    k.zero_grad()
+    v.zero_grad()
+    (actual * seed).sum().backward()
+    close(q.grad(), dq.values())
+    close(k.grad(), dk.values())
+    close(v.grad(), dv.values())
+
+
 def losses(device: Device) raises:
     var x = F32([-1, 0, 1], [3], device, requires_grad=True)
     var target = F32([1, 0, 0], [3], device)
@@ -103,6 +137,8 @@ def losses(device: Device) raises:
 def check(device: Device) raises:
     activations(device)
     normalization(device)
+    attention(device, causal=False)
+    attention(device, causal=True)
     losses(device)
     print("nn PASS", device.name())
 

@@ -3,7 +3,7 @@
 from std.math import sin, cos
 from std.testing import assert_true, assert_equal
 from micromojo import BatchNorm, Conv2d, Device, Embedding, LayerNorm, Linear, RMSNorm, RNG, log_softmax, max_pool2d
-from micromojo.nn import sigmoid, silu, tanh
+from micromojo.nn import scaled_dot_product_attention, sigmoid, silu, tanh
 from ramp_common import BATCH, TOKENS, WIDTH, VOCAB, F32, I32, Model
 
 
@@ -213,8 +213,7 @@ struct Transformer(Model):
         q = q.reshape([BATCH * 2, TOKENS, 4])
         k = k.reshape([BATCH * 2, TOKENS, 4])
         v = v.reshape([BATCH * 2, TOKENS, 4])
-        var scores = q.matmul(k, transpose_b=True) * 0.5 + self.mask
-        var context = log_softmax(scores).exp() @ v
+        var context = scaled_dot_product_attention(q, k, v, mask=self.mask.copy())
         context = context.reshape([BATCH, 2, TOKENS, 4]).permute([0, 2, 1, 3]).reshape([-1, WIDTH])
         h = h + (context @ self.output).reshape([BATCH, TOKENS, WIDTH])
         z = self.norm(h, 1)

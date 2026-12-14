@@ -7,7 +7,7 @@ selective scan claims the IO/memory properties of a specialized GPU kernel.
 from std.math import sin, cos
 from std.testing import assert_true, assert_equal
 from micromojo import Tensor, Device, Linear, RNG, log_softmax
-from micromojo.nn import elu, silu, softplus
+from micromojo.nn import elu, scaled_dot_product_attention, silu, softplus
 from ramp_common import BATCH, TOKENS, WIDTH, F32, I32, Model, finite
 
 
@@ -122,7 +122,7 @@ struct Attention(Model):
             if self.kind == 1:
                 q = rope(q, self.rotation)
                 k = rope(k, self.rotation)
-            y = log_softmax(q.matmul(k, transpose_b=True) * 0.5).exp() @ v
+            y = scaled_dot_product_attention(q, k, v)
         return self.head(y.reshape([-1, 4]))
 
     def parameters(self) -> List[F32]:

@@ -97,6 +97,29 @@ def log_softmax[dt: DType](x: Tensor[dt], axis: Int = -1) raises -> Tensor[dt]:
     return shifted - shifted.exp().sum(axis, keepdim=True).log()
 
 
+def scaled_dot_product_attention(
+    q: F32, k: F32, v: F32, *, mask: Optional[F32] = None
+) raises -> F32:
+    """Attend from Q[B,T,D] to K[B,S,D] and V[B,S,Vd], returning [B,T,Vd].
+
+    Fold heads into B. Add the optional mask to QKᵀ / √D before softmax.
+    The mask must broadcast to [B,T,S], e.g. [1,T,T] for causal attention.
+    """
+    var shape = q.shape()
+    if len(shape) != 3 or shape[2] <= 0:
+        raise Error("attention needs rank-3 queries with positive head width")
+    if not (q.device() == k.device() and q.device() == v.device()):
+        raise Error("attention inputs must share a device")
+    var scale = 1 / sqrt(Float64(shape[2]))
+    var scores = q.matmul(k, transpose_b=True) * scale
+    if case .Some(bias) = mask:
+        var masked = scores + bias
+        if masked.shape() != scores.shape():
+            raise Error("attention mask cannot expand the scores")
+        scores = masked^
+    return log_softmax(scores).exp() @ v
+
+
 def cross_entropy[dt: DType](logits: F32, labels: Tensor[dt]) raises -> F32:
     """Mean negative log-likelihood of integer `labels` along the last axis."""
     var classes = logits.shape()[logits.ndim() - 1]
