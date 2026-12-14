@@ -7,7 +7,8 @@ selective scan claims the IO/memory properties of a specialized GPU kernel.
 from std.math import sin, cos
 from std.testing import assert_true, assert_equal
 from micromojo import Tensor, Device, Linear, RNG, log_softmax
-from ramp_common import BATCH, TOKENS, WIDTH, F32, I32, Model, sigmoid, softplus, finite
+from micromojo.nn import elu, silu, softplus
+from ramp_common import BATCH, TOKENS, WIDTH, F32, I32, Model, finite
 
 
 def selectors(device: Device) raises -> List[F32]:
@@ -40,7 +41,7 @@ def rope(x: F32, rotation: F32) raises -> F32:
 
 def feature_map(x: F32) raises -> F32:
     # ELU(x) + 1, strictly positive, without evaluating exp(large positive x).
-    return x.relu() + (x - x.relu()).exp()
+    return elu(x) + 1
 
 
 def linear_attention(q: F32, k: F32, v: F32) raises -> F32:
@@ -230,8 +231,8 @@ struct Mamba(Model):
                 y = y + u.select(1, t - lag) * self.conv[lag]
             rows.append(y^)
         var convolved = F32.stack(rows, 1)
-        var scanned = self.scan(convolved * sigmoid(convolved))
-        var gated = scanned * z * sigmoid(z)
+        var scanned = self.scan(silu(convolved))
+        var gated = scanned * silu(z)
         return x + self.output(gated.reshape([-1, WIDTH])).reshape([BATCH, TOKENS, WIDTH])
 
     def parameters(self) -> List[F32]:

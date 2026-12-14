@@ -1,9 +1,10 @@
 """GPU-only architecture ramp. Stop at the first missing native execution path."""
 
 from micromojo import Device, RNG
+from micromojo.nn import bce_with_logits, mse_loss, poisson_nll
 from ramp_common import BATCH, TOKENS, WIDTH, VOCAB, F32, I32, Objective, probe, run_probe
 from ramp_models import CNN, Residual, LSTM, Transformer, check_causality, check_routing
-from ramp_learning import Regression, DNN, Autoencoder, Embedding, Siamese, DiffusionMLP, DiffusionCNN, diffusion_batch
+from ramp_learning import Regression, DNN, Autoencoder, TokenClassifier, Siamese, DiffusionMLP, DiffusionCNN, diffusion_batch
 from ramp_sequence import (
     Attention,
     SelectiveSSM,
@@ -16,6 +17,7 @@ from ramp_sequence import (
 
 
 def main() raises:
+    comptime mse = mse_loss[.float32]
     var device = Device.gpu()
     print("Architecture ramp on", device.name(), "(FP32, GPU only)")
     var rng = RNG(42)
@@ -27,13 +29,13 @@ def main() raises:
         var model = Regression(device, rng)
         var l1: Float64 = 0.01 if i >= 2 else 0.0
         var l2: Float64 = 0.01 if i == 1 or i == 3 else 0.0
-        run_probe("regression / " + penalties[i], model, x, Objective(y, l1=l1, l2=l2))
-    run_probe("regression / additive quadratic", Regression(device, rng, polynomial=True), x, Objective(y))
+        run_probe("regression / " + penalties[i], model, x, Objective(y, mse, l1=l1, l2=l2))
+    run_probe("regression / additive quadratic", Regression(device, rng, polynomial=True), x, Objective(y, mse))
     var binary = F32([0, 1], [BATCH, 1], device)
-    run_probe("regression / binary logistic", Regression(device, rng), x, Objective(binary, 2))
+    run_probe("regression / binary logistic", Regression(device, rng), x, Objective(binary, bce_with_logits[.float32]))
     probe("regression / multinomial logistic", Regression(device, rng, 3), x, labels, 3)
     var counts = F32([1, 3], [BATCH, 1], device)
-    run_probe("regression / Poisson log link", Regression(device, rng), x, Objective(counts, 3))
+    run_probe("regression / Poisson log link", Regression(device, rng), x, Objective(counts, poisson_nll[.float32]))
 
     var activations: List[String] = [
         "identity",
@@ -55,13 +57,13 @@ def main() raises:
         var activation_rng = RNG(101)
         probe("DNN activation / " + activations[kind], DNN(device, activation_rng, kind), x, labels, 3)
 
-    run_probe("autoencoder / bottleneck 8-3-8", Autoencoder(device, rng), x, Objective(x))
-    run_probe("autoencoder / tied decoder weights", Autoencoder(device, rng, True), x, Objective(x))
+    run_probe("autoencoder / bottleneck 8-3-8", Autoencoder(device, rng), x, Objective(x, mse))
+    run_probe("autoencoder / tied decoder weights", Autoencoder(device, rng, True), x, Objective(x, mse))
     var corrupted = x + rng.uniform(x.shape(), -0.2, 0.2, device, requires_grad=False)
-    run_probe("autoencoder / denoising", Autoencoder(device, rng), corrupted, Objective(x))
+    run_probe("autoencoder / denoising", Autoencoder(device, rng), corrupted, Objective(x, mse))
 
     var ids = I32([0, 1, 1, 3, 4, 4, 3, 2, 1, 0], [BATCH, TOKENS], device)
-    probe("embedding / repeated ids + mean pooling", Embedding(device, rng), ids, labels, 3)
+    probe("embedding / repeated ids + mean pooling", TokenClassifier(device, rng), ids, labels, 3)
     var pairs = x.reshape([BATCH, 1, WIDTH]).expand([BATCH, 2, WIDTH])
     pairs = pairs + rng.uniform(pairs.shape(), -0.1, 0.1, device, requires_grad=False)
     var positives = I32([0, 1], [BATCH], device)
@@ -76,14 +78,14 @@ def main() raises:
         "diffusion / time-conditioned MLP epsilon prediction",
         DiffusionMLP(device, rng, diffusion[2]),
         diffusion[0],
-        Objective(diffusion[1]),
+        Objective(diffusion[1], mse),
     )
     var image_diffusion = diffusion_batch(image, rng)
     run_probe(
         "diffusion / time-conditioned residual CNN epsilon prediction",
         DiffusionCNN(device, rng, image_diffusion[2]),
         image_diffusion[0],
-        Objective(image_diffusion[1]),
+        Objective(image_diffusion[1], mse),
     )
 
     var sequence = rng.uniform([BATCH, TOKENS, WIDTH], -0.5, 0.5, device, requires_grad=False)
@@ -103,11 +105,11 @@ def main() raises:
     check_scan(scan, sequence)
     check_sequence_causality(scan, sequence)
     var sequence_target = sequence * 0.4
-    run_probe("SSM / input-selective recurrence", scan, sequence, Objective(sequence_target))
+    run_probe("SSM / input-selective recurrence", scan, sequence, Objective(sequence_target, mse))
     var mamba = Mamba(device, rng)
     check_sequence_causality(mamba, sequence)
     run_probe(
-        "Mamba-1 / causal depthwise conv + selective scan + SiLU gate", mamba, sequence, Objective(sequence_target)
+        "Mamba-1 / causal depthwise conv + selective scan + SiLU gate", mamba, sequence, Objective(sequence_target, mse)
     )
 
     # Preserve the previously exercised full decoder compositions.

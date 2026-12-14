@@ -1,38 +1,40 @@
 """Regression, activation, representation-learning, and diffusion probes."""
 
 from std.math import cos, sin, sqrt, log
-from micromojo import Device, Linear, Conv2d, RNG
-from ramp_common import BATCH, WIDTH, VOCAB, F32, I32, Model, absolute, sigmoid, tanh, softplus
+from micromojo import Device, Linear, Conv2d, Embedding, RNG
+from micromojo.nn import elu, gelu, l2_norm, leaky_relu, mish, prelu, selu, sigmoid, silu, softplus, softsign, tanh
+from ramp_common import BATCH, WIDTH, VOCAB, F32, I32, Model
 
 
 # Activation ids are local to the example, not additions to the library API.
 def activation(x: F32, kind: Int, alpha: F32) raises -> F32:
-    if kind == 0:
-        return x.copy()
-    elif kind == 1:
-        return x.relu()
-    elif kind == 2:
-        return x.relu() - (-x).relu() * 0.1
-    elif kind == 3:
-        return x.relu() - (-x).relu() * alpha
-    elif kind == 4:
-        return sigmoid(x)
-    elif kind == 5:
-        return tanh(x)
-    elif kind == 6:
-        return x.relu() + (x - x.relu()).exp() - 1
-    elif kind == 7:
-        return (x.relu() + ((x - x.relu()).exp() - 1) * 1.6732632423543772) * 1.0507009873554805
-    elif kind == 8:
-        return softplus(x)
-    elif kind == 9:
-        return x * sigmoid(x)
-    elif kind == 10:
-        return x * 0.5 * (1 + tanh((x + x * x * x * 0.044715) * 0.7978845608028654))
-    elif kind == 11:
-        return x * tanh(softplus(x))
-    else:
-        return x / (1 + absolute(x))
+    match kind:
+        case 0:
+            return x.copy()
+        case 1:
+            return x.relu()
+        case 2:
+            return leaky_relu(x, 0.1)
+        case 3:
+            return prelu(x, alpha)
+        case 4:
+            return sigmoid(x)
+        case 5:
+            return tanh(x)
+        case 6:
+            return elu(x)
+        case 7:
+            return selu(x)
+        case 8:
+            return softplus(x)
+        case 9:
+            return silu(x)
+        case 10:
+            return gelu(x)
+        case 11:
+            return mish(x)
+        case _:
+            return softsign(x)
 
 
 struct Regression(Model):
@@ -110,21 +112,21 @@ struct Autoencoder(Model):
         return p^
 
 
-struct Embedding(Model):
+struct TokenClassifier(Model):
     comptime dtype = DType.int32
 
-    var table: F32
+    var table: Embedding
     var head: Linear
 
     def __init__(out self, device: Device, mut rng: RNG) raises:
-        self.table = rng.uniform([VOCAB, WIDTH], -0.3, 0.3, device)
+        self.table = Embedding(VOCAB, WIDTH, device, rng)
         self.head = Linear(WIDTH, 3, device, rng)
 
     def __call__(self, x: I32) raises -> F32:
-        return self.head(self.table.gather(x).mean(1))
+        return self.head(self.table(x).mean(1))
 
     def parameters(self) -> List[F32]:
-        var p: List[F32] = [self.table.copy()]
+        var p = self.table.parameters()
         p.extend(self.head.parameters())
         return p^
 
@@ -139,8 +141,7 @@ struct Siamese(Model):
 
     def __call__(self, x: F32) raises -> F32:
         var z = self.projection(tanh(self.encoder(x.reshape([-1, WIDTH]))))
-        z = z / (z.square().sum(-1, keepdim=True) + 1e-6).sqrt()
-        z = z.reshape([BATCH, 2, 4])
+        z = l2_norm(z).reshape([BATCH, 2, 4])
         var a = z.select(1, 0)
         var b = z.select(1, 1)
         return a.matmul(b, transpose_b=True) / 0.2
@@ -167,9 +168,7 @@ struct DiffusionMLP(Model):
 
     def __call__(self, x: F32) raises -> F32:
         var h = self.input(x) + self.time(self.time_features)
-        h = h * sigmoid(h)
-        h = self.hidden(h)
-        return self.output(h * sigmoid(h))
+        return self.output(silu(self.hidden(silu(h))))
 
     def parameters(self) -> List[F32]:
         var p = self.input.parameters()
@@ -197,9 +196,9 @@ struct DiffusionCNN(Model):
 
     def __call__(self, x: F32) raises -> F32:
         var h = self.input(x) + self.time(self.time_features).reshape([BATCH, 3, 1, 1])
-        h = h * sigmoid(h)
+        h = silu(h)
         var residual = self.hidden(h)
-        return self.output(h + residual * sigmoid(residual))
+        return self.output(h + silu(residual))
 
     def parameters(self) -> List[F32]:
         var p = self.input.parameters()

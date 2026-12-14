@@ -11,11 +11,11 @@ A small Mojo tensor library: tensors, reverse-mode autograd, layers, optimizers 
 | `micromojo/device.mojo` | `Device`, upload and download, `launch`, strided offsets |
 | `micromojo/tensor.mojo` | `Tensor[dtype]`: pointwise, reductions, movement, matmul, im2col, autograd |
 | `micromojo/_gemm.mojo` | FP32 GEMM, `C = op(A) @ op(B)`, batched |
-| `micromojo/nn.mojo` | `Linear`, `Conv2d`, `max_pool2d`, `log_softmax`, `cross_entropy` |
+| `micromojo/nn.mojo` | Dense, convolution, embedding and normalization layers, pooling, activations and losses |
 | `micromojo/optim.mojo` | `LARS` (`SGD`, `Muon`), `LAMB` (`Adam`, `AdamW`), and `OneCycle` |
 | `micromojo/random.mojo` | Seeded host RNG for initialization and shuffling |
 
-`Tensor` takes its element type as a parameter. Float-only ops such as `exp` and FP32-only ops such as `matmul` check the type at compile time. `Tensor.map[f]` runs any `def(S, S) -> S` elementwise on either device.
+`Tensor` takes its element type as a parameter. Float-only ops such as `exp` and FP32-only ops such as `matmul` check the type at compile time. `Tensor.map[f]` runs any `def(S, S) -> S` elementwise on either device without tracking gradients.
 
 ```mojo
 from micromojo import AdamW, Device, Linear, RNG, Tensor, cross_entropy
@@ -49,6 +49,29 @@ IDs outside `[0, N)` gather zeros and contribute nothing to scatter-add.
 IDs receive no gradients. Keep their contents unchanged until backward finishes.
 Repeated destinations use atomic addition, so floating-point summation order
 can vary. Run `pixi run --locked test-movement` for CPU and available GPU checks.
+
+## Neural network compositions
+
+Import functions from `micromojo.nn`. The layers also live at the package root.
+
+- `sigmoid`, `tanh`, `softplus`, `silu`, `gelu` (tanh approximation), `mish`,
+  `softsign`, `elu` and `selu` track gradients. Use `leaky_relu(x, slope)` for
+  a scalar slope or `prelu(x, slope)` for a broadcastable trainable tensor.
+  Both follow the ramp's zero subgradient at the origin.
+- `layer_norm`, `rms_norm` and `l2_norm` default to the last axis. All add
+  epsilon inside the square root. `LayerNorm(width, device)` learns scale
+  and bias. `RMSNorm(width, device)` learns scale alone.
+- `batch_norm(x)` uses current statistics across every axis except channel 1.
+  `BatchNorm(channels, device)` also learns scale and bias. Calling the layer
+  updates running means and population variances with a default batch weight
+  of 0.1. Use `layer(x, training=False)` to read those averages without updates.
+- `Embedding(vocab_size, width, device, rng)` initializes an FP32 table
+  uniformly within ±1/√width. Int32 IDs of shape `[B, T]` yield `[B, T, width]`.
+- `mse_loss`, `l1_loss`, `bce_with_logits` and `poisson_nll` average over
+  all elements. Poisson takes log rates and omits the target-only log factorial.
+  For integer class labels, use `cross_entropy(logits, labels)`.
+
+Run `pixi run --locked test-nn` for CPU and available GPU checks.
 
 ## 1-cycle training
 
@@ -149,17 +172,17 @@ GPU is an error, never a CPU fallback. No dataset or Python framework is needed.
 | 41 | Online-softmax attention reference | Streaming max/normalizer equations, **not FlashAttention** |
 | 42 | Native FlashAttention | **Stop:** tiled fused GPU forward and recomputing backward are not integrated |
 
-Verified on 2026-12-11 with Mojo 1.2.0 / MAX 26.7.0 on an RTX 5090:
+Verified on 2026-12-14 with Mojo 1.2.0 / MAX 26.7.0 on an RTX 5090:
 **41/41 implemented probes passed, 82 optimizer steps, 277 directional gradient
-checks**. Maximum accepted absolute directional-gradient discrepancy: `8.06e-4`.
+checks**. Maximum accepted absolute directional-gradient discrepancy: `8.05e-4`.
 Two residual-CNN parameter checks needed smaller finite-difference perturbations;
 the tolerance was unchanged. These are execution/correctness results, not
 convergence or performance claims.
 
 The implementation is split into small example modules:
 
-- [ramp_common.mojo](examples/ramp_common.mojo): objectives, stable activation
-  compositions, gradient and optimizer checks.
+- [ramp_common.mojo](examples/ramp_common.mojo): objectives, regularization,
+  gradient and optimizer checks.
 - [ramp_learning.mojo](examples/ramp_learning.mojo): regression, DNN activations,
   autoencoders, embedding networks, diffusion denoisers.
 - [ramp_sequence.mojo](examples/ramp_sequence.mojo): attention, selective SSM,
@@ -211,8 +234,8 @@ convolution are unrolled tensor compositions, not optimized scan kernels.
 Linear attention uses `ELU(x)+1` kernel features; it is a different attention
 rule from softmax, not an exact softmax acceleration. The standalone RoPE probe
 uses head dimension 4. The modern decoder uses two query heads and one KV head
-(the MQA endpoint of GQA). BatchNorm uses batch statistics without inference
-running statistics. Dropout, caches, mixed precision, distributed training,
+(the MQA endpoint of GQA). The residual CNN uses BatchNorm in training mode.
+The focused layer tests cover inference. Dropout, caches, mixed precision, distributed training,
 large shapes, full convergence, and speed measurements are outside this ramp.
 Unrolled sequences use selection and stacking. Each selection backward still
 materializes a full input gradient, so training can scale quadratically in sequence length.

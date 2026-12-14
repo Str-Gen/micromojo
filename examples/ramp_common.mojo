@@ -2,7 +2,7 @@
 
 from std.math import sqrt, isfinite
 from std.testing import assert_true, assert_equal
-from micromojo import AdamW, Device, RNG, Tensor, log_softmax
+from micromojo import AdamW, Device, RNG, Tensor, cross_entropy
 
 comptime F32 = Tensor[DType.float32]
 comptime I32 = Tensor[DType.int32]
@@ -22,58 +22,30 @@ trait Model(Movable):
         ...
 
 
-def sigmoid(x: F32) raises -> F32:
-    # Tensor.map is untracked; composition retains the derivative.
-    return (-softplus(-x)).exp()
+struct Objective[dt: DType](Movable):
+    comptime Loss = def(F32, Tensor[Self.dt]) thin raises -> F32
 
-
-def tanh(x: F32) raises -> F32:
-    return sigmoid(x * 2) * 2 - 1
-
-
-def norm(x: F32, scale: F32, bias: F32, rms: Bool = False) raises -> F32:
-    var centered = x.copy() if rms else x - x.mean(-1, keepdim=True)
-    var y = centered / (centered.square().mean(-1, keepdim=True) + 1e-5).sqrt()
-    return y * scale if rms else y * scale + bias
-
-
-def softplus(x: F32) raises -> F32:
-    var shift = x.detach().relu()
-    return shift + ((x - shift).exp() + (-shift).exp()).log()
-
-
-def absolute(x: F32) raises -> F32:
-    return x.relu() + (-x).relu()
-
-
-struct Objective(Movable):
-    """0=MSE, 1=one-hot CE, 2=binary logit NLL, 3=Poisson log-rate NLL."""
-
-    var target: F32
-    var kind: Int
+    var target: Tensor[Self.dt]
+    var loss: Self.Loss
+    var classes: Int
     var l1: Float64
     var l2: Float64
 
-    def __init__(out self, target: F32, kind: Int = 0, l1: Float64 = 0, l2: Float64 = 0):
+    def __init__(
+        out self, target: Tensor[Self.dt], loss: Self.Loss, *, classes: Int = 0, l1: Float64 = 0, l2: Float64 = 0
+    ):
         self.target = target.copy()
-        self.kind = kind
+        self.loss = loss
+        self.classes = classes
         self.l1 = l1
         self.l2 = l2
 
     def __call__(self, prediction: F32, params: List[F32]) raises -> F32:
-        var loss: F32
-        if self.kind == 0:
-            loss = (prediction - self.target).square().mean()
-        elif self.kind == 1:
-            loss = -(log_softmax(prediction) * self.target).sum(-1).mean()
-        elif self.kind == 2:
-            loss = (softplus(prediction) - self.target * prediction).mean()
-        else:
-            loss = (prediction.exp() - self.target * prediction).mean()
+        var loss = self.loss(prediction, self.target)
         for p in params:
             if p.ndim() > 1:
                 if self.l1 != 0:
-                    loss = loss + absolute(p).sum() * self.l1
+                    loss = loss + (p.relu() + (-p).relu()).sum() * self.l1
                 if self.l2 != 0:
                     loss = loss + p.square().sum() * self.l2
         return loss^
@@ -85,7 +57,7 @@ def finite(x: F32) raises:
         assert_true(isfinite(value), "nonfinite tensor")
 
 
-def check_gradients[M: Model](model: M, x: Tensor[M.dtype], objective: Objective, params: List[F32]) raises:
+def check_gradients[M: Model](model: M, x: Tensor[M.dtype], objective: Objective[_], params: List[F32]) raises:
     """Central directional differences for each parameter tensor, on GPU."""
     var rng = RNG(991)
     var max_error: Float64 = 0
@@ -119,7 +91,7 @@ def check_gradients[M: Model](model: M, x: Tensor[M.dtype], objective: Objective
     print("  gradient checks", len(params), "max absolute error", max_error)
 
 
-def run_probe[M: Model](name: String, model: M, x: Tensor[M.dtype], objective: Objective) raises:
+def run_probe[M: Model](name: String, model: M, x: Tensor[M.dtype], objective: Objective[_]) raises:
     print("RUN", name)
     var params = model.parameters()
     var opt = AdamW(params, lr=1e-3, weight_decay=0)
@@ -138,6 +110,8 @@ def run_probe[M: Model](name: String, model: M, x: Tensor[M.dtype], objective: O
         opt.zero_grad()
         var logits = model(x)
         var expected_shape = objective.target.shape()
+        if objective.classes:
+            expected_shape.append(objective.classes)
         assert_equal(logits.shape(), expected_shape)
         finite(logits)
         var loss = objective(logits, params)
@@ -186,4 +160,4 @@ def run_probe[M: Model](name: String, model: M, x: Tensor[M.dtype], objective: O
 
 
 def probe[M: Model](name: String, model: M, x: Tensor[M.dtype], labels: I32, classes: Int) raises:
-    run_probe(name, model, x, Objective(labels.one_hot(classes), 1))
+    run_probe(name, model, x, Objective(labels, cross_entropy[.int32], classes=classes))

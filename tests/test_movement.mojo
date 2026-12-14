@@ -1,6 +1,6 @@
 from std.sys import has_accelerator
 from std.testing import assert_equal, assert_raises
-from micromojo import Device, Tensor
+from micromojo import Device, Embedding, RNG, Tensor
 
 comptime F32 = Tensor[.float32]
 comptime I32 = Tensor[.int32]
@@ -58,9 +58,13 @@ def check(device: Device) raises:
     with assert_raises():
         _ = seed.scatter_add(ids, Int.MAX, 1)
 
-    var table = F32([1, 2, 3, 4, 5, 6], [3, 2], device, requires_grad=True)
+    var rng = RNG(42)
+    var embedding = Embedding(3, 2, device, rng)
+    var table = embedding.parameters()[0].copy()
+    table.assign(F32([1, 2, 3, 4, 5, 6], [3, 2], device))
     var dense = (ids.one_hot(3).reshape([-1, 3]) @ table).reshape([2, 2, 2])
-    var lookup = table.gather(ids)
+    var lookup = embedding(ids)
+    assert_equal(lookup.shape(), dense.shape())
     var weights = F32([1, 3, 2, 7, 4, 9, 6, 8], lookup.shape(), device)
     expect(lookup, dense.values())
     (dense * weights).sum().backward()
@@ -80,7 +84,7 @@ def check(device: Device) raises:
     expect(weights.reshape([4, 2]).scatter_add(bad, 3), [0, 0, 2, 7, 0, 0])
     var empty = I32([], [0], device)
     expect(table.gather(empty).scatter_add(empty, 3), [0, 0, 0, 0, 0, 0])
-    expect(table.gather(I32([2], [], device)), [5, 6])
+    expect(embedding(I32([2], [], device)), [5, 6])
 
     # Many concurrent updates to one destination, with temporary IDs.
     var ones = F32.full([131072], 1, device)

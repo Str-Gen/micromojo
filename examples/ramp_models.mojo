@@ -2,8 +2,9 @@
 
 from std.math import sin, cos
 from std.testing import assert_true, assert_equal
-from micromojo import Conv2d, Device, Linear, RNG, log_softmax, max_pool2d
-from ramp_common import BATCH, TOKENS, WIDTH, VOCAB, F32, I32, Model, sigmoid, tanh, norm
+from micromojo import BatchNorm, Conv2d, Device, Embedding, LayerNorm, Linear, RMSNorm, RNG, log_softmax, max_pool2d
+from micromojo.nn import sigmoid, silu, tanh
+from ramp_common import BATCH, TOKENS, WIDTH, VOCAB, F32, I32, Model
 
 
 struct CNN(Model):
@@ -26,37 +27,27 @@ struct CNN(Model):
 struct Residual(Model):
     var c1: Conv2d
     var c2: Conv2d
-    var scales: List[F32]
-    var biases: List[F32]
+    var bn1: BatchNorm
+    var bn2: BatchNorm
     var head: Linear
 
     def __init__(out self, device: Device, mut rng: RNG) raises:
         self.c1 = Conv2d(3, 3, 3, device, rng, padding=1)
         self.c2 = Conv2d(3, 3, 3, device, rng, padding=1)
-        self.scales = []
-        self.biases = []
-        for _ in range(2):
-            self.scales.append(F32.full([3], 1, device, requires_grad=True))
-            self.biases.append(F32.full([3], 0, device, requires_grad=True))
+        self.bn1 = BatchNorm(3, device)
+        self.bn2 = BatchNorm(3, device)
         self.head = Linear(3, 3, device, rng)
 
-    def batch_norm(self, x: F32, i: Int) raises -> F32:
-        # Training statistics over N,H,W; no inference running statistics.
-        var rows = x.permute([0, 2, 3, 1]).reshape([-1, 3])
-        var centered = rows - rows.mean(0, keepdim=True)
-        var y = centered / (centered.square().mean(0, keepdim=True) + 1e-5).sqrt()
-        return (y * self.scales[i] + self.biases[i]).reshape([BATCH, 7, 7, 3]).permute([0, 3, 1, 2])
-
     def __call__(self, x: F32) raises -> F32:
-        var h = self.batch_norm(self.c1(x), 0).relu()
-        h = (self.batch_norm(self.c2(h), 1) + x).relu()
+        var h = self.bn1(self.c1(x)).relu()
+        h = (self.bn2(self.c2(h)) + x).relu()
         return self.head(h.mean(-1).mean(-1))
 
     def parameters(self) -> List[F32]:
         var p = self.c1.parameters()
         p.extend(self.c2.parameters())
-        p.extend(self.scales.copy())
-        p.extend(self.biases.copy())
+        p.extend(self.bn1.parameters())
+        p.extend(self.bn2.parameters())
         p.extend(self.head.parameters())
         return p^
 
@@ -102,7 +93,7 @@ struct Transformer(Model):
 
     var modern: Bool
     var moe: Bool
-    var embedding: F32
+    var embedding: Embedding
     var position: F32
     var q: F32
     var k: F32
@@ -111,8 +102,8 @@ struct Transformer(Model):
     var up: F32
     var down: F32
     var gate: F32
-    var scales: List[F32]
-    var biases: List[F32]
+    var layers: List[LayerNorm]
+    var rms: List[RMSNorm]
     var head: F32
     var mask: F32
     var rotations: F32
@@ -125,7 +116,7 @@ struct Transformer(Model):
     def __init__(out self, device: Device, mut rng: RNG, modern: Bool, moe: Bool = False) raises:
         self.modern = modern
         self.moe = moe
-        self.embedding = rng.uniform([VOCAB, WIDTH], -0.3, 0.3, device)
+        self.embedding = Embedding(VOCAB, WIDTH, device, rng)
         self.position = rng.uniform([TOKENS, WIDTH], -0.1, 0.1, device, requires_grad=not modern)
         self.q = rng.uniform([WIDTH, WIDTH], -0.3, 0.3, device)
         var kv_width = 4 if modern else WIDTH
@@ -136,11 +127,8 @@ struct Transformer(Model):
         self.down = rng.uniform([13, WIDTH], -0.3, 0.3, device, requires_grad=not moe)
         self.gate = rng.uniform([WIDTH, 13], -0.3, 0.3, device, requires_grad=modern and not moe)
         self.head = rng.uniform([WIDTH, VOCAB], -0.3, 0.3, device)
-        self.scales = []
-        self.biases = []
-        for _ in range(3):
-            self.scales.append(F32.full([WIDTH], 1, device, requires_grad=True))
-            self.biases.append(F32.full([WIDTH], 0, device, requires_grad=not modern))
+        self.layers = [LayerNorm(WIDTH, device) for _ in range(0 if modern else 3)]
+        self.rms = [RMSNorm(WIDTH, device) for _ in range(3 if modern else 0)]
         var mask = List[Float32]()
         var rotation = List[Float32](length=TOKENS * 16, fill=0)
         for t in range(TOKENS):
@@ -170,6 +158,10 @@ struct Transformer(Model):
                 ties.append(Float32(1) if j < i else Float32(0))
         self.tie_order = F32(ties, [1, 4, 4], device)
 
+    def norm(self, x: F32, i: Int) raises -> F32:
+        var y = self.rms[i](x) if self.modern else self.layers[i](x)
+        return y.reshape([-1, WIDTH])
+
     def routing(self, logits: F32) raises -> F32:
         # Rank by descending score, breaking exact ties by lower expert id.
         # Comparisons are deliberately untracked; selected scores stay tracked.
@@ -186,14 +178,14 @@ struct Transformer(Model):
             var result = F32.full([BATCH * TOKENS, WIDTH], 0, z.device())
             for e in range(4):
                 var gate = z @ self.expert_gate[e]
-                var expert = ((z @ self.expert_up[e]) * gate * sigmoid(gate)) @ self.expert_down[e]
+                var expert = ((z @ self.expert_up[e]) * silu(gate)) @ self.expert_down[e]
                 var weight = weights.narrow(-1, e, 1)
                 result = result + expert * weight
             return result^
         var ff = z @ self.up
         if self.modern:
             var gate = z @ self.gate
-            ff = ff * (gate * sigmoid(gate))
+            ff = ff * silu(gate)
         else:
             ff = ff.relu()
         return ff @ self.down
@@ -206,10 +198,10 @@ struct Transformer(Model):
         return (rows @ self.rotations).reshape([TOKENS, BATCH, count, 4]).permute([1, 2, 0, 3])
 
     def __call__(self, x: I32) raises -> F32:
-        var h = self.embedding.gather(x)
+        var h = self.embedding(x)
         if not self.modern:
             h = h + self.position
-        var z = norm(h, self.scales[0], self.biases[0], self.modern).reshape([-1, WIDTH])
+        var z = self.norm(h, 0)
         var kv_heads = 1 if self.modern else 2
         var q = self.heads(z @ self.q, 2)
         var k = self.heads(z @ self.k, kv_heads)
@@ -225,20 +217,21 @@ struct Transformer(Model):
         var context = log_softmax(scores).exp() @ v
         context = context.reshape([BATCH, 2, TOKENS, 4]).permute([0, 2, 1, 3]).reshape([-1, WIDTH])
         h = h + (context @ self.output).reshape([BATCH, TOKENS, WIDTH])
-        z = norm(h, self.scales[1], self.biases[1], self.modern).reshape([-1, WIDTH])
+        z = self.norm(h, 1)
         h = h + self.feed_forward(z).reshape([BATCH, TOKENS, WIDTH])
-        return norm(h, self.scales[2], self.biases[2], self.modern).reshape([-1, WIDTH]) @ self.head
+        return self.norm(h, 2) @ self.head
 
     def parameters(self) -> List[F32]:
         var p: List[F32] = [
-            self.embedding.copy(),
+            self.embedding.weight.copy(),
             self.q.copy(),
             self.k.copy(),
             self.v.copy(),
             self.output.copy(),
             self.head.copy(),
         ]
-        p.extend(self.scales.copy())
+        for norm in self.rms:
+            p.extend(norm.parameters())
         if self.moe:
             p.append(self.router.copy())
             p.extend(self.expert_up.copy())
@@ -251,7 +244,8 @@ struct Transformer(Model):
                 p.append(self.gate.copy())
         if not self.modern:
             p.append(self.position.copy())
-            p.extend(self.biases.copy())
+            for norm in self.layers:
+                p.extend(norm.parameters())
         return p^
 
 

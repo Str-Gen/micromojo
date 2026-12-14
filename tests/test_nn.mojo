@@ -1,0 +1,113 @@
+from std.sys import has_accelerator
+from std.testing import assert_equal, assert_true
+from micromojo import BatchNorm, Device, LayerNorm, RMSNorm, Tensor
+from micromojo.nn import (
+    batch_norm, bce_with_logits, elu, gelu, l1_loss, l2_norm, layer_norm, leaky_relu,
+    mish, mse_loss, poisson_nll, prelu, selu, sigmoid, silu, softplus, softsign, tanh,
+)
+
+comptime F32 = Tensor[.float32]
+
+
+def close(x: F32, expected: List[Float32]) raises:
+    var values = x.values()
+    assert_equal(len(values), len(expected))
+    for i in range(len(values)):
+        assert_true(abs(values[i] - expected[i]) < 2e-5 * (1 + abs(expected[i])), String(t"{values[i]} vs {expected[i]}"))
+
+
+def check_function(x: F32, y: F32, values: List[Float32], derivatives: List[Float32]) raises:
+    close(y, values)
+    x.zero_grad()
+    y.sum().backward()
+    close(x.grad(), derivatives)
+
+
+def activations(device: Device) raises:
+    # Scalar references at saturation, either side of zero and the ramp’s chosen subgradient at zero.
+    var x = F32([-1000, -1, 0, 1, 1000], [5], device, requires_grad=True)
+    check_function(x, sigmoid(x), [0, 0.2689414, 0.5, 0.7310586, 1], [0, 0.1966119, 0.25, 0.1966119, 0])
+    check_function(x, tanh(x), [-1, -0.761594, 0, 0.761594, 1], [0, 0.419974, 1, 0.419974, 0])
+    check_function(x, softplus(x), [0, 0.313262, 0.693147, 1.313262, 1000], [0, 0.2689414, 0.5, 0.7310586, 1])
+    check_function(x, silu(x), [0, -0.268941, 0, 0.731059, 1000], [0, 0.0723295, 0.5, 0.927671, 1])
+    check_function(x, mish(x), [0, -0.303401, 0, 0.865098, 1000], [0, 0.0592168, 0.6, 1.049036, 1])
+    check_function(x, gelu(x), [0, -0.158808, 0, 0.841192, 1000], [0, -0.082964, 0.5, 1.082964, 1])
+    check_function(x, softsign(x), [-0.999001, -0.5, 0, 0.5, 0.999001], [1e-6, 0.25, 1, 0.25, 1e-6])
+    check_function(x, elu(x), [-1, -0.632121, 0, 1, 1000], [0, 0.367879, 1, 1, 1])
+    check_function(x, selu(x), [-1.7581, -1.11133, 0, 1.0507, 1050.7], [0, 0.646769, 1.7581, 1.0507, 1.0507])
+    var slope = F32.full([], 0.2, device, requires_grad=True)
+    check_function(x, prelu(x, slope), [-200, -0.2, 0, 1, 1000], [0.2, 0.2, 0, 1, 1])
+    close(slope.grad(), [-1001])
+    check_function(x, leaky_relu(x, 0.1), [-100, -0.1, 0, 1, 1000], [0.1, 0.1, 0, 1, 1])
+    var edge = F32([-0.001, 0, 0.001], [3], device, requires_grad=True)
+    check_function(edge, leaky_relu(edge, 0.1), [-0.0001, 0, 0.001], [0.1, 0, 1])
+    check_function(edge, elu(edge), [-0.0009995, 0, 0.001], [0.9990005, 1, 1])
+    var tiny = Tensor[.float64].full([], 1e-10, device, requires_grad=True)
+    var result = tanh(tiny)
+    result.backward()
+    assert_true(abs(result.item() - 1e-10) < 1e-16)
+    assert_equal(tiny.grad().item(), Float64(1))
+
+
+def normalization(device: Device) raises:
+    var x = F32([2, 2, -1, 1], [2, 2], device, requires_grad=True)
+    var layer = LayerNorm(2, device)
+    var seed = F32([1, 2, 3, 5], x.shape(), device)
+    var y = layer(x)
+    close(y, [0, 0, -0.999995, 0.999995])
+    (y * seed).sum().backward()
+    close(layer.scale.grad(), [-2.999985, 4.999975])
+    close(layer.bias.grad(), [4, 7])
+    close(x.grad(), [-158.11388, 158.11388, -1e-5, 1e-5])
+    x.zero_grad()
+    var rms = RMSNorm(2, device)
+    (rms(x) * seed).sum().backward()
+    close(rms.scale.grad(), [-1.999986, 6.999973])
+    close(x.grad(), [-0.25, 0.25, 3.99997, 3.99999])
+    var near = F32([-0.001, 0.001], [2], device, requires_grad=True)
+    check_function(near, layer_norm(near), [-0.301511, 0.301511], [0, 0])
+    check_function(near, l2_norm(near), [-0.57735, 0.57735], [577.3503, 577.3503])
+    var z = x.reshape([1, 2, 1, 2])
+    var bn = BatchNorm(2, device)
+    x.zero_grad()
+    close(batch_norm(z), y.values())
+    close(layer_norm(x, axis=0, eps=0.75), [0.8660254, 0.5, -0.8660254, -0.5])
+    close(batch_norm(x, eps=0.75), layer_norm(x, axis=0, eps=0.75).values())
+    (bn(z, momentum=0.5) * seed.reshape(z.shape())).sum().backward()
+    close(x.grad(), [-158.11388, 158.11388, -1e-5, 1e-5])
+    close(bn.scale.grad(), [0, 1.99999])
+    close(bn.bias.grad(), [3, 8])
+    close(bn.running_mean, [1, 0])
+    close(bn.running_var, [0.5, 1])
+    close(bn(z, training=False), [1.4142, 1.4142, -0.999995, 0.999995])
+    close(bn.running_mean, [1, 0])
+    assert_equal(len(bn.parameters()), 2)
+    assert_true(not bn.running_mean.requires_grad() and not bn.running_var.requires_grad())
+
+
+def losses(device: Device) raises:
+    var x = F32([-1, 0, 1], [3], device, requires_grad=True)
+    var target = F32([1, 0, 0], [3], device)
+    check_function(x, mse_loss(x, target), [1.666667], [-1.333333, 0, 0.666667])
+    check_function(x, l1_loss(x, target), [1], [-0.333333, 0, 0.333333])
+    check_function(x, poisson_nll(x, target), [1.695387], [-0.210707, 0.333333, 0.906094])
+    var z = F32([-1000, -0.001, 0, 0.001, 1000], [5], device, requires_grad=True)
+    var labels = F32([1, 0, 1, 1, 0], [5], device)
+    check_function(z, bce_with_logits(z, labels), [400.41569], [-0.2, 0.09995, -0.1, -0.09995, 0.2])
+    var high = F32.full([], 20, device, requires_grad=True)
+    var tail = bce_with_logits(high, F32.full([], 1, device))
+    tail.backward()
+    assert_true(tail.item() > 2e-9 and high.grad().item() < -2e-9)
+
+
+def check(device: Device) raises:
+    activations(device)
+    normalization(device)
+    losses(device)
+    print("nn PASS", device.name())
+
+
+def main() raises:
+    check(Device())
+    comptime if has_accelerator():
+        check(Device.gpu())

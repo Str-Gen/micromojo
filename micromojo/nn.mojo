@@ -26,6 +26,22 @@ struct Linear(Copyable):
         return [self.weight.copy(), self.bias.copy()]
 
 
+struct Embedding(Copyable):
+    """Look up one trainable row per Int32 ID, appending a feature axis."""
+
+    var weight: F32
+
+    def __init__(out self, vocab_size: Int, width: Int, device: Device, mut rng: RNG) raises:
+        var bound = 1 / sqrt(Float64(width))
+        self.weight = rng.uniform([vocab_size, width], -bound, bound, device)
+
+    def __call__(self, ids: Tensor[.int32]) raises -> F32:
+        return self.weight.gather(ids)
+
+    def parameters(self) -> List[F32]:
+        return [self.weight.copy()]
+
+
 struct Conv2d(Copyable):
     """NCHW convolution as im2col followed by one GEMM."""
 
@@ -85,3 +101,159 @@ def cross_entropy[dt: DType](logits: F32, labels: Tensor[dt]) raises -> F32:
     """Mean negative log-likelihood of integer `labels` along the last axis."""
     var classes = logits.shape()[logits.ndim() - 1]
     return -(log_softmax(logits) * labels.one_hot(classes)).sum(-1).mean()
+
+
+def softplus(x: Tensor[_]) raises -> type_of(x):
+    return x.softplus()
+
+
+def sigmoid(x: Tensor[_]) raises -> type_of(x):
+    return (-softplus(-x)).exp()
+
+
+def tanh(x: Tensor[_]) raises -> type_of(x):
+    return x.tanh()
+
+
+def silu(x: Tensor[_]) raises -> type_of(x):
+    return x * sigmoid(x)
+
+
+def gelu(x: Tensor[_]) raises -> type_of(x):
+    """GELU with the cubic tanh approximation."""
+    return x * 0.5 * (1 + tanh((x + x * x * x * 0.044715) * 0.7978845608028654))
+
+
+def leaky_relu(x: Tensor[_], slope: Float64 = 0.01) raises -> type_of(x):
+    return x.relu() - (-x).relu() * slope
+
+
+def prelu[dt: DType](x: Tensor[dt], slope: Tensor[dt]) raises -> Tensor[dt]:
+    return x.relu() - (-x).relu() * slope
+
+
+def elu(x: Tensor[_], alpha: Float64 = 1) raises -> type_of(x):
+    var positive = x.relu()
+    return positive + ((x - positive).exp() - 1) * alpha
+
+
+def selu(x: Tensor[_]) raises -> type_of(x):
+    return elu(x, 1.6732632423543772) * 1.0507009873554805
+
+
+def mish(x: Tensor[_]) raises -> type_of(x):
+    return x * tanh(softplus(x))
+
+
+def softsign(x: Tensor[_]) raises -> type_of(x):
+    return x / (1 + x.relu() + (-x).relu())
+
+
+def rms_norm(x: Tensor[_], axis: Int = -1, eps: Float64 = 1e-5) raises -> type_of(x):
+    return x / (x.square().mean(axis, keepdim=True) + eps).sqrt()
+
+
+def layer_norm(x: Tensor[_], axis: Int = -1, eps: Float64 = 1e-5) raises -> type_of(x):
+    return rms_norm(x - x.mean(axis, keepdim=True), axis, eps)
+
+
+def l2_norm(x: Tensor[_], axis: Int = -1, eps: Float64 = 1e-6) raises -> type_of(x):
+    return x / (x.square().sum(axis, keepdim=True) + eps).sqrt()
+
+
+struct LayerNorm(Copyable):
+    var scale: F32
+    var bias: F32
+
+    def __init__(out self, width: Int, device: Device) raises:
+        self.scale = F32.full([width], 1, device, requires_grad=True)
+        self.bias = F32.full([width], 0, device, requires_grad=True)
+
+    def __call__(self, x: F32) raises -> F32:
+        return layer_norm(x) * self.scale + self.bias
+
+    def parameters(self) -> List[F32]:
+        return [self.scale.copy(), self.bias.copy()]
+
+
+struct RMSNorm(Copyable):
+    var scale: F32
+
+    def __init__(out self, width: Int, device: Device) raises:
+        self.scale = F32.full([width], 1, device, requires_grad=True)
+
+    def __call__(self, x: F32) raises -> F32:
+        return rms_norm(x) * self.scale
+
+    def parameters(self) -> List[F32]:
+        return [self.scale.copy()]
+
+
+def _batch_norm[dt: DType](x: Tensor[dt], eps: Float64) raises -> Tuple[Tensor[dt], Tensor[dt], Tensor[dt]]:
+    if x.ndim() < 2:
+        raise Error("batch normalization needs [N, C, ...]")
+    var axes = [i for i in range(x.ndim()) if i != 1]
+    var mean = x._mean(axes)
+    var centered = x - mean
+    var variance = centered.square()._mean(axes)
+    var y = centered / (variance + eps).sqrt()
+    return (y^, mean^, variance^)
+
+
+def batch_norm(x: Tensor[_], eps: Float64 = 1e-5) raises -> type_of(x):
+    """Normalize each channel over batch and spatial axes using population variance."""
+    return _batch_norm(x, eps)[0].copy()
+
+
+struct BatchNorm(Copyable):
+    """Channel affine transform with moving averages of batch means and population variances."""
+
+    var scale: F32
+    var bias: F32
+    var running_mean: F32
+    var running_var: F32
+
+    def __init__(out self, channels: Int, device: Device) raises:
+        self.scale = F32.full([channels], 1, device, requires_grad=True)
+        self.bias = F32.full([channels], 0, device, requires_grad=True)
+        self.running_mean = F32.full([channels], 0, device)
+        self.running_var = F32.full([channels], 1, device)
+
+    def __call__(self, x: F32, *, training: Bool = True, momentum: Float64 = 0.1, eps: Float64 = 1e-5) raises -> F32:
+        if x.ndim() < 2 or x.shape()[1] != self.scale.numel():
+            raise Error("expected [N, channels, ...]")
+        var shape = List[Int](length=x.ndim(), fill=1)
+        shape[1] = self.scale.numel()
+        var y: F32
+        if training:
+            var batch = _batch_norm(x, eps)
+            y = batch[0].copy()
+            var mean = batch[1].detach().reshape([-1])
+            var variance = batch[2].detach().reshape([-1])
+            self.running_mean.assign(self.running_mean * (1 - momentum) + mean * momentum)
+            self.running_var.assign(self.running_var * (1 - momentum) + variance * momentum)
+        else:
+            y = (x - self.running_mean.reshape(shape.copy())) / (self.running_var + eps).sqrt().reshape(shape.copy())
+        return y * self.scale.reshape(shape.copy()) + self.bias.reshape(shape^)
+
+    def parameters(self) -> List[F32]:
+        return [self.scale.copy(), self.bias.copy()]
+
+
+def mse_loss[dt: DType](prediction: Tensor[dt], target: Tensor[dt]) raises -> Tensor[dt]:
+    return (prediction - target).square().mean()
+
+
+def l1_loss[dt: DType](prediction: Tensor[dt], target: Tensor[dt]) raises -> Tensor[dt]:
+    var error = prediction - target
+    return (error.relu() + (-error).relu()).mean()
+
+
+def bce_with_logits[dt: DType](logits: Tensor[dt], target: Tensor[dt]) raises -> Tensor[dt]:
+    # Keep both tails, even when softplus(logits) would round to logits.
+    return ((1 - target) * softplus(logits) + target * softplus(-logits)).mean()
+
+
+def poisson_nll[dt: DType](log_rate: Tensor[dt], target: Tensor[dt]) raises -> Tensor[dt]:
+    """Mean Poisson NLL up to the target-only log-factorial term."""
+    return (log_rate.exp() - target * log_rate).mean()

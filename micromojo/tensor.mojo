@@ -6,7 +6,7 @@ closure that runs on CPU and GPU alike through `Device.launch`.
 """
 
 from std.atomic import Atomic, Ordering
-from std.math import exp, log, sqrt
+from std.math import exp, expm1, log, log1p, sqrt, tanh
 from std.memory import ArcPointer
 from std.sys import size_of
 from max.gpu.host import DeviceBuffer
@@ -28,6 +28,9 @@ comptime SQRT = 10
 comptime RELU = 11
 comptime RELU_BACK = 12  # b where a > 0
 comptime MAXIMUM = 13
+comptime SOFTPLUS = 14
+comptime TANH = 15
+comptime SOFTPLUS_BACK = 16
 # Graph-only opcodes.
 comptime LEAF = 100
 comptime SUM = 101
@@ -59,12 +62,19 @@ def _apply[op: Int, dt: DType](a: Scalar[dt], b: Scalar[dt], s: Scalar[dt], t: S
         return Scalar[dt](1) if a > b else Scalar[dt](0)
     elif op == AFFINE:
         return a * s + t
-    elif op == EXP or op == LOG or op == SQRT:
-        comptime assert dt.is_floating_point(), "exp, log and sqrt need a float dtype"
+    elif op in (EXP, LOG, SQRT, SOFTPLUS, SOFTPLUS_BACK, TANH):
+        comptime assert dt.is_floating_point(), "transcendental functions need a float dtype"
         comptime if op == EXP:
             return exp(a)
         elif op == LOG:
             return log(a)
+        elif op == SOFTPLUS:
+            return max(a, Scalar[dt](0)) + log1p(exp(-abs(a)))
+        elif op == SOFTPLUS_BACK:
+            # sigmoid(x) = 1 - exp(-softplus(x)), using the saved output.
+            return -expm1(-a) * b
+        elif op == TANH:
+            return tanh(a)
         else:
             return sqrt(a)
     elif op == RELU:
@@ -503,6 +513,12 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
     def sqrt(self) raises -> Self:
         return self._result(self._unary[SQRT](), SQRT, [self.copy()])
 
+    def softplus(self) raises -> Self:
+        return self._result(self._unary[SOFTPLUS](), SOFTPLUS, [self.copy()])
+
+    def tanh(self) raises -> Self:
+        return self._result(self._unary[TANH](), TANH, [self.copy()])
+
     def relu(self) raises -> Self:
         return self._result(self._unary[RELU](), RELU, [self.copy()])
 
@@ -579,10 +595,12 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
                 shape.append(self.node[].shape[i])
         return res.reshape(shape^)
 
-    def sum(self, axis: Optional[Int] = None, *, keepdim: Bool = False) raises -> Self:
-        var axes = self._axes(axis)
+    def _sum(self, axes: List[Int], keepdim: Bool) raises -> Self:
         var res = self._result(self._fold[SUM](axes), SUM, [self.copy()])
         return self._reduced(res^, axes, keepdim)
+
+    def sum(self, axis: Optional[Int] = None, *, keepdim: Bool = False) raises -> Self:
+        return self._sum(self._axes(axis), keepdim)
 
     def max(self, axis: Optional[Int] = None, *, keepdim: Bool = False) raises -> Self:
         var axes = self._axes(axis)
@@ -590,10 +608,13 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         return self._reduced(res^, axes, keepdim)
 
     def mean(self, axis: Optional[Int] = None, *, keepdim: Bool = False) raises -> Self:
+        return self._mean(self._axes(axis), keepdim)
+
+    def _mean(self, axes: List[Int], keepdim: Bool = True) raises -> Self:
         var count = 1
-        for a in self._axes(axis):
+        for a in axes:
             count *= self.node[].shape[a]
-        return self.sum(axis, keepdim=keepdim) / Float64(count)
+        return self._sum(axes, keepdim) / Float64(count)
 
     # ------------------------------------------------------------ movement
 
@@ -910,6 +931,10 @@ def _adjoint[dt: DType](
         return [g._map[DIV](a)]
     if op == SQRT:
         return [g._map[DIV](res._unary[AFFINE](2))]
+    if op == SOFTPLUS:
+        return [res._map[SOFTPLUS_BACK](g)]
+    if op == TANH:
+        return [g * (1 - res.detach().square())]
     if op == RELU:
         return [a._map[RELU_BACK](g)]
     if op == SUM:
