@@ -522,20 +522,32 @@ def _tiled_gemm[transpose_a: Bool, transpose_b: Bool](
     alpha: Float32,
     beta: Float32,
 ):
+    var batch, tile_m, tile_n = _tile_coords(
+        block_idx.x, ceildiv(Int(m), _TILE), ceildiv(Int(n), _TILE)
+    )
+    _multiply_tile[transpose_a, transpose_b](
+        a, b, c, batch * Int(m * k), batch * Int(k * n), batch * Int(m * n),
+        Int(m), Int(n), Int(k), tile_m, tile_n, alpha, beta,
+    )
+
+
+@always_inline
+def _multiply_tile[transpose_a: Bool, transpose_b: Bool](
+    a: ImmPointer[Float32, ImmUntrackedOrigin],
+    b: ImmPointer[Float32, ImmUntrackedOrigin],
+    c: MutPointer[Float32, _],
+    base_a: Int, base_b: Int, base_c: Int,
+    rows: Int, cols: Int, depth: Int, tile_m: Int, tile_n: Int,
+    alpha: Float32, beta: Float32,
+):
     comptime threads = _SIDE * _SIDE
     comptime LoadA = _Loader[not transpose_a, False, _TILE, threads]
     comptime LoadB = _Loader[transpose_b, False, _TILE, threads]
-    var rows = Int(m)
-    var cols = Int(n)
-    var depth = Int(k)
-    var batch, tile_m, tile_n = _tile_coords(
-        block_idx.x, ceildiv(rows, _TILE), ceildiv(cols, _TILE)
-    )
     var tid = thread_idx.x
     var row = tile_m * _TILE
     var col = tile_n * _TILE
-    var load_a = LoadA.make(a, batch * rows * depth, row, rows, depth, 0, tid)
-    var load_b = LoadB.make(b, batch * depth * cols, col, cols, depth, 0, tid)
+    var load_a = LoadA.make(a, base_a, row, rows, depth, 0, tid)
+    var load_b = LoadB.make(b, base_b, col, cols, depth, 0, tid)
     var sa = stack_allocation[
         LoadA.SLICE, Float32, address_space=AddressSpace.SHARED, alignment=16
     ]()
@@ -562,11 +574,72 @@ def _tiled_gemm[transpose_a: Bool, transpose_b: Bool](
         comptime for j in range(4):
             var x = col + local_col + j
             if y < rows and x < cols:
-                var index = (batch * rows + y) * cols + x
+                var index = base_c + y * cols + x
                 var value = alpha * acc[i][j]
                 if beta != 0:
                     value += beta * c[unsafe_offset=index]
                 c[unsafe_offset=index] = value
+
+
+@always_inline
+def _group[weight_grad: Bool](
+    offsets: ImmPointer[Int32, _], e: Int, width: Int, n: Int, total: Int,
+) -> Tuple[Int, Int, Int, Int, Int]:
+    """A/B/C bases, M and K. The packed axis becomes K for Xᵀ @ dY."""
+    # SAFETY: the schedule visits one range per adjacent pair of offsets.
+    var start = Int(offsets[unsafe_offset=e])
+    var end = Int(offsets[unsafe_offset=e + 1])
+    if start < 0 or end > total or end <= start:
+        return 0, 0, 0, 0, 0
+    comptime if weight_grad:
+        return start * width, start * n, e * width * n, width, end - start
+    else:
+        return start * width, e * width * n, start * n, end - start, width
+
+
+def _grouped_kernel[ta: Bool, tb: Bool](
+    a: ImmPointer[Float32, ImmUntrackedOrigin],
+    b: ImmPointer[Float32, ImmUntrackedOrigin],
+    c: MutPointer[Float32, MutUntrackedOrigin],
+    offsets: ImmPointer[Int32, ImmUntrackedOrigin],
+    total: Int64, width: Int64, n: Int64, row_tiles: Int64,
+):
+    var cols = Int(n)
+    var tiles_n = ceildiv(cols, _TILE)
+    var strip = block_idx.x // tiles_n
+    var e = strip // Int(row_tiles)
+    var x, y, z, m, k = _group[ta](offsets, e, Int(width), cols, Int(total))
+    # Each expert gets its share of blocks. Busy experts loop over extra tiles.
+    for tile in range(strip % Int(row_tiles), ceildiv(m, _TILE), Int(row_tiles)):
+        _multiply_tile[ta, tb](a, b, c, x, y, z, m, cols, k, tile, block_idx.x % tiles_n, 1, 0)
+
+
+def grouped_gemm[ta: Bool, tb: Bool](
+    device: Device, a: DeviceBuffer[.float32], b: DeviceBuffer[.float32],
+    c: DeviceBuffer[.float32], offsets: DeviceBuffer[.int32],
+    groups: Int, total: Int, width: Int, n: Int,
+) raises:
+    """Multiply packed ranges. For dW the caller zeroes C for empty groups."""
+    if total == 0:
+        return
+    if device.is_gpu:
+        comptime if has_accelerator():
+            var rows = width if ta else ceildiv(total, groups)
+            var tiles = ceildiv(rows, _TILE)
+            device.ctx[].enqueue_function[_grouped_kernel[ta, tb]](
+                a, b, c, offsets, Int64(total), Int64(width), Int64(n), Int64(tiles),
+                grid_dim=groups * tiles * ceildiv(n, _TILE), block_dim=_SIDE * _SIDE,
+            )
+        else:
+            raise Error("grouped GEMM requires an accelerator")
+        return
+    for e in range(groups):
+        var x, y, z, m, k = _group[ta](ptr(offsets), e, width, n, total)
+        if m:
+            # SAFETY: _group bounds the row span, and each weight has width * n elements.
+            cpu_gemm[ta, tb](
+                ptr(a).unsafe_offset(x), ptr(b).unsafe_offset(y), ptr(c).unsafe_offset(z), m, n, k
+            )
 
 
 def gpu_gemm[

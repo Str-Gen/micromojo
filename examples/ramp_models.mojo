@@ -3,7 +3,7 @@
 from std.math import sin, cos
 from std.testing import assert_true, assert_equal
 from micromojo import BatchNorm, Conv2d, Device, Embedding, LayerNorm, Linear, RMSNorm, RNG, log_softmax, max_pool2d
-from micromojo.nn import scaled_dot_product_attention, sigmoid, silu, tanh
+from micromojo.nn import ExpertRoutes, scaled_dot_product_attention, sigmoid, silu, tanh
 from ramp_common import BATCH, TOKENS, WIDTH, VOCAB, F32, I32, Model
 
 
@@ -111,7 +111,6 @@ struct Transformer(Model):
     var expert_up: List[F32]
     var expert_gate: List[F32]
     var expert_down: List[F32]
-    var tie_order: F32
 
     def __init__(out self, device: Device, mut rng: RNG, modern: Bool, moe: Bool = False) raises:
         self.modern = modern
@@ -152,36 +151,35 @@ struct Transformer(Model):
                 self.expert_up.append(rng.uniform([WIDTH, 13], -0.3, 0.3, device))
                 self.expert_gate.append(rng.uniform([WIDTH, 13], -0.3, 0.3, device))
                 self.expert_down.append(rng.uniform([13, WIDTH], -0.3, 0.3, device))
-        var ties = List[Float32]()
-        for i in range(4):
-            for j in range(4):
-                ties.append(Float32(1) if j < i else Float32(0))
-        self.tie_order = F32(ties, [1, 4, 4], device)
 
     def norm(self, x: F32, i: Int) raises -> F32:
         var y = self.rms[i](x) if self.modern else self.layers[i](x)
         return y.reshape([-1, WIDTH])
 
     def routing(self, logits: F32) raises -> F32:
-        # Rank by descending score, breaking exact ties by lower expert id.
-        # Comparisons are deliberately untracked; selected scores stay tracked.
-        var a = logits.reshape([-1, 4, 1])
-        var b = logits.reshape([-1, 1, 4])
-        var ranks = (b.gt(a) + b.eq(a) * self.tie_order).sum(-1)
-        var selected = F32.full([], 2, logits.device()).gt(ranks)
-        var weights = log_softmax(logits).exp() * selected
-        return weights / weights.sum(-1, keepdim=True)
+        var pair = logits.top_two()
+        var weights = log_softmax(pair[1]).exp()
+        # The dense expert loop still consumes one weight per expert.
+        return (pair[0].one_hot(logits.shape()[1]) * weights.reshape([-1, 2, 1])).sum(1)
+
+    def dense_experts(self, z: F32) raises -> F32:
+        """Dense reference for the packed feed-forward path."""
+        var weights = _dense_routing(z @ self.router)
+        var result = F32.full(z.shape(), 0, z.device())
+        for e in range(len(self.expert_up)):
+            var gate = z @ self.expert_gate[e]
+            var expert = ((z @ self.expert_up[e]) * silu(gate)) @ self.expert_down[e]
+            result = result + expert * weights.narrow(-1, e, 1)
+        return result^
 
     def feed_forward(self, z: F32) raises -> F32:
         if self.moe:
-            var weights = self.routing(z @ self.router)
-            var result = F32.full([BATCH * TOKENS, WIDTH], 0, z.device())
-            for e in range(4):
-                var gate = z @ self.expert_gate[e]
-                var expert = ((z @ self.expert_up[e]) * silu(gate)) @ self.expert_down[e]
-                var weight = weights.narrow(-1, e, 1)
-                result = result + expert * weight
-            return result^
+            var routes = ExpertRoutes(z @ self.router)
+            var rows = z.gather(routes.token_ids)
+            var gate = routes.matmul(rows, self.expert_gate)
+            var hidden = routes.matmul(rows, self.expert_up) * silu(gate)
+            var result = routes.matmul(hidden, self.expert_down) * routes.weights.reshape([-1, 1])
+            return result.scatter_add(routes.token_ids, z.shape()[0])
         var ff = z @ self.up
         if self.modern:
             var gate = z @ self.gate
@@ -265,9 +263,21 @@ def check_causality(model: Transformer, x: I32) raises:
     assert_true(final_difference > 1e-3, "token change was ignored")
 
 
+def _dense_routing(logits: F32) raises -> F32:
+    """Original pairwise equations, independent of top_two and packing."""
+    var ties = F32([Float32(1) if j < i else Float32(0) for i in range(4) for j in range(4)], [1, 4, 4], logits.device())
+    var a = logits.reshape([-1, 4, 1])
+    var b = logits.reshape([-1, 1, 4])
+    var ranks = (b.gt(a) + b.eq(a) * ties).sum(-1)
+    var selected = F32.full([], 2, logits.device()).gt(ranks)
+    var masked = log_softmax(logits).exp() * selected
+    return masked / masked.sum(-1, keepdim=True)
+
+
 def check_routing(model: Transformer, device: Device) raises:
-    var logits = F32([0, 0, 0, 0, 1, 4, 3, 2], [2, 4], device)
-    var weights = model.routing(logits).values()
+    var logits = F32([0, 0, 0, 0, 1, 4, 3, 2, 2, 2, 3, 2], [3, 4], device, requires_grad=True)
+    var routed = model.routing(logits)
+    var weights = routed.values()
     assert_equal(weights[0], Float32(0.5))
     assert_equal(weights[1], Float32(0.5))
     assert_equal(weights[2], Float32(0))
@@ -276,3 +286,23 @@ def check_routing(model: Transformer, device: Device) raises:
     assert_equal(weights[7], Float32(0))
     assert_true(weights[5] > weights[6] and weights[6] > 0)
     assert_true(abs(weights[5] + weights[6] - 1) < 1e-6)
+
+    # Round-trip token rows through the packed routes before applying any experts.
+    var routes = ExpertRoutes(logits)
+    var tokens = F32([1, 2, 3, 4, 5, 6], [3, 2], device)
+    var rows = tokens.gather(routes.token_ids) * routes.weights.reshape([-1, 1])
+    var restored = rows.scatter_add(routes.token_ids, 3)
+    assert_true((restored - tokens).square().max().item() < 1e-10)
+
+    # Independent dense reference, including a tie for the second slot.
+    var dense = _dense_routing(logits)
+    var expected = dense.values()
+    var seed = F32([1, 2, 3, 4], [4], device)
+    (dense * seed).sum().backward()
+    var reference = logits.grad().values()
+    logits.zero_grad()
+    (routed * seed).sum().backward()
+    var actual = logits.grad().values()
+    for i in range(len(weights)):
+        assert_true(abs(weights[i] - expected[i]) < 1e-6)
+        assert_true(abs(actual[i] - reference[i]) < 1e-6)

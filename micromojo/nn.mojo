@@ -1,7 +1,9 @@
 """Layers and losses composed from tensor ops (tinygrad semantics)."""
 
+from std.atomic import Atomic, Ordering
 from std.math import sqrt
-from .device import Device
+from layout import Coord
+from .device import Device, ptr
 from .random import RNG
 from .tensor import Tensor
 
@@ -40,6 +42,74 @@ struct Embedding(Copyable):
 
     def parameters(self) -> List[F32]:
         return [self.weight.copy()]
+
+
+struct ExpertRoutes(Movable):
+    """Top-two assignments grouped by expert for logits[tokens, experts].
+
+    Expert e owns [offsets[e], offsets[e + 1]). Order within a range is
+    unspecified. Each token occurs twice with normalized, tracked weights.
+    """
+
+    var token_ids: Tensor[.int32]
+    var weights: F32
+    var offsets: Tensor[.int32]
+
+    def __init__(out self, logits: F32) raises:
+        comptime I32 = Tensor[.int32]
+        if logits.ndim() != 2:
+            raise Error("expert routing needs a matrix of token logits")
+        var experts = logits.shape()[1]
+        var pair = logits.top_two()
+        ref ids = pair[0]
+        var count = ids.numel()
+        if count > Int(Int32.MAX):
+            raise Error("expert offsets must fit in Int32")
+        var device = logits.device()
+        var counts = I32.full(ids.shape(), 1, device).scatter_add(ids, experts)
+        var offsets = I32._raw(device, [experts + 1])
+        var cursor = ptr(counts.node[].buf)
+        var starts = ptr(offsets.node[].buf)
+
+        # Scan the small expert axis once. Reuse counts as write cursors.
+        def prefix[w: Int, al: Int = 1](c: Coord) {var}:
+            var total: Int32 = 0
+            # SAFETY: offsets has one extra entry for the exclusive end.
+            for e in range(experts):
+                var n = cursor[unsafe_offset=e]
+                starts[unsafe_offset=e] = total
+                cursor[unsafe_offset=e] = total
+                total += n
+            starts[unsafe_offset=experts] = total
+
+        device.launch(1, prefix)
+        var tokens = I32._raw(device, [count])
+        var order = I32._raw(device, [count])
+        var expert = ptr(ids.node[].buf)
+        var token = ptr(tokens.node[].buf)
+        var index = ptr(order.node[].buf)
+
+        def pack[w: Int, al: Int = 1](c: Coord) {var}:
+            comptime for l in range(w):
+                var i = Int(c[0]) + l
+                # SAFETY: top_two emits valid IDs. Each increment reserves
+                # one unique slot in the range counted for this expert.
+                var e = Int(expert[unsafe_offset=i])
+                var slot = Int(Atomic[Int32].fetch_add[ordering=Ordering.RELAXED](cursor.unsafe_offset(e), 1))
+                token[unsafe_offset=slot] = Int32(i // 2)
+                index[unsafe_offset=slot] = Int32(i)
+
+        device.launch(count, pack)
+        _ = counts^  # Keep the cursor buffer alive through the launch.
+        self.token_ids = tokens^
+        self.offsets = offsets^
+        self.weights = log_softmax(pair[1]).exp().reshape([-1]).gather(order)
+
+    def matmul(self, rows: F32, weights: List[F32]) raises -> F32:
+        """Apply each expert matrix only to its packed rows."""
+        if rows.ndim() != 2 or rows.shape()[0] != self.token_ids.numel():
+            raise Error("expected one row per expert assignment")
+        return rows._grouped_matmul(F32.stack(weights), self.offsets)
 
 
 struct Conv2d(Copyable):

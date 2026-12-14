@@ -124,7 +124,7 @@ def main() raises:
     var moe = Transformer(device, rng, True, True)
     check_routing(moe, device)
     check_causality(moe, language_ids)
-    probe("decoder / top-2 MoE (dense execution)", moe, language_ids, next_ids, VOCAB)
+    probe("decoder / top-2 MoE (packed execution)", moe, language_ids, next_ids, VOCAB)
 
     check_attention(device, 4)
     probe(
@@ -139,4 +139,3 @@ def main() raises:
     print(
         "Online-softmax equations passed; this eager autograd graph does not provide FlashAttention memory/IO behavior."
     )
-    print("Known later boundary: the MoE probe still evaluates all four experts.")

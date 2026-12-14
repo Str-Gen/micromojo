@@ -12,7 +12,7 @@ from std.sys import size_of
 from max.gpu.host import DeviceBuffer
 from layout import Coord
 from .device import Device, Dims, MAX_RANK, dims, offset, ptr, strides_for
-from ._gemm import gemm
+from ._gemm import gemm, grouped_gemm
 
 # Pointwise opcodes: one kernel template, `res = f(a, b)` with scalars s, t.
 comptime ADD = 1
@@ -44,6 +44,7 @@ comptime NARROW = 108
 comptime CAT = 109
 comptime GATHER = 110
 comptime SCATTER = 111
+comptime GROUPED = 112
 
 
 @always_inline
@@ -724,6 +725,48 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
             blocks.append(x.reshape(shape^))
         return Self.cat(blocks, axis)
 
+    def top_two(self) raises -> Tuple[Tensor[.int32], Self]:
+        """Return last-axis IDs and scores in descending order, lower ID first on ties."""
+        if self.ndim() == 0 or self.node[].shape[self.ndim() - 1] < 2:
+            raise Error("top_two needs at least two scores per row")
+        if self.numel() > Int(Int32.MAX) + 1:
+            raise Error("top_two flat gather indices must fit in Int32")
+        var shape = self.shape()
+        var width = shape.pop()
+        shape.append(2)
+        var ids = Tensor[.int32]._raw(self.device(), shape.copy())
+        var offsets = Tensor[.int32]._raw(self.device(), shape^)
+        var src = ptr(self.node[].buf)
+        var local = ptr(ids.node[].buf)
+        var flat = ptr(offsets.node[].buf)
+
+        def body[w: Int, al: Int = 1](c: Coord) {var}:
+            comptime for l in range(w):
+                var row = Int(c[0]) + l
+                var base = row * width
+                # SAFETY: each row has at least two columns and owns two output slots.
+                var first = 0
+                var second = 1
+                if src[unsafe_offset=base + 1] > src[unsafe_offset=base]:
+                    first = 1
+                    second = 0
+                # Strict comparisons keep earlier IDs ahead of equal scores.
+                for j in range(2, width):
+                    var score = src[unsafe_offset=base + j]
+                    if score > src[unsafe_offset=base + first]:
+                        second = first
+                        first = j
+                    elif score > src[unsafe_offset=base + second]:
+                        second = j
+                local[unsafe_offset=2 * row] = Int32(first)
+                local[unsafe_offset=2 * row + 1] = Int32(second)
+                flat[unsafe_offset=2 * row] = Int32(base + first)
+                flat[unsafe_offset=2 * row + 1] = Int32(base + second)
+
+        self.node[].device.launch(self.numel() // width, body, cost=width)
+        # Gather saves the flat indices for scatter-add in backward.
+        return ids^, self.reshape([-1]).gather(offsets)
+
     def gather(self, indices: Tensor[.int32], axis: Int = 0) raises -> Self:
         """Replace one axis by the entire index shape. Out-of-range IDs read as zero."""
         return self._indexed[False](indices, axis, 0)
@@ -840,6 +883,20 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         _matmul(self, other, res, transpose_a, transpose_b, m, n, k)
         return self._result(res^, MATMUL, [self.copy(), other.copy()], [Int(transpose_a), Int(transpose_b)])
 
+    def _grouped_matmul(self, weights: Self, offsets: Tensor[.int32]) raises -> Self:
+        """Packed rows times one matrix per range produced by ExpertRoutes."""
+        comptime assert Self.dtype == .float32
+        var shape = weights.shape()
+        if self.ndim() != 2 or len(shape) != 3 or shape[1] != self.shape()[1] or min(shape[1], shape[2]) < 1:
+            raise Error("grouped matmul needs [rows, k] and [experts, k, n]")
+        if offsets.ndim() != 1 or offsets.numel() != shape[0] + 1 or not shape[0]:
+            raise Error("grouped matmul needs one range per expert")
+        if not (self.device() == weights.device() and self.device() == offsets.device()):
+            raise Error("grouped matmul needs matching devices")
+        var res = _grouped_product[False, False](self, weights, offsets)
+        res.node[].indices = offsets.node.copy()
+        return self._result(res^, GROUPED, [self.copy(), weights.copy()])
+
     def __matmul__(self, other: Self) raises -> Self:
         return self.matmul(other)
 
@@ -906,6 +963,28 @@ def _matmul[dt: DType](a: Tensor[dt], b: Tensor[dt], res: Tensor[dt], ta: Bool, 
         gemm[False, False](d, x, y, z, m, n, k, batches)
 
 
+def _grouped_product[ta: Bool, tb: Bool, dt: DType](
+    a: Tensor[dt], b: Tensor[dt], offsets: Tensor[.int32]
+) raises -> Tensor[dt]:
+    comptime assert dt == .float32
+    comptime Buf = DeviceBuffer[.float32]
+    var groups = offsets.numel() - 1
+    var rows = a.shape()[0]
+    var width = a.shape()[1]
+    var n = b.shape()[1 if ta or tb else 2]
+    var res: Tensor[dt]
+    comptime if ta:
+        # Empty experts still receive an explicit zero weight gradient.
+        res = Tensor[dt].full([groups, width, n], 0, a.device())
+    else:
+        res = Tensor[dt]._raw(a.device(), [rows, n])
+    grouped_gemm[ta, tb](
+        a.node[].device, rebind[Buf](a.node[].buf), rebind[Buf](b.node[].buf), rebind[Buf](res.node[].buf), offsets.node[].buf,
+        groups, rows, width, n,
+    )
+    return res^
+
+
 def _adjoint[dt: DType](
     res: Tensor[dt], g: Tensor[dt], p: List[Tensor[dt]]
 ) raises -> List[Optional[Tensor[dt]]]:
@@ -947,6 +1026,9 @@ def _adjoint[dt: DType](
         return [g.reshape(a.shape()).detach()]
     if case .Some(saved) = res.node[].indices:
         var ids = Tensor[.int32](saved.copy())
+        comptime if dt == .float32:
+            if op == GROUPED:
+                return [_grouped_product[False, True](g, p[1], ids), _grouped_product[True, False](a, g, ids)]
         if op == GATHER:
             return [g.scatter_add(ids, a.node[].shape[args[0]], args[0])]
         return [g.gather(ids, args[0])]

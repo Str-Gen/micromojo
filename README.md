@@ -168,7 +168,7 @@ GPU is an error, never a CPU fallback. No dataset or Python framework is needed.
 | 34–35 | Noncausal and causal linear attention | Positive ELU+1 features; associative matmul and recurrent KV/normalizer state |
 | 36 | Input-selective SSM | Input-dependent delta/B/C and learned negative diagonal A |
 | 37 | Mamba-1-style residual block | Causal depthwise convolution, selective scan, SiLU gating, output projection |
-| 38–40 | Causal Transformer; modern dense decoder; top-2 MoE decoder | LayerNorm/MHA, RMSNorm/shared KV/RoPE/SwiGLU, learned routing; MoE uses dense execution |
+| 38–40 | Causal Transformer; modern dense decoder; top-2 MoE decoder | LayerNorm/MHA, RMSNorm/shared KV/RoPE/SwiGLU, learned routing; MoE uses packed top-2 execution |
 | 41 | Online-softmax attention reference | Streaming max/normalizer equations, **not FlashAttention** |
 | 42 | Native FlashAttention | **Stop:** tiled fused GPU forward and recomputing backward are not integrated |
 
@@ -247,10 +247,17 @@ recomputation-based backward memory behavior. A real FlashAttention forward /
 backward integration is the next execution capability to add. Passing this
 reference is not reported as passing native FlashAttention.
 
-The MoE probe computes pairwise top-2 masks and evaluates all four experts.
-Sparse execution still needs routing and packing to group tokens by expert
-before dispatch and combine their outputs with scatter-add. Beyond these boundaries,
-the roadmap remains DeepSeek-V3-style latent attention/shared experts and
+The MoE probe packs two assignments per token by expert on device. It gathers
+the assigned rows, applies grouped up, gate and down projections, then combines
+the weighted outputs with scatter-add. The GPU uses the portable tiled GEMM
+with device-resident ranges. The CPU runs MAX matmul on nonempty ranges.
+Each projection stacks the expert weights, so parameter copies still scale
+with the number of experts. Run `pixi run --locked test-moe` to check row
+counts, outputs, gradients and AdamW updates against dense execution on CPU
+and any available GPU. An unused expert receives zero gradients, so previous
+Adam moments decay and can still move its weights.
+
+Beyond these boundaries, the roadmap remains DeepSeek-V3-style latent attention/shared experts and
 frontier compressed sparse attention, hyper-connections, hybrid attention, and
 multimodal components. Those later architectures are not implemented or tested.
 

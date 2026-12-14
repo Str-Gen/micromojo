@@ -2,7 +2,7 @@ from std.sys import has_accelerator
 from std.testing import assert_equal, assert_true
 from micromojo import BatchNorm, Device, LayerNorm, RMSNorm, RNG, Tensor
 from micromojo.nn import (
-    batch_norm, bce_with_logits, elu, gelu, l1_loss, l2_norm, layer_norm, leaky_relu,
+    ExpertRoutes, batch_norm, bce_with_logits, elu, gelu, l1_loss, l2_norm, layer_norm, leaky_relu,
     log_softmax, mish, mse_loss, poisson_nll, prelu, scaled_dot_product_attention,
     selu, sigmoid, silu, softplus, softsign, tanh,
 )
@@ -134,7 +134,58 @@ def losses(device: Device) raises:
     assert_true(tail.item() > 2e-9 and high.grad().item() < -2e-9)
 
 
+def expert_routes(device: Device) raises:
+    # Every token selects expert 0, none selects 1, and 2 wins both tie breaks with 3.
+    var logits = F32(
+        [2, 0, 1, 1, 1, 0, 2, 0, 1, 0, 1, 1, 1, 0, 0, 2],
+        [4, 4], device, requires_grad=True,
+    )
+    var routes = ExpertRoutes(logits)
+    var offsets: List[Int32] = [0, 4, 4, 7, 8]
+    assert_equal(routes.offsets.values(), offsets)
+    var ids = routes.token_ids.values()
+    var weights = routes.weights.values()
+    var seen = List[Int](length=4, fill=0)
+    var p = Float32(0.7310586)
+    var first: List[Float32] = [p, 1 - p, 0.5, 1 - p]
+    for i in range(8):
+        var t = Int(ids[i])
+        assert_true(0 <= t and t < 4)
+        if i >= 4:
+            assert_equal(i == 7, t == 3)
+        seen[t] |= 1 if i < 4 else 2
+        var expected = first[t] if i < 4 else 1 - first[t]
+        assert_true(abs(weights[i] - expected) < 1e-6)
+    assert_equal(seen, List[Int]([3, 3, 3, 3]))
+
+    var x = F32([1, 2, 3, 4, 5, 6, 7, 8], [4, 2], device, requires_grad=True)
+    var rows = x.gather(routes.token_ids) * routes.weights.reshape([-1, 1])
+    close(rows.scatter_add(routes.token_ids, 4), x.values())
+    # A nonuniform seed makes the packed weight permutation visible in backward.
+    rows.narrow(0, 0, 4).sum().backward()
+    close(x.grad(), [p, p, 1 - p, 1 - p, 0.5, 0.5, 1 - p, 1 - p])
+    var d = p * (1 - p)
+    close(logits.grad(), [3 * d, 0, -3 * d, 0, 7 * d, 0, -7 * d, 0, 2.75, 0, -2.75, 0, 15 * d, 0, 0, -15 * d])
+
+    # Contend for just two cursors across many blocks, including a partial block.
+    var n = 8193
+    var skew = ExpertRoutes(F32.full([n, 5], 0, device))
+    var bounds: List[Int32] = [0, Int32(n), Int32(2 * n), Int32(2 * n), Int32(2 * n), Int32(2 * n)]
+    assert_equal(skew.offsets.values(), bounds)
+    for e in range(2):
+        var group = skew.token_ids.narrow(0, e * n, n)
+        var hits = F32.full([n], 1, device).scatter_add(group, n)
+        assert_equal((hits - 1).square().sum().item(), Float32(0))
+
+    var empty = ExpertRoutes(F32([], [0, 3], device))
+    var zeros: List[Int32] = [0, 0, 0, 0]
+    assert_equal(empty.offsets.values(), zeros)
+    assert_equal(empty.token_ids.numel(), 0)
+    close(empty.weights, [])
+
+
 def check(device: Device) raises:
+    expert_routes(device)
     activations(device)
     normalization(device)
     attention(device, causal=False)

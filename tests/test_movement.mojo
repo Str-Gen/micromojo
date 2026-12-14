@@ -10,7 +10,28 @@ def expect(x: F32, values: List[Float32]) raises:
     assert_equal(x.values(), values)
 
 
+def check_top_two(device: Device) raises:
+    var x = F32(
+        [0, 0, 0, 0, 0, -3, -1, -2, -1, -1, 2, 2, 3, 1, 2, 1, 2, 3, 5, 4],
+        [2, 2, 5], device, requires_grad=True,
+    )
+    var pair = x.top_two()
+    ref ids = pair[0]
+    ref scores = pair[1]
+    assert_equal(ids.shape(), List[Int]([2, 2, 2]))
+    var expected: List[Int32] = [0, 1, 1, 3, 2, 0, 3, 4]
+    assert_equal(ids.values(), expected)
+    expect(scores, [0, 0, -1, -1, 3, 2, 5, 4])
+    (scores * F32([1, 2, 3, 4, 5, 6, 7, 8], ids.shape(), device)).sum().backward()
+    expect(x.grad(), [1, 2, 0, 0, 0, 0, 3, 0, 4, 0, 6, 0, 5, 0, 0, 0, 0, 0, 7, 8])
+    expect(F32([1, 2], [2], device).top_two()[1], [2, 1])
+    expect(F32([], [0, 3], device).top_two()[1], [])
+    with assert_raises():
+        _ = F32.full([2, 1], 0, device).top_two()
+
+
 def check(device: Device) raises:
+    check_top_two(device)
     var x = F32([Float32(i) for i in range(12)], [2, 3, 2], device, requires_grad=True)
     var y = x.select(-2, 1)
     assert_equal(y.shape(), List[Int]([2, 2]))
