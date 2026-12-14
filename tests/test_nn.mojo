@@ -1,8 +1,8 @@
 from std.sys import has_accelerator
-from std.testing import assert_equal, assert_true
+from std.testing import assert_equal, assert_true, assert_raises
 from micromojo import BatchNorm, Device, LayerNorm, RMSNorm, RNG, Tensor
 from micromojo.nn import (
-    ExpertRoutes, batch_norm, bce_with_logits, elu, gelu, l1_loss, l2_norm, layer_norm, leaky_relu,
+    ExpertRoutes, batch_norm, bce_with_logits, dropout, elu, gelu, l1_loss, l2_norm, layer_norm, leaky_relu,
     log_softmax, mish, mse_loss, poisson_nll, prelu, scaled_dot_product_attention,
     selu, sigmoid, silu, softplus, softsign, tanh,
 )
@@ -184,7 +184,26 @@ def expert_routes(device: Device) raises:
     close(empty.weights, [])
 
 
+def check_dropout(device: Device) raises:
+    var x = F32.full([257], 1, device, requires_grad=True)
+    var y = dropout(x, 0.25, training=True, seed=19)
+    var rng = RNG(19)
+    var expected = List[Float32]()
+    for _ in range(x.numel()):
+        expected.append(Float32(0) if rng.random() < 0.25 else Float32(4.0 / 3.0))
+    close(y, expected)
+    y.sum().backward()
+    close(x.grad(), expected)
+    close(dropout(x, 0.25, training=True, seed=19), expected)
+    assert_true(dropout(x, 0.25, training=True, seed=20).values() != expected)
+    assert_true(dropout(x, 0.25, training=False, seed=19).is_same(x))
+    assert_true(dropout(x, 0, training=True, seed=19).is_same(x))
+    with assert_raises():
+        _ = dropout(x, 1, training=True, seed=19)
+
+
 def check(device: Device) raises:
+    check_dropout(device)
     expert_routes(device)
     activations(device)
     normalization(device)

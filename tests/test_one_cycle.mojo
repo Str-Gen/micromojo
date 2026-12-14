@@ -2,7 +2,7 @@
 
 from std.math import sqrt
 from std.testing import assert_equal, assert_true, assert_raises
-from micromojo import AdamW, Device, OneCycle, SGD, Tensor
+from micromojo import AdamW, Device, OneCycle, SGD, Tensor, clip_grad_norm
 
 comptime F32 = Tensor[DType.float32]
 
@@ -112,8 +112,35 @@ def test_updates(device: Device) raises:
     print("PASS GPU scheduled SGD and AdamW: 22 updates, beta products, decoupled decay, LR-only mode")
 
 
+def test_clipping(device: Device) raises:
+    var a = F32.full([1], 0, device, requires_grad=True)
+    var b = F32.full([1], 0, device, requires_grad=True)
+    var params: List[F32] = [a.copy(), b.copy(), a.copy()]
+    var opt = SGD(params, lr=1)
+    (a * 3 - b * 4).sum().backward()
+    with assert_raises():
+        _ = clip_grad_norm(params, 0)
+    close(Float64(clip_grad_norm(params, 2.5).item()), 5)
+    close(Float64(clip_grad_norm(params, 10).item()), 2.5)
+    opt.step()
+    close(Float64(a.item()), -1.5)
+    close(Float64(b.item()), 2)
+    opt.zero_grad()
+    ((a + b) * 0).sum().backward()
+    close(Float64(clip_grad_norm(params, 1).item()), 0)
+    close(Float64(a.grad().item()), 0)
+    opt.zero_grad()
+    ((a + b) * 1e25).sum().backward()
+    _ = clip_grad_norm(params, 1)
+    close(Float64(a.grad().item()), 1 / sqrt(Float64(2)), 1e-6)
+    close(Float64(b.grad().item()), 1 / sqrt(Float64(2)), 1e-6)
+    print("PASS global clipping", device.name())
+
+
 def main() raises:
     test_schedule()
     var device = Device.gpu()
+    test_clipping(Device())
+    test_clipping(device)
     test_updates(device)
     device.synchronize()

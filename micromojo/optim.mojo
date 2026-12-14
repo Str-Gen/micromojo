@@ -54,6 +54,34 @@ def _params(params: List[F32]) raises -> List[F32]:
     return out^
 
 
+def clip_grad_norm(params: List[F32], max_norm: Float32) raises -> F32:
+    """Clip the joint L2 norm in place and return its original value on device."""
+    if not isfinite(max_norm) or max_norm <= 0:
+        raise Error("max_norm must be finite and positive")
+    var unique = _params(params)
+    var device = unique[0].device()
+    var peak = F32.full([], 0, device)
+    for p in unique:
+        var g = p.grad()
+        if g.numel():
+            peak = peak.maximum(g.maximum(-g).max())
+
+    # Scale before squaring so large finite gradients do not overflow the sum.
+    var divisor = peak.map[_pick](peak)
+    var total = F32.full([], 0, device)
+    for p in unique:
+        if p.numel():
+            total = total + (p.grad() / divisor).square().sum()
+    var norm = divisor * total.sqrt()
+    var limit = F32.full([], Float64(max_norm), device)
+    var factor = limit / norm.maximum(limit)
+    # Distinct parameters can share a gradient buffer after an addition.
+    var clipped = [p.grad() * factor for p in unique]
+    for i in range(len(unique)):
+        unique[i].grad().assign(clipped[i])
+    return norm^
+
+
 def _zeros_like(params: List[F32]) raises -> List[F32]:
     var out = List[F32]()
     for p in params:

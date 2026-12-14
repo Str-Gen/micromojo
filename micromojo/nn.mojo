@@ -1,7 +1,7 @@
 """Layers and losses composed from tensor ops (tinygrad semantics)."""
 
 from std.atomic import Atomic, Ordering
-from std.math import sqrt
+from std.math import ceil, sqrt
 from layout import Coord
 from .device import Device, ptr
 from .random import RNG
@@ -21,8 +21,8 @@ struct Linear(Copyable):
         self.weight = rng.uniform([out_features, in_features], -bound, bound, device)
         self.bias = rng.uniform([out_features], -bound, bound, device)
 
-    def __call__(self, x: F32) raises -> F32:
-        return x.matmul(self.weight, transpose_b=True) + self.bias
+    def __call__[compute: DType = .float32](self, x: F32) raises -> F32:
+        return x.matmul[compute](self.weight, transpose_b=True) + self.bias
 
     def parameters(self) -> List[F32]:
         return [self.weight.copy(), self.bias.copy()]
@@ -312,7 +312,11 @@ struct BatchNorm(Copyable):
         self.running_mean = F32.full([channels], 0, device)
         self.running_var = F32.full([channels], 1, device)
 
-    def __call__(self, x: F32, *, training: Bool = True, momentum: Float64 = 0.1, eps: Float64 = 1e-5) raises -> F32:
+    def __call__(
+        self, x: F32, *, training: Bool = True, update_stats: Bool = True,
+        momentum: Float64 = 0.1, eps: Float64 = 1e-5,
+    ) raises -> F32:
+        """Replay with batch statistics and update_stats=False to leave running state untouched."""
         if x.ndim() < 2 or x.shape()[1] != self.scale.numel():
             raise Error("expected [N, channels, ...]")
         var shape = List[Int](length=x.ndim(), fill=1)
@@ -321,16 +325,38 @@ struct BatchNorm(Copyable):
         if training:
             var batch = _batch_norm(x, eps)
             y = batch[0].copy()
-            var mean = batch[1].detach().reshape([-1])
-            var variance = batch[2].detach().reshape([-1])
-            self.running_mean.assign(self.running_mean * (1 - momentum) + mean * momentum)
-            self.running_var.assign(self.running_var * (1 - momentum) + variance * momentum)
+            if update_stats:
+                var mean = batch[1].detach().reshape([-1])
+                var variance = batch[2].detach().reshape([-1])
+                self.running_mean.assign(self.running_mean * (1 - momentum) + mean * momentum)
+                self.running_var.assign(self.running_var * (1 - momentum) + variance * momentum)
         else:
             y = (x - self.running_mean.reshape(shape.copy())) / (self.running_var + eps).sqrt().reshape(shape.copy())
         return y * self.scale.reshape(shape.copy()) + self.bias.reshape(shape^)
 
     def parameters(self) -> List[F32]:
         return [self.scale.copy(), self.bias.copy()]
+
+
+def dropout(x: F32, p: Float64, *, training: Bool, seed: UInt64) raises -> F32:
+    """Inverted dropout. Draw a seed once per training call and reuse it for replay."""
+    if not (p >= 0 and p < 1):
+        raise Error("dropout probability must be in [0, 1)")
+    if not training or p == 0:
+        return x.copy()
+    var mask = F32._raw(x.device(), x.shape())
+    var values = ptr(mask.node[].buf)
+    var threshold = UInt64(ceil(p * Float64(1 << 53)))
+    var scale = Float32(1 / (1 - p))
+
+    def body[w: Int, al: Int = 1](c: Coord) {var}:
+        comptime for lane in range(w):
+            var i = Int(c[0]) + lane
+            var keep = (RNG.at(seed, i) >> 11) >= threshold
+            values[unsafe_offset=i] = scale if keep else Float32(0)
+
+    x.node[].device.launch(x.numel(), body)
+    return x * mask
 
 
 def mse_loss[dt: DType](prediction: Tensor[dt], target: Tensor[dt]) raises -> Tensor[dt]:

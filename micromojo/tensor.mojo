@@ -45,6 +45,7 @@ comptime CAT = 109
 comptime GATHER = 110
 comptime SCATTER = 111
 comptime GROUPED = 112
+comptime BF16_MATMUL = 113
 
 
 @always_inline
@@ -863,9 +864,16 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
 
     # ------------------------------------------------------------ linear algebra
 
-    def matmul(self, other: Self, *, transpose_a: Bool = False, transpose_b: Bool = False) raises -> Self:
-        """`op(self) @ op(other)` for rank-2 or batched rank-3 operands."""
-        comptime assert Self.dtype == DType.float32, "matmul is FP32"
+    def matmul[compute: DType = .float32](
+        self, other: Self, *, transpose_a: Bool = False, transpose_b: Bool = False
+    ) raises -> Self:
+        """Rank-2 or batched rank-3 product. BF16 rounds both operands of
+        each forward and backward product, keeping sums and graph edges FP32.
+        """
+        comptime assert Self.dtype == .float32, "matmul needs FP32 graph tensors"
+        comptime assert compute in (DType.float32, DType.bfloat16)
+        if not (self.device() == other.device()):
+            raise Error("matmul needs matching devices")
         var a = self.shape()
         var b = other.shape()
         if len(a) != len(b) or len(a) < 2 or len(a) > 3:
@@ -880,8 +888,15 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         if r == 3:
             shape = [a[0], m, n]
         var res = Self._raw(self.device(), shape^)
-        _matmul(self, other, res, transpose_a, transpose_b, m, n, k)
-        return self._result(res^, MATMUL, [self.copy(), other.copy()], [Int(transpose_a), Int(transpose_b)])
+        comptime if compute == .bfloat16:
+            _bf16_matmul(
+                self.cast[.bfloat16](), other.cast[.bfloat16](), res,
+                transpose_a, transpose_b, m, n, k,
+            )
+        else:
+            _matmul(self, other, res, transpose_a, transpose_b, m, n, k)
+        comptime op = BF16_MATMUL if compute == .bfloat16 else MATMUL
+        return self._result(res^, op, [self.copy(), other.copy()], [Int(transpose_a), Int(transpose_b)])
 
     def _grouped_matmul(self, weights: Self, offsets: Tensor[.int32]) raises -> Self:
         """Packed rows times one matrix per range produced by ExpertRoutes."""
@@ -944,6 +959,39 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
                     update = Self(prior.copy())._map[ADD](update)
                 p.grad = update.node.copy()
             node[].grad = None
+
+
+def _bf16_matmul[dt: DType](
+    a: Tensor[.bfloat16], b: Tensor[.bfloat16], res: Tensor[dt],
+    ta: Bool, tb: Bool, m: Int, n: Int, k: Int,
+) raises:
+    """Portable reference path. Widen before multiplying to preserve the full product."""
+    comptime assert dt == .float32
+    var x = ptr(a.node[].buf)
+    var y = ptr(b.node[].buf)
+    var z = ptr(res.node[].buf)
+    var row_stride = 1 if ta else k
+    var col_stride = k if tb else 1
+    var step_a = m if ta else 1
+    var step_b = 1 if tb else n
+
+    def body[w: Int, al: Int = 1](c: Coord) {var}:
+        comptime for lane in range(w):
+            var i = Int(c[0]) + lane
+            var batch = i // (m * n)
+            var left = batch * m * k + (i // n % m) * row_stride
+            var right = batch * k * n + (i % n) * col_stride
+            var acc: Scalar[dt] = 0
+            for j in range(k):
+                var u = x[unsafe_offset=left + j * step_a]
+                var v = y[unsafe_offset=right + j * step_b]
+                acc += u.cast[dt]() * v.cast[dt]()
+            z[unsafe_offset=i] = acc
+
+    res.node[].device.launch(res.numel(), body, cost=k)
+    # Keep both cast buffers alive through enqueue on their allocating stream.
+    _ = a
+    _ = b
 
 
 def _matmul[dt: DType](a: Tensor[dt], b: Tensor[dt], res: Tensor[dt], ta: Bool, tb: Bool, m: Int, n: Int, k: Int) raises:
@@ -1051,10 +1099,11 @@ def _adjoint[dt: DType](
         return [g.permute(inverse).detach()]
     if op == EXPAND:
         return [g._sum_to(a.shape())]
-    if op == MATMUL:
-        comptime if dt == DType.float32:
-            comptime T = Tensor[DType.float32]
-            return _matmul_adjoint[dt](Bool(args[0]), Bool(args[1]), rebind[T](g), rebind[T](a), rebind[T](p[1]))
+    comptime if dt == .float32:
+        if op == MATMUL:
+            return _matmul_adjoint[.float32](Bool(args[0]), Bool(args[1]), g, a, p[1])
+        if op == BF16_MATMUL:
+            return _matmul_adjoint[.bfloat16](Bool(args[0]), Bool(args[1]), g, a, p[1])
     if op == IM2COL:
         var gx = Tensor[dt]._raw(a.device(), a.shape())
         _col2im(a.node[].device, gx.node[].buf, g.node[].buf, args)
@@ -1070,19 +1119,21 @@ def _folded_axes(full: List[Int], kept: List[Int]) -> List[Int]:
     return axes^
 
 
-def _matmul_adjoint[dt: DType](ta: Bool, tb: Bool, g: Tensor[DType.float32], a: Tensor[DType.float32], b: Tensor[DType.float32]) raises -> List[Optional[Tensor[dt]]]:
-    var ga: Tensor[DType.float32]
-    var gb: Tensor[DType.float32]
+def _matmul_adjoint[compute: DType, dt: DType](
+    ta: Bool, tb: Bool, g: Tensor[dt], a: Tensor[dt], b: Tensor[dt]
+) raises -> List[Optional[Tensor[dt]]]:
+    var ga: Tensor[dt]
+    var gb: Tensor[dt]
     if not ta and not tb:
-        ga = g.matmul(b, transpose_b=True)
-        gb = a.matmul(g, transpose_a=True)
+        ga = g.matmul[compute](b, transpose_b=True)
+        gb = a.matmul[compute](g, transpose_a=True)
     elif not ta:
-        ga = g.matmul(b)
-        gb = g.matmul(a, transpose_a=True)
+        ga = g.matmul[compute](b)
+        gb = g.matmul[compute](a, transpose_a=True)
     elif not tb:
-        ga = b.matmul(g, transpose_b=True)
-        gb = a.matmul(g)
+        ga = b.matmul[compute](g, transpose_b=True)
+        gb = a.matmul[compute](g)
     else:
-        ga = b.matmul(g, transpose_a=True, transpose_b=True)
-        gb = g.matmul(a, transpose_a=True, transpose_b=True)
-    return [Optional(rebind[Tensor[dt]](ga).copy()), Optional(rebind[Tensor[dt]](gb).copy())]
+        ga = b.matmul[compute](g, transpose_a=True, transpose_b=True)
+        gb = g.matmul[compute](a, transpose_a=True, transpose_b=True)
+    return [ga^, gb^]

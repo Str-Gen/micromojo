@@ -1,6 +1,6 @@
 """End-to-end MNIST: a linear classifier and a small CNN, on CPU or GPU.
 
-    pixi run mnist -- [linear|cnn] [cpu|gpu] [steps]
+    pixi run mnist -- [linear|cnn] [cpu|gpu] [steps] [max_norm]
 
 Reads the four IDX files from `$MNIST_DIR` (default ~/.cache/micromojo/mnist).
 """
@@ -9,7 +9,7 @@ from std.os import getenv
 from std.sys import argv
 from std.time import perf_counter_ns
 
-from micromojo import AdamW, Conv2d, Device, Linear, RNG, Tensor, cross_entropy, max_pool2d
+from micromojo import AdamW, Conv2d, Device, Linear, RNG, Tensor, clip_grad_norm, cross_entropy, max_pool2d
 
 comptime F32 = Tensor[DType.float32]
 
@@ -75,7 +75,9 @@ def batch(
     return (F32(x, [len(rows), 1, 28, 28], device), Tensor[DType.int32](y, [len(rows)], device))
 
 
-def train[M: Model](model: M, device: Device, steps: Int, dir: String) raises:
+def train[M: Model](
+    model: M, device: Device, steps: Int, dir: String, max_norm: Optional[Float32] = None
+) raises:
     var train_x = read_idx(dir + "/train-images-idx3-ubyte", 16)
     var train_y = read_idx(dir + "/train-labels-idx1-ubyte", 8)
     var test_x = read_idx(dir + "/t10k-images-idx3-ubyte", 16)
@@ -91,6 +93,8 @@ def train[M: Model](model: M, device: Device, steps: Int, dir: String) raises:
         var loss = cross_entropy(model(xy[0]), xy[1])
         opt.zero_grad()
         loss.backward()
+        if case .Some(limit) = max_norm:
+            _ = clip_grad_norm(opt.params, limit)
         opt.step()
         if step % 100 == 0 or step == steps - 1:
             print("step", step, "loss", loss.item())
@@ -115,10 +119,13 @@ def main() raises:
     var kind = String(args[1]) if len(args) > 1 else "linear"
     var device = Device.gpu() if len(args) > 2 and args[2] == "gpu" else Device()
     var steps = Int(args[3]) if len(args) > 3 else 300
+    var max_norm: Optional[Float32] = None
+    if len(args) > 4:
+        max_norm = Float32(Float64(args[4]))
     var dir = getenv("MNIST_DIR", getenv("HOME") + "/.cache/micromojo/mnist")
     var rng = RNG(0)
     print(kind, "on", device.name())
     if kind == "cnn":
-        train(CNN(device, rng), device, steps, dir)
+        train(CNN(device, rng), device, steps, dir, max_norm)
     else:
-        train(LinearModel(device, rng), device, steps, dir)
+        train(LinearModel(device, rng), device, steps, dir, max_norm)

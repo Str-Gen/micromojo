@@ -38,10 +38,13 @@ struct Residual(Model):
         self.bn2 = BatchNorm(3, device)
         self.head = Linear(3, 3, device, rng)
 
+    def block(self, x: F32, *, training: Bool = True, update_stats: Bool = True) raises -> F32:
+        var h = self.bn1(self.c1(x), training=training, update_stats=update_stats).relu()
+        h = self.bn2(self.c2(h), training=training, update_stats=update_stats)
+        return (h + x).relu()
+
     def __call__(self, x: F32) raises -> F32:
-        var h = self.bn1(self.c1(x)).relu()
-        h = (self.bn2(self.c2(h)) + x).relu()
-        return self.head(h.mean(-1).mean(-1))
+        return self.head(self.block(x).mean(-1).mean(-1))
 
     def parameters(self) -> List[F32]:
         var p = self.c1.parameters()

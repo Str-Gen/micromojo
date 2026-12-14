@@ -1,23 +1,31 @@
-"""Seeded host RNG for initialization and shuffling."""
+"""SplitMix64 for host draws and indexed device sampling."""
 
 from .device import Device
 from .tensor import Tensor
 
 
 struct RNG(Movable):
-    """SplitMix64. Draws on the host, so every device sees the same values."""
+    """Indexed and sequential draws from the same SplitMix64 sequence."""
+
+    comptime STEP = UInt64(0x9E3779B97F4A7C15)
 
     var state: UInt64
 
     def __init__(out self, seed: Int = 0):
         self.state = UInt64(seed)
 
-    def next(mut self) -> UInt64:
-        self.state += 0x9E3779B97F4A7C15
-        var z = self.state
+    @staticmethod
+    def at(seed: UInt64, index: Int) -> UInt64:
+        """Zero-based draw independent of lane width and launch order."""
+        var z = seed + (UInt64(index) + 1) * Self.STEP
         z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
         z = (z ^ (z >> 27)) * 0x94D049BB133111EB
         return z ^ (z >> 31)
+
+    def next(mut self) -> UInt64:
+        var value = Self.at(self.state, 0)
+        self.state += Self.STEP
+        return value
 
     def random(mut self) -> Float64:
         """Uniform on [0, 1)."""

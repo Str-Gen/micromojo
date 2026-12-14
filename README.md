@@ -112,6 +112,50 @@ not a convergence or scaling guarantee. Tune `max_lr` and regularization for the
 model and data. `pixi run --locked test-one-cycle` checks the schedule and actual
 GPU SGD/AdamW updates, including changing-beta bias correction and decoupled decay.
 
+### BF16 matrix operands
+
+For a `Linear` layer, use `layer[.bfloat16](x)` to round both inputs of
+each forward and backward matrix product to BF16. The default `layer(x)`
+keeps FP32 throughout. The portable CPU/GPU kernel loads BF16 buffers and
+widens before multiplying and accumulating in FP32. It uses no tensor-core
+instructions and makes no speedup claim.
+
+`Tensor.cast` produces an untracked value. Instead of casting trainable
+weights yourself, use `x.matmul[.bfloat16](weight, transpose_b=True)` to
+keep the FP32 parents in the graph. Bias, loss reductions, gradients, master
+weights and AdamW moments stay FP32. Run `pixi run --locked test-bf16`
+to compare one update with FP32 on CPU and any detected GPU.
+
+### Training state and replay
+
+To clip the global L2 norm, call `clip_grad_norm(opt.params, 1.0)` between
+`loss.backward()` and `opt.step()`. The returned scalar is the original norm
+on the same device. MNIST accepts an optional fourth argument for this limit.
+Without it training is unchanged.
+
+`examples/mnist_resume.mojo` saves one FP32 linear classifier between updates.
+Use `run.save(path)` and `run.load(path)` on a `LinearTraining` instance with
+the same cycle configuration. The versioned text file holds weight and bias,
+both AdamW moments, beta products, next update index and SplitMix64 state.
+Loading validates the configuration, shapes and dtypes before assigning
+existing buffers. The caller supplies batches. The test generates the next
+batch from the restored RNG and compares the fifth update exactly.
+Run `pixi run --locked test-resume`.
+
+For inverted dropout, draw `var seed = rng.next()` once per training call and use
+`dropout(x, 0.25, training=True, seed=seed)` from `micromojo.nn`. Reuse the
+seed for replay. Evaluation returns the input unchanged. BatchNorm evaluation
+uses `training=False`. Replay uses `training=True, update_stats=False` so batch
+statistics are recomputed without another running-average update.
+
+`pixi run --locked test-recompute` compares eager execution and local replay
+of the ramp residual block, with and without dropout. On a 2×3×32×32 input
+without dropout, replay reduced retained activation bytes from 909,456 to
+24,576. Peak live tensor storage on the RTX 5090 rose from 1,233,868 to
+1,307,600 bytes. This counts distinct live tensor buffers by address, excluding
+allocator reserves and runtime workspaces. Rebuilding the block while holding
+the incoming gradient increased the peak, so replay stays in the test.
+
 ## Check it end to end
 
 `examples/mnist.mojo` trains a linear classifier or a small CNN on MNIST on either device. It reads the four extracted IDX files from `MNIST_DIR` (default `~/.cache/micromojo/mnist`):
