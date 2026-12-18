@@ -3,7 +3,7 @@
 from std.atomic import Atomic, Ordering
 from std.math import ceil, sqrt
 from layout import Coord
-from .device import Device, ptr
+from .device import Device
 from .random import RNG
 from .tensor import SILU, Tensor
 
@@ -67,9 +67,8 @@ struct ExpertRoutes(Movable):
             raise Error("expert offsets must fit in Int32")
         var device = logits.device()
         var counts = I32.full(ids.shape(), 1, device).scatter_add(ids, experts)
-        var offsets = I32._raw(device, [experts + 1])
-        var cursor = ptr(counts.node[].buf)
-        var starts = ptr(offsets.node[].buf)
+        var offsets = I32.unsafe_empty(device, [experts + 1])
+        var cursor, starts = counts.unsafe_ptr(), offsets.unsafe_ptr()
 
         # Scan the small expert axis once. Reuse counts as write cursors.
         def prefix[w: Int, al: Int = 1](c: Coord) {var}:
@@ -83,11 +82,9 @@ struct ExpertRoutes(Movable):
             starts[unsafe_offset=experts] = total
 
         device.launch(1, prefix)
-        var tokens = I32._raw(device, [count])
-        var order = I32._raw(device, [count])
-        var expert = ptr(ids.node[].buf)
-        var token = ptr(tokens.node[].buf)
-        var index = ptr(order.node[].buf)
+        var tokens = I32.unsafe_empty(device, [count])
+        var order = I32.unsafe_empty(device, [count])
+        var expert, token, index = ids.unsafe_ptr(), tokens.unsafe_ptr(), order.unsafe_ptr()
 
         def pack[w: Int, al: Int = 1](c: Coord) {var}:
             comptime for l in range(w):
@@ -353,8 +350,8 @@ def dropout(x: F32, p: Float64, *, training: Bool, seed: UInt64) raises -> F32:
         raise Error("dropout probability must be in [0, 1)")
     if not training or p == 0:
         return x.copy()
-    var mask = F32._raw(x.device(), x.shape())
-    var values = ptr(mask.node[].buf)
+    var mask = F32.unsafe_empty(x.device(), x.shape())
+    var values = mask.unsafe_ptr()
     var threshold = UInt64(ceil(p * Float64(1 << 53)))
     var scale = Float32(1 / (1 - p))
 

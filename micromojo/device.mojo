@@ -34,16 +34,17 @@ def _gpu_supports[dt: DType]() -> Bool:
 
 @fieldwise_init
 struct _StreamState(Movable):
-    """Reusable FP32 buffers belonging to one stream."""
+    """Graph mode and reusable FP32 buffers belonging to one stream."""
 
     var buffers: List[ArcPointer[DeviceBuffer[.float32]]]
     var capacity: Int
     var remaining: Int
     var busy: Atomic[Int32]
+    var no_grad: Int
 
     def __init__(out self, budget: Int):
         var capacity = budget // size_of[Float32]()
-        self = Self([], capacity, capacity, busy=Atomic[Int32](0))
+        self = Self([], capacity, capacity, busy=Atomic[Int32](0), no_grad=0)
 
     def acquire(mut self, ctx: DeviceContext, n: Int) raises -> ArcPointer[DeviceBuffer[.float32]]:
         for buf in self.buffers:
@@ -58,6 +59,21 @@ struct _StreamState(Movable):
         self.remaining -= n
         self.buffers.append(buf.copy())
         return buf^
+
+
+@fieldwise_init
+struct _NoGrad(Movable):
+    var device: Device
+
+    def __enter__(self):
+        self.device._state[].no_grad += 1
+
+    def __exit__(self):
+        self.device._state[].no_grad -= 1
+
+    def __exit__(self, err: Error) -> Bool:
+        self.__exit__()
+        return False
 
 
 struct Device(Copyable, Equatable):
@@ -88,6 +104,10 @@ struct Device(Copyable, Equatable):
 
     def synchronize(self) raises:
         self.ctx[].synchronize()
+
+    def no_grad(self) -> _NoGrad:
+        """Suspend graph construction on this stream, including copies of the device."""
+        return _NoGrad(self.copy())
 
     def supports[dt: DType](self) -> Bool:
         """Check the device precision limit before requesting FP64 work."""

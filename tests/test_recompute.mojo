@@ -58,7 +58,7 @@ def run(device: Device, replay: Bool, repeats: Int, probability: Float64 = 0) ra
             # Seed just this block with the gradient from the head.
             var dy = h.grad()
             var block = model.block(x, update_stats=False)
-            (dropout(block, probability, training=True, seed=seed) * dy).sum().backward()
+            dropout(block, probability, training=True, seed=seed).backward(dy)
         opt.step()
         if i == repeats:
             result.append(loss.detach())

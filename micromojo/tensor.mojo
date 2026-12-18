@@ -1,17 +1,17 @@
 """Dense tensors with reverse-mode autograd.
 
 `Tensor[dtype]` is a handle to a shared graph node. Values are always
-contiguous; movement ops copy through strided or indexed offsets. Every kernel below is one
-closure that runs on CPU and GPU alike through `Device.launch`.
+contiguous. Movement operations copy through strided or indexed offsets.
 """
 
 from std.atomic import Atomic, Ordering
+from std.collections import Set
 from std.math import ceildiv, exp, expm1, log, log1p, sqrt, tanh
 from std.memory import ArcPointer
 from std.sys import size_of
 from max.gpu.host import DeviceBuffer
 from layout import Coord
-from .device import Device, Dims, MAX_RANK, dims, offset, ptr, strides_for
+from .device import Device, Dims, MAX_RANK, Ptr, dims, offset, ptr, strides_for
 from ._gemm import gemm, grouped_gemm
 
 # Pointwise opcodes.
@@ -35,20 +35,14 @@ comptime AFFINE_RELU = 17
 comptime ADD_RELU = 18
 comptime SILU = 19
 # Graph-only opcodes.
-comptime LEAF = 100
-comptime SUM = 101
-comptime MAX = 102
-comptime RESHAPE = 103
-comptime PERMUTE = 104
-comptime EXPAND = 105
-comptime MATMUL = 106
-comptime IM2COL = 107
-comptime NARROW = 108
-comptime CAT = 109
-comptime GATHER = 110
-comptime SCATTER = 111
-comptime GROUPED = 112
+comptime LEAF, SUM, MAX, MATMUL = 100, 101, 102, 106
+comptime RESHAPE, PERMUTE, EXPAND = 103, 104, 105
+comptime IM2COL, NARROW, CAT = 107, 108, 109
+comptime GATHER, SCATTER, GROUPED, CUSTOM = 110, 111, 112, 114
 comptime BF16_MATMUL = 113
+comptime VJP[dt: DType] = def(
+    Tensor[dt], Tensor[dt], List[Tensor[dt]]
+) thin raises -> List[Optional[Tensor[dt]]]
 
 
 @always_inline
@@ -103,6 +97,14 @@ def _apply[op: Int, dt: DType](a: Scalar[dt], b: Scalar[dt]) -> Scalar[dt]:
     else:
         comptime assert op == MAXIMUM
         return max(a, b)
+
+
+def _copy[dt: DType, src_dt: DType](device: Device, dst: Ptr[dt], src: Ptr[src_dt], n: Int) raises:
+    def copy[w: Int, al: Int = 1](c: Coord) {var}:
+        var i = Int(c[0])
+        dst.unsafe_offset(i).unsafe_store(src.unsafe_offset(i).unsafe_load[width=w]().cast[dt]())
+
+    device.launch[.float64 if dt == .float64 else src_dt, gpu_width=4](n, copy)
 
 
 def _size(shape: List[Int]) -> Int:
@@ -274,6 +276,7 @@ def _col2im[dt: DType](device: Device, res: DeviceBuffer[dt], cols: DeviceBuffer
 # ---------------------------------------------------------------- graph
 
 
+@fieldwise_init
 struct _Node[dt: DType](Movable):
     var buf: ArcPointer[DeviceBuffer[Self.dt]]
     var device: Device
@@ -281,6 +284,7 @@ struct _Node[dt: DType](Movable):
     var tracked: Bool
     var grad: Optional[ArcPointer[Self]]
     var op: Int
+    var vjp: Optional[VJP[Self.dt]]
     var parents: List[ArcPointer[Self]]
     var args: List[Int]
     var scale: Float64
@@ -288,36 +292,26 @@ struct _Node[dt: DType](Movable):
     var visited: Bool
 
     def __init__(out self, var buf: ArcPointer[DeviceBuffer[Self.dt]], device: Device, var shape: List[Int], tracked: Bool):
-        self.buf = buf^
-        self.device = device.copy()
-        self.shape = shape^
-        self.tracked = tracked
-        self.grad = None
-        self.op = LEAF
-        self.parents = []
-        self.args = []
-        self.scale = 0
-        self.indices = None
-        self.visited = False
+        self = Self(buf^, device.copy(), shape^, tracked, grad=None, op=LEAF, vjp=None,
+                    parents=[], args=[], scale=0, indices=None, visited=False)
 
 
-def _topo[dt: DType](node: ArcPointer[_Node[dt]], mut order: List[ArcPointer[_Node[dt]]]):
+def _topo[dt: DType](node: ArcPointer[_Node[dt]], mut order: List[ArcPointer[_Node[dt]]], mut held: Set[Int]):
+    held.add(Int(Pointer(to=node[].buf[])))
     if node[].visited or not node[].tracked:
         return
     node[].visited = True
     for parent in node[].parents:
-        _topo(parent, order)
+        _topo(parent, order, held)
     order.append(node.copy())
 
 
+@fieldwise_init
 struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
     """A dense tensor on a CPU or GPU `Device`. Copies share the node."""
 
     comptime S = Scalar[Self.dtype]
     var node: ArcPointer[_Node[Self.dtype]]
-
-    def __init__(out self, var node: ArcPointer[_Node[Self.dtype]]):
-        self.node = node^
 
     def __init__(
         out self, values: List[Self.S], var shape: List[Int], device: Device, *, requires_grad: Bool = False
@@ -338,21 +332,20 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         return _size(shape)
 
     @staticmethod
-    def _raw(device: Device, var shape: List[Int]) raises -> Self:
+    def unsafe_empty(device: Device, var shape: List[Int]) raises -> Self:
+        """Allocate uninitialized storage. Write every element before any read."""
         var n = Self._checked_size(shape)
         return Self(ArcPointer(_Node(device._storage[Self.dtype](n), device, shape^, False)))
 
     @staticmethod
     def full(var shape: List[Int], value: Float64, device: Device, *, requires_grad: Bool = False) raises -> Self:
-        var res = Self._raw(device, shape^)
-        var p = ptr(res.node[].buf)
-        var v = Scalar[DType.float64](value).cast[Self.dtype]()
+        var res = Self.unsafe_empty(device, shape^)
+        var p, v = res.unsafe_ptr(), value.cast[Self.dtype]()
 
         def body[w: Int, al: Int = 1](c: Coord) {var}:
-            comptime for l in range(w):
-                p[unsafe_offset=Int(c[0]) + l] = v
+            p.unsafe_offset(Int(c[0])).unsafe_store(SIMD[Self.dtype, w](v))
 
-        device.launch(res.numel(), body)
+        device.launch[Self.dtype, gpu_width=4](res.numel(), body)
         res.node[].tracked = requires_grad
         return res^
 
@@ -372,6 +365,10 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
 
     def requires_grad(self) -> Bool:
         return self.node[].tracked
+
+    def unsafe_ptr(self) -> Ptr[Self.dtype]:
+        """Borrow device data. Keep the tensor alive through kernel submission."""
+        return ptr(self.node[].buf)
 
     def values(self) raises -> List[Self.S]:
         return self.node[].device.download(self.node[].buf[], self.numel())
@@ -393,39 +390,36 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         ref n = self.node[]
         return Self(ArcPointer(_Node(n.buf.copy(), n.device, n.shape.copy(), False)))
 
+    def with_vjp(self, inputs: List[Self], backward: VJP[Self.dtype]) raises -> Self:
+        """Attach a custom reverse rule to these values. The new node shares storage."""
+        for x in inputs:
+            if x.node[].device != self.node[].device:
+                raise Error("custom op inputs must share the output device")
+        return self._result(self.detach(), CUSTOM, inputs, vjp=backward)
+
     def to(self, device: Device) raises -> Self:
         if device == self.node[].device:
             return self.copy()
-        var res = Self(self.values(), self.shape(), device)
-        res.node[].tracked = self.node[].tracked
-        return res^
+        return Self(self.values(), self.shape(), device, requires_grad=self.requires_grad())
 
     def cast[dt: DType](self) raises -> Tensor[dt]:
-        var res = Tensor[dt]._raw(self.device(), self.shape())
-        var po = ptr(res.node[].buf)
-        var pa = ptr(self.node[].buf)
-
-        def body[w: Int, al: Int = 1](c: Coord) {var}:
-            comptime for l in range(w):
-                po[unsafe_offset=Int(c[0]) + l] = pa[unsafe_offset=Int(c[0]) + l].cast[dt]()
-
-        self.node[].device.launch(self.numel(), body)
+        var res = Tensor[dt].unsafe_empty(self.device(), self.shape())
+        _copy(self.node[].device, res.unsafe_ptr(), self.unsafe_ptr(), self.numel())
         return res^
 
     def one_hot(self, classes: Int) raises -> Tensor[DType.float32]:
         """Integer class ids to a trailing one-hot axis."""
         var shape = self.shape()
         shape.append(classes)
-        var res = Tensor[DType.float32]._raw(self.device(), shape^)
-        var po = ptr(res.node[].buf)
-        var pl = ptr(self.node[].buf)
+        var res = Tensor[DType.float32].unsafe_empty(self.device(), shape^)
+        var po, pl = res.unsafe_ptr(), self.unsafe_ptr()
 
         def body[w: Int, al: Int = 1](c: Coord) {var}:
             comptime for l in range(w):
                 var i = Int(c[0]) + l
                 po[unsafe_offset=i] = Float32(1) if Int(pl[unsafe_offset=i // classes]) == i % classes else Float32(0)
 
-        self.node[].device.launch(res.numel(), body)
+        self.node[].device.launch[Self.dtype, gpu_width=4](res.numel(), body)
         return res^
 
     def grad(self) raises -> Self:
@@ -436,28 +430,32 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
     def zero_grad(self):
         self.node[].grad = None
 
+    def _check_match(self, other: Self) raises:
+        if self.node[].shape != other.node[].shape or self.node[].device != other.node[].device:
+            raise Error("tensors must have the same shape and device")
+
     def assign(self, value: Self) raises:
         """Overwrite this tensor's storage in place; every handle sees it."""
-        if value.node[].shape != self.node[].shape or not (value.device() == self.device()):
-            raise Error("assign needs the same shape and device")
-        self._move[True](value, _contiguous(self.node[].shape))
+        self._check_match(value)
+        self._move[True](value, strides_for(self.node[].shape))
 
     # ------------------------------------------------------------ graph plumbing
 
     def _result(
-        self, var res: Self, op: Int, parents: List[Self], var args: List[Int] = [], scale: Float64 = 0
+        self, var res: Self, op: Int, parents: List[Self], var args: List[Int] = [], scale: Float64 = 0,
+        *, vjp: Optional[VJP[Self.dtype]] = None, var indices: Optional[ArcPointer[_Node[.int32]]] = None,
     ) -> Self:
-        var tracked = False
-        for p in parents:
-            tracked = tracked or p.node[].tracked
-        if tracked:
-            ref n = res.node[]
-            n.tracked = True
+        ref n = res.node[]
+        if not n.device._state[].no_grad:
+            for p in parents:
+                n.tracked = n.tracked or p.requires_grad()
+        if n.tracked:
             n.op = op
+            n.vjp = vjp
+            n.indices = indices^
             n.args = args^
             n.scale = scale
-            for p in parents:
-                n.parents.append(p.node.copy())
+            n.parents = [p.node.copy() for p in parents]
         return res^
 
     def _map[op: Int](self, other: Self) raises -> Self:
@@ -465,7 +463,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
 
     def _unary[op: Int](self, s: Self.S = 0, t: Self.S = 0) raises -> Self:
         # Unary operations preserve the dense layout, including scalar tails.
-        var res = Self._raw(self.node[].device, self.shape())
+        var res = Self.unsafe_empty(self.node[].device, self.shape())
         self._unary_into[op](res, s, t)
         return res^
 
@@ -578,7 +576,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         ref b = other.node[]
         if not (a.device == b.device):
             raise Error("tensors are on different devices")
-        var res = Self._raw(a.device, _broadcast(a.shape, b.shape))
+        var res = Self.unsafe_empty(a.device, _broadcast(a.shape, b.shape))
         ref shape = res.node[].shape
         var po = ptr(res.node[].buf)
         var pa = ptr(a.buf)
@@ -629,7 +627,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         if n_red >= 4096:
             parts = max(1, min(n_red // 1024, (1 << 14) // max(n_out, 1)))
             parts = (n_red + (n_red + parts - 1) // parts - 1) // ((n_red + parts - 1) // parts)
-        var res = Self._raw(self.device(), [n_out, parts])
+        var res = Self.unsafe_empty(self.device(), [n_out, parts])
         # Singleton axes may be kept or reduced without changing the layout.
         if op == SUM and len(shape) >= 3 and n_out > 0 and out_shape[1] == n_out and shape[1] == n_out:
             _channel_sum(
@@ -726,7 +724,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         self.node[].device.launch(block.numel(), body)
 
     def _gather(self, var shape: List[Int], src: Dims, base: Int = 0) raises -> Self:
-        var res = Self._raw(self.device(), shape^)
+        var res = Self.unsafe_empty(self.device(), shape^)
         self._move[False](res, src, base)
         return res^
 
@@ -772,7 +770,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
             total += shape[a]
         shape[a] = total
         var strides = _contiguous(shape)
-        var res = Self._raw(first.device(), shape^)
+        var res = Self.unsafe_empty(first.device(), shape^)
         var base = 0
         for x in parts:
             res._move[True](x, strides, base)
@@ -798,8 +796,8 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         var shape = self.shape()
         var width = shape.pop()
         shape.append(2)
-        var ids = Tensor[.int32]._raw(self.device(), shape.copy())
-        var offsets = Tensor[.int32]._raw(self.device(), shape^)
+        var ids = Tensor[.int32].unsafe_empty(self.device(), shape.copy())
+        var offsets = Tensor[.int32].unsafe_empty(self.device(), shape^)
         var src = ptr(self.node[].buf)
         var local = ptr(ids.node[].buf)
         var flat = ptr(offsets.node[].buf)
@@ -862,7 +860,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
             extent = shape.pop(a)
             for d in reversed(indices.node[].shape):
                 shape.insert(a, d)
-            res = Self._raw(self.device(), shape^)
+            res = Self.unsafe_empty(self.device(), shape^)
 
         # Both directions traverse [outer, count, inner] and address [outer, extent, inner].
         var count = indices.numel()
@@ -886,10 +884,8 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
                 else:
                     dst[unsafe_offset=i] = src[unsafe_offset=j]
 
-        self.node[].device.launch(self.numel() if scatter else res.numel(), body)
-        if self.requires_grad():
-            res.node[].indices = indices.node.copy()
-        return self._result(res^, SCATTER if scatter else GATHER, [self.copy()], [a])
+        self.node[].device.launch[Self.dtype](self.numel() if scatter else res.numel(), body)
+        return self._result(res^, SCATTER if scatter else GATHER, [self.copy()], [a], indices=indices.node.copy())
 
     def permute(self, order: List[Int]) raises -> Self:
         var shape = List[Int]()
@@ -949,7 +945,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         var shape: List[Int] = [m, n]
         if r == 3:
             shape = [a[0], m, n]
-        var res = Self._raw(self.device(), shape^)
+        var res = Self.unsafe_empty(self.device(), shape^)
         comptime if compute == .bfloat16:
             _bf16_matmul(
                 self.cast[.bfloat16](), other.cast[.bfloat16](), res,
@@ -972,8 +968,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         if not (self.device() == weights.device() and self.device() == offsets.device()):
             raise Error("grouped matmul needs matching devices")
         var res = _grouped_product[False, False](self, weights, offsets)
-        res.node[].indices = offsets.node.copy()
-        return self._result(res^, GROUPED, [self.copy(), weights.copy()])
+        return self._result(res^, GROUPED, [self.copy(), weights.copy()], indices=offsets.node.copy())
 
     def __matmul__(self, other: Self) raises -> Self where Self.dtype == DType.float32:
         return self.matmul(other)
@@ -988,38 +983,59 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         var oh = (s[2] + 2 * padding - dilation * (kh - 1) - 1) // stride + 1
         var ow = (s[3] + 2 * padding - dilation * (kw - 1) - 1) // stride + 1
         var g: List[Int] = [s[0], s[1], s[2], s[3], kh, kw, stride, padding, dilation, oh, ow]
-        var res = Self._raw(self.device(), [s[0] * oh * ow, s[1] * kh * kw])
+        var res = Self.unsafe_empty(self.device(), [s[0] * oh * ow, s[1] * kh * kw])
         _im2col(self.node[].device, res.node[].buf[], self.node[].buf[], g)
         return self._result(res^, IM2COL, [self.copy()], g^)
 
     # ------------------------------------------------------------ autograd
 
     def backward(self) raises:
+        """Differentiate a scalar with unit incoming gradient."""
         if self.numel() != 1:
-            raise Error("backward needs a scalar")
-        var order = List[ArcPointer[_Node[Self.dtype]]]()
-        _topo(self.node, order)
-        for n in order:
-            n[].visited = False
+            raise Error("backward on a nonscalar needs an incoming gradient")
+        self.backward(Self.full(self.shape(), 1, self.device()))
+
+    def backward(self, gradient: Self) raises:
+        """Accumulate a vector–Jacobian product into the tracked leaves."""
+        self._check_match(gradient)
         if not self.node[].tracked:
             raise Error("backward on an untracked tensor")
-        self.node[].grad = Self.full(self.shape(), 1, self.device()).node.copy()
+        if self.node[].op == LEAF:
+            if case .Some(prior) = self.node[].grad:
+                self.node[].grad = Self(prior.copy())._map[ADD](gradient).node.copy()
+            else:
+                self.node[].grad = gradient._unary[AFFINE](1).node.copy()
+            return
+        var order = List[ArcPointer[_Node[Self.dtype]]]()
+        var held = Set[Int](Int(Pointer(to=gradient.node[].buf[])))
+        _topo(self.node, order, held)
+        for n in order:
+            n[].visited = False
+            if n[].op != LEAF:
+                n[].grad = None
+        self.node[].grad = gradient.detach().node.copy()
         for i in reversed(range(len(order))):
             ref node = order[i]
             if node[].op == LEAF or not node[].grad:
                 continue
             var g = Self(node[].grad.value().copy())
-            var parents = List[Self]()
-            for p in node[].parents:
-                parents.append(Self(p.copy()).detach())
-            var grads = _adjoint(Self(node.copy()), g, parents)
+            var parents = [Self(p.copy()).detach() if p[].tracked else Self(p.copy()) for p in node[].parents]
+            var backward_fn = node[].vjp.or_else(_adjoint[Self.dtype])
+            var grads = backward_fn(Self(node.copy()), g, parents)
+            if len(grads) != len(parents):
+                raise Error("a VJP needs one gradient entry per input")
             for j in range(len(parents)):
                 ref p = node[].parents[j][]
                 if not p.tracked or not grads[j]:
                     continue
                 var update = grads[j].value().copy()
+                if update.requires_grad() or update.node[].shape != p.shape or update.node[].device != p.device:
+                    raise Error("a VJP must return untracked gradients matching each input")
                 if case .Some(prior) = p.grad:
                     update = Self(prior.copy())._map[ADD](update)
+                elif p.op == LEAF and held.insert(Int(Pointer(to=update.node[].buf[]))):
+                    # Mutable leaf gradients must be separate from inputs, seeds and each other.
+                    update = update._unary[AFFINE](1)
                 p.grad = update.node.copy()
             node[].grad = None
 
@@ -1076,22 +1092,18 @@ def _matmul[dt: DType](a: Tensor[dt], b: Tensor[dt], res: Tensor[dt], ta: Bool, 
 
 def _grouped_product[ta: Bool, tb: Bool, dt: DType](
     a: Tensor[dt], b: Tensor[dt], offsets: Tensor[.int32]
-) raises -> Tensor[dt]:
-    comptime assert dt == .float32
-    comptime Buf = DeviceBuffer[.float32]
+) raises -> Tensor[dt] where dt == DType.float32:
     var groups = offsets.numel() - 1
-    var rows = a.node[].shape[0]
-    var width = a.node[].shape[1]
+    var rows, width = a.node[].shape[0], a.node[].shape[1]
     var n = b.node[].shape[1 if ta or tb else 2]
-    var res: Tensor[dt]
-    comptime if ta:
-        # Empty experts still receive an explicit zero weight gradient.
-        res = Tensor[dt].full([groups, width, n], 0, a.device())
-    else:
-        res = Tensor[dt]._raw(a.device(), [rows, n])
+    # Empty experts still receive an explicit zero weight gradient.
+    var res = Tensor[dt].full([groups, width, n], 0, a.device()) if ta else (
+        Tensor[dt].unsafe_empty(a.device(), [rows, n])
+    )
+    comptime Buf = DeviceBuffer[.float32]
     grouped_gemm[ta, tb](
-        a.node[].device, rebind[Buf](a.node[].buf[]), rebind[Buf](b.node[].buf[]), rebind[Buf](res.node[].buf[]), offsets.node[].buf[],
-        groups, rows, width, n,
+        a.node[].device, rebind[Buf](a.node[].buf[]), rebind[Buf](b.node[].buf[]), rebind[Buf](res.node[].buf[]),
+        offsets.node[].buf[], groups, rows, width, n,
     )
     return res^
 
@@ -1103,6 +1115,7 @@ def _adjoint[dt: DType](
     var op = res.node[].op
     ref args = res.node[].args
     ref a = p[0]
+    ref parents = res.node[].parents
     if op == ADD:
         return [g._sum_to(a.node[].shape), g._sum_to(p[1].node[].shape)]
     if op == ADD_RELU:
@@ -1144,7 +1157,10 @@ def _adjoint[dt: DType](
         var ids = Tensor[.int32](saved.copy())
         comptime if dt == .float32:
             if op == GROUPED:
-                return [_grouped_product[False, True](g, p[1], ids), _grouped_product[True, False](a, g, ids)]
+                return [
+                    _grouped_product[False, True](g, p[1], ids) if parents[0][].tracked else Optional[Tensor[dt]](),
+                    _grouped_product[True, False](a, g, ids) if parents[1][].tracked else Optional[Tensor[dt]](),
+                ]
         if op == GATHER:
             return [g.scatter_add(ids, a.node[].shape[args[0]], args[0])]
         return [g.gather(ids, args[0])]
@@ -1173,7 +1189,7 @@ def _adjoint[dt: DType](
         if op == BF16_MATMUL:
             return _matmul_adjoint[.bfloat16](Bool(args[0]), Bool(args[1]), g, a, p[1])
     if op == IM2COL:
-        var gx = Tensor[dt]._raw(a.device(), a.shape())
+        var gx = Tensor[dt].unsafe_empty(a.device(), a.shape())
         _col2im(a.node[].device, gx.node[].buf[], g.node[].buf[], args)
         return [gx^]
     raise Error("no adjoint for op")
