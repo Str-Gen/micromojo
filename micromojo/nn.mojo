@@ -5,8 +5,8 @@ from std.math import ceil, sqrt
 from layout import Coord
 from .device import Device
 from .random import RNG
-from .fusion import Dual, fused
-from .tensor import Tensor
+from .fusion import Binary, Dual, fused
+from .tensor import Tensor, _broadcast
 
 comptime F32 = Tensor[DType.float32]
 comptime _Bias = def(F32, F32) thin raises -> F32
@@ -374,20 +374,41 @@ def dropout(x: F32, p: Float64, *, training: Bool, seed: UInt64) raises -> F32:
     return x * mask
 
 
-def mse_loss[dt: DType](prediction: Tensor[dt], target: Tensor[dt]) raises -> Tensor[dt]:
-    return (prediction - target).square().mean()
+def _squared_error[dt: DType, w: Int](a: Dual[dt, w], b: Dual[dt, w]) -> Dual[dt, w]:
+    var diff = a - b
+    return diff * diff
 
 
-def l1_loss[dt: DType](prediction: Tensor[dt], target: Tensor[dt]) raises -> Tensor[dt]:
-    var error = prediction - target
-    return (error.relu() + (-error).relu()).mean()
+def _absolute_error[dt: DType, w: Int](a: Dual[dt, w], b: Dual[dt, w]) -> Dual[dt, w]:
+    return (a - b).relu() + (b - a).relu()
+
+
+def _bce[dt: DType, w: Int](x: Dual[dt, w], y: Dual[dt, w]) -> Dual[dt, w]:
+    # Keep both tails, even when softplus(x) would round to x.
+    return (1 - y) * x.softplus() + y * (-x).softplus()
+
+
+def _poisson[dt: DType, w: Int](x: Dual[dt, w], y: Dual[dt, w]) -> Dual[dt, w]:
+    """Poisson NLL up to the target-only log-factorial term."""
+    return x.exp() - y * x
+
+
+def _loss[f: Binary, dt: DType](prediction: Tensor[dt], target: Tensor[dt]) raises -> Tensor[dt]:
+    if prediction.node[].shape == target.node[].shape:
+        return fused[f, mean=True](prediction, target)
+    var shape = _broadcast(prediction.node[].shape, target.node[].shape)
+    var x = prediction.copy() if prediction.node[].shape == shape else prediction.expand(shape.copy())
+    var y = target.copy() if target.node[].shape == shape else target.expand(shape^)
+    return fused[f, mean=True](x, y)
+
+
+comptime mse_loss = _loss[_squared_error, ...]
+comptime l1_loss = _loss[_absolute_error, ...]
 
 
 def bce_with_logits[dt: DType](logits: Tensor[dt], target: Tensor[dt]) raises -> Tensor[dt]:
-    # Keep both tails, even when softplus(logits) would round to logits.
-    return ((1 - target) * softplus(logits) + target * softplus(-logits)).mean()
+    return _loss[_bce](logits, target)
 
 
 def poisson_nll[dt: DType](log_rate: Tensor[dt], target: Tensor[dt]) raises -> Tensor[dt]:
-    """Mean Poisson NLL up to the target-only log-factorial term."""
-    return (log_rate.exp() - target * log_rate).mean()
+    return _loss[_poisson](log_rate, target)

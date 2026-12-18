@@ -223,14 +223,47 @@ def losses(device: Device) raises:
     var target = F32([1, 0, 0], [3], device)
     check_function(x, mse_loss(x, target), [1.666667], [-1.333333, 0, 0.666667])
     check_function(x, l1_loss(x, target), [1], [-0.333333, 0, 0.333333])
-    check_function(x, poisson_nll(x, target), [1.695387], [-0.210707, 0.333333, 0.906094])
+    check_function(x, poisson_nll(log_rate=x, target=target), [1.695387], [-0.210707, 0.333333, 0.906094])
     var z = F32([-1000, -0.001, 0, 0.001, 1000], [5], device, requires_grad=True)
     var labels = F32([1, 0, 1, 1, 0], [5], device)
     check_function(z, bce_with_logits(z, labels), [400.41569], [-0.2, 0.09995, -0.1, -0.09995, 0.2])
     var high = F32.full([], 20, device, requires_grad=True)
-    var tail = bce_with_logits(high, F32.full([], 1, device))
+    var tail = bce_with_logits(logits=high, target=F32.full([], 1, device))
     tail.backward()
     assert_true(tail.item() > 2e-9 and high.grad().item() < -2e-9)
+    if device.supports[.float64]():
+        var tiny = Tensor[.float64].full([7], 1e-10, device, requires_grad=True)
+        var error = mse_loss(tiny, Tensor[.float64].full([], 0, device))
+        error.backward()
+        assert_true(abs(error.item() - 1e-20) < 1e-34)
+        assert_true(abs(tiny.grad().values()[6] - 2e-10 / 7) < 1e-24)
+
+    # Compare both partials and broadcast reduction with the uncombined expressions.
+    var rng = RNG(530)
+    for cols in [1, 3, 257]:
+        var a = rng.uniform([5, cols], -1, 1, device)
+        var b = rng.uniform([1, cols], 0, 1, device)
+        var seed = F32.full([], -2, device)
+        var difference = a - b
+        var expected = [
+            difference.square().mean(),
+            (difference.relu() + (-difference).relu()).mean(),
+            ((1 - b) * a.softplus() + b * (-a).softplus()).mean(),
+            (a.exp() - b * a).mean(),
+        ]
+        var actual = [mse_loss(a, b), l1_loss(a, b), bce_with_logits(a, b), poisson_nll(a, b)]
+        for i in range(len(expected)):
+            close(actual[i], expected[i].values())
+            a.zero_grad()
+            b.zero_grad()
+            expected[i].backward(seed)
+            var da = a.grad()
+            var db = b.grad()
+            a.zero_grad()
+            b.zero_grad()
+            actual[i].backward(seed)
+            close(a.grad(), da.values())
+            close(b.grad(), db.values())
 
 
 def expert_routes(device: Device) raises:
