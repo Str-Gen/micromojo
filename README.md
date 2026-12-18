@@ -63,8 +63,12 @@ to contiguous storage of rank at most six. Copies share the graph node.
 for a scalar or `y.backward(dy)` for a vector–Jacobian product with an
 incoming gradient of the same shape, dtype and device. Contributions from
 shared weights and repeated calls accumulate at leaves until `zero_grad()`.
+`x.is_leaf()` checks whether a tensor has no backward operation. Pair it
+with `x.requires_grad()` to identify a tracked leaf.
 Each leaf has its own mutable gradient, even if a reverse rule passes
 the same value to two parents or returns a view of the incoming gradient.
+For two GPU replicas, see the optional [gradient averaging example](benchmarks/data_parallel.md).
+
 Both `x.maximum(y)` and the `max` reduction split gradients equally among tied
 maxima. Comparisons `eq` and `gt` produce untracked masks.
 Finish backward before overwriting a value needed by a live graph.

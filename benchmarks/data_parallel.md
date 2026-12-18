@@ -1,0 +1,207 @@
+# Exchange and average FP32 gradients on two devices
+
+[GradientPair](../examples/gradient_pair.mojo) is an optional data-parallel
+training example. It uses two micromojo streams, typed MAX buffers and
+the Flywheel DeviceLink from mojopps. The micromojo package has no new
+dependency. The example uses its internal storage and stream APIs. Keep
+the example at the same revision as micromojo.
+
+## Contract
+
+Give the constructor two lists of distinct tracked leaves. The lists must
+have the same order and shapes. Create a separate Device and optimizer
+per replica. Initialize corresponding weights and optimizer states
+identically. The pair retains handles to these leaves. Rebuild it after
+replacing any of them. A minimal step with two local mean losses is
+
+```mojo
+from gradient_pair import GradientPair
+from micromojo import SGD
+
+# Once, before training
+var pair = GradientPair(left, right, method="auto")
+var first = SGD(left, lr=0.1)
+var second = SGD(right, lr=0.1)
+
+# Once per update, with both streams under exclusive control
+first.zero_grad()
+second.zero_grad()
+loss_left.backward()
+loss_right.backward()
+pair.average(samples_left, samples_right)
+first.step()
+second.step()
+```
+
+- Counts are positive denominators for the two local means. For the same
+  number of examples, use `pair.average()`. For masked data supply the
+  actual contributing counts. A shard with no contribution needs a
+  separate policy. Batch statistics, model buffers, random streams and
+  inputs remain the caller's responsibility.
+- The example validates every gradient before changing any of them. Each
+  replica computes the same weighted sum in the same operand order.
+  Weights are FP32 ratios with FP64 host intermediates. Expect rounding
+  differences compared with accumulating one batch in a different order.
+  Clip gradients **after** the exchange. Gradient handles observe the
+  in-place update. On a device failure discard both sets of gradients
+  and redo backward before stepping.
+- Keep graph recordings and all their inputs alive. Capture forward and
+  backward separately on each stream and call `average` after both replays.
+  Do not clear the gradient handles between graph replays. The graph
+  writes to its original addresses. Capture cannot encompass the host
+  coordination in `average`.
+- `method="peer"` requires mutual access. `"auto"` also permits bounded
+  pinned staging. `"staged"` forces it, including on two distinct streams
+  of one GPU. Calls complete on both streams. One host thread issues all
+  work. The reducer does not overlap communication with backward.
+- `bucket_bytes` defaults to 16 MiB per buffer. The plan splits large
+  parameters across buckets and optionally combines adjacent gradients.
+  Buckets containing a single parameter slice use that storage directly.
+  `pack=False` disables combining small parameters. Each replica holds one
+  receive buffer and at most one gather buffer. `device_bytes()` reports
+  requested scratch across both replicas, `staged_bytes()` counts retained
+  host storage, `transfer_bytes()` counts useful bytes in both directions
+  per reduction and `exchanges()` counts the synchronous exchanges.
+
+## Build and validate
+
+The tested Flywheel revision in mojopps was
+`dfb2d21b98f6e03573038ce3ac531d41ce790a30`. The scripts default to the
+adjacent project layout. Override `FLYWHEEL_SRC` with the directory
+containing `flywheel/link.mojo` in a checkout of this revision.
+
+```bash
+export FLYWHEEL_SRC="$PWD/../../mojo-packet-processing/mojopps/packages/flywheel/src"
+pixi run --locked test-gradient-pair 0 staged
+pixi run --locked test-gradient-package 0 staged
+# With two devices
+for method in auto peer staged
+do
+    pixi run --locked test-gradient-pair 1 "$method"
+done
+pixi run --locked test-gradient-package 1 peer
+pixi run --locked build-data-parallel
+```
+
+[Checks](../tests/test_gradient_pair.mojo) cover matching parameters,
+storage aliases, empty tensors, tiny and misaligned buckets, missing and
+replaced gradients, oversized counts, fixed-address graph replay and
+convergence. A 3 + 5 split matches an eight-example regression with
+SGD for 50 steps and AdamW for 120 steps within 2e-5 at each step.
+Replicas agreed exactly in both tests. Staging passed on an RTX 5090
+with two contexts. Peer, staged and automatic modes passed on two H200s.
+The isolated precompiled consumer passed on both hosts.
+
+## H200 measurements
+
+Cluster 201, two H200 SXM devices on NVLink, one Xeon Platinum 8480C
+host, driver 580.178.04, Linux x86-64, Mojo 1.3.0 and MAX 26.8.0.
+The benchmark binary was 4,232,176 bytes and took 20.86 s to build
+at -O3 with 2,932,456 KiB peak compiler RSS. Its peer graph run and
+ELF imports showed no suspect compute libraries under the mojopps
+loader and symbol audit. This check can miss hidden static code.
+
+### Message packing
+
+The transfer microbenchmark reuses resident gradients. The final
+check validates every element against the mean of the two seeds. Timings include
+two directions, stream drains, gradient validation and blending.
+Values are median µs per reduction ± sample SD across seven rotated
+blocks following four warm-up calls per variant. Throughput counts both
+directions once each.
+
+| Parameters × elements | Peer separate | Peer packed | Staged separate | Staged packed |
+|---|---:|---:|---:|---:|
+| 16 × 1,024 | 433.78 ± 1.33 | 173.53 ± 1.67 | 504.73 ± 2.31 | 180.05 ± 1.56 |
+| 128 × 1,024 | 3472.72 ± 3.86 | 1171.23 ± 26.49 | 4015.08 ± 4.74 | 1198.21 ± 3.56 |
+| 1 × 4,194,304 | 118.84 ± 0.37 | 118.85 ± 0.22 | 715.43 ± 0.98 | 723.77 ± 0.91 |
+| 16 × 262,144 | 536.01 ± 0.85 | 259.05 ± 5.30 | 1185.18 ± 1.51 | 859.12 ± 2.51 |
+| 128 × 32,768 | 3560.79 ± 26.48 | 1219.01 ± 7.29 | 4683.84 ± 6.39 | 1811.46 ± 8.93 |
+| 4 × 4,194,304 | 476.98 ± 0.75 | 473.57 ± 1.05 | 2847.21 ± 2.66 | 2894.35 ± 3.55 |
+| 17 × 1,048,577 | 943.26 ± 13.64 | 773.93 ± 3.18 | 3433.60 ± 2.66 | 3402.88 ± 4.19 |
+
+For a single 16 MiB gradient the two variants use identical paths.
+Effective peer reduction reached 282 GB/s, versus about 47 GB/s with
+staging. NVLink data counters advanced by the expected 7,180,648,448
+bytes per direction per device within 1 KiB in the peer run, and zero
+in the staged control. Packing amortizes transfer fences for small
+gradients but still issues local copies and kernels per slice.
+
+### Complete training steps
+
+Two dense width × width FP32 layers with bias and one ReLU reconstruct
+a resident seeded input with mean squared error. The batch divides in
+half exactly. Each timed step includes forward, loss, reverse pass, gradient
+exchange on the pair, SGD at 0.1 and completion. Replayed graphs record
+the forward and reverse passes once. Optimizer and exchange remain eager.
+Inputs, initialization and graph creation are outside the measured
+blocks. The controls rotate among one full batch, one half batch and
+two simultaneous half batches. Each receives four warm-up updates and
+seven measured blocks of the same length. Every paired run reduced loss.
+The largest final absolute weight discrepancy from the corresponding
+full batch was 3.80e-7 across 36 trials. Final weights matched exactly
+between replicas.
+
+Median µs per step ± sample SD, packed graph mode. Efficiencies use the
+peer run's matched controls. Strong efficiency is full time divided
+by twice paired time. Weak efficiency is half time divided by paired time.
+
+| Rows × width | Full | Half | Peer pair | Staged pair | Strong | Weak |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 × 129 | 51.12 ± 0.00 | 46.80 ± 0.00 | 111.38 ± 0.81 | 119.79 ± 0.83 | 22.9% | 42.0% |
+| 512 × 256 | 63.71 ± 0.03 | 54.64 ± 0.01 | 117.65 ± 1.38 | 139.89 ± 1.44 | 27.1% | 46.4% |
+| 4,096 × 512 | 342.90 ± 0.45 | 218.18 ± 0.66 | 291.48 ± 0.43 | 367.04 ± 0.80 | 58.8% | 74.9% |
+| 1,024 × 1,024 | 356.49 ± 0.22 | 212.91 ± 0.26 | 327.63 ± 0.60 | 638.11 ± 1.02 | 54.4% | 65.0% |
+| 8,192 × 1,024 | 2244.05 ± 2.73 | 1151.27 ± 1.42 | 1266.56 ± 6.99 | 1574.99 ± 1.46 | 88.6% | 90.9% |
+| 8,192 × 2,048 | 8501.13 ± 11.98 | 4296.12 ± 4.16 | 4593.71 ± 16.00 | 5832.42 ± 15.78 | 92.5% | 93.5% |
+
+With 8,192 × 2,048, eager full and peer times were 8513.94 ± 7.92
+and 4642.71 ± 13.68 µs. Disabling packing barely changed the replayed
+pair (4591.40 ± 16.23 µs). At 64 × 129 it went from 111.38 to
+169.22 ± 0.90 µs. Prefer one GPU for small batches. These measurements
+apply to a fixed dense FP32 problem, with no distributed data loader,
+random layers or batch normalization.
+
+### Reproduce
+
+```bash
+set -euo pipefail
+export FLYWHEEL_SRC="$PWD/../../mojo-packet-processing/mojopps/packages/flywheel/src"
+pixi run --locked build-data-parallel
+run_trial() {
+    taskset -c 56-71 build/data-parallel 1 "$@"
+}
+for policy in peer staged
+do
+    for shape in '16 1024 64' '128 1024 16' '1 4194304 30' '16 262144 30' \
+        '128 32768 12' '4 4194304 8' '17 1048577 6'
+    do
+        set -- $shape
+        run_trial "$policy" gradients "$1" "$2" "$3" 1
+    done
+    for shape in '64 129 100' '512 256 64' '4096 512 24' \
+        '1024 1024 16' '8192 1024 8' '8192 2048 4'
+    do
+        set -- $shape
+        for mode in eager graph
+        do
+            run_trial "$policy" "$mode" "$1" "$2" "$3" 1
+            if [[ $policy == peer ]]; then
+                run_trial "$policy" "$mode" "$1" "$2" "$3" 0
+            fi
+        done
+    done
+done
+```
+
+Adjust the process affinity to the allocation. Each CSV line starts
+with a record type followed by second ordinal, policy, mode, parameter
+count or global rows, width, repetitions and packing flag. Gradient
+mode always runs both packing choices. The remaining columns are
+
+- `time` gives variant, block and µs per step. Variants 0, 1 and 2 mean
+  full, half and pair. In gradient mode 0 and 1 mean separate and packed.
+- `buffers` gives label, peer flag, exchanges, useful payload, reserved
+  device scratch and pinned host bytes.
+- `loss` gives original, final full and final paired losses and maximum
+  absolute weight error.

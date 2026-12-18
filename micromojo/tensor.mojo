@@ -433,6 +433,10 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
     def requires_grad(self) -> Bool:
         return self.node[].tracked
 
+    def is_leaf(self) -> Bool:
+        """Whether this tensor has no backward operation, regardless of tracking."""
+        return self.node[].op == LEAF
+
     def unsafe_ptr(self) -> Ptr[Self.dtype]:
         """Borrow device data. Keep the tensor alive through kernel submission."""
         return ptr(self.node[].buf)
