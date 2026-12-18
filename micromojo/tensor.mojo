@@ -7,7 +7,7 @@ contiguous. Movement operations copy through strided or indexed offsets.
 from std.atomic import Atomic, Ordering
 from std.collections import Set
 from std.math import ceildiv, exp, expm1, log, log1p, sqrt, tanh
-from std.memory import ArcPointer
+from std.memory import ArcPointer, unsafe_memcpy
 from std.sys import size_of
 from max.gpu.host import DeviceBuffer
 from layout import Coord
@@ -112,10 +112,6 @@ def _size(shape: List[Int]) -> Int:
     for d in shape:
         n *= d
     return n
-
-
-def _contiguous(shape: List[Int]) -> Dims:
-    return strides_for(shape, shape)
 
 
 def _broadcast(a: List[Int], b: List[Int]) raises -> List[Int]:
@@ -642,7 +638,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
                 n_out, n_red // shape[0], n_red, parts,
             )
         else:
-            var st = _contiguous(shape)
+            var st = strides_for(shape)
             _reduce[op](
                 self.node[].device, res.node[].buf[], self.node[].buf[], n_out,
                 dims(out_shape), st, dims(red_shape), st, n_red, parts,
@@ -689,15 +685,10 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
     # ------------------------------------------------------------ movement
 
     def reshape(self, var shape: List[Int]) raises -> Self:
-        var known = 1
-        var infer = -1
-        for i in range(len(shape)):
-            if shape[i] == -1:
-                infer = i
-            else:
-                known *= shape[i]
-        if infer >= 0:
-            shape[infer] = self.numel() // max(known, 1)
+        if -1 in shape:
+            var infer = shape.index(-1)
+            shape[infer] = 1
+            shape[infer] = self.numel() // max(Self._checked_size(shape), 1)
         if Self._checked_size(shape) != self.numel():
             raise Error("reshape changes the element count")
         ref n = self.node[]
@@ -705,30 +696,65 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         return self._result(res^, RESHAPE, [self.copy()])
 
     def flatten(self, start: Int = 1) raises -> Self:
-        var shape = List[Int]()
-        for i in range(start):
-            shape.append(self.node[].shape[i])
-        shape.append(-1)
-        return self.reshape(shape^)
+        if start < 0 or start > self.ndim():
+            raise Error("flatten start outside shape")
+        return self.reshape(List(self.node[].shape[:start]) + [-1])
 
-    def _move[write: Bool](self, block: Self, strides: Dims, base: Int = 0) raises:
-        """Copy between a contiguous block and strided positions in self. Writes must be disjoint."""
-        var data = ptr(self.node[].buf)
-        var flat = ptr(block.node[].buf)
+    def _move[write: Bool](self, block: Self, strides: Dims, base: Int = 0, scale: Self.S = 1) raises:
+        """Gather with optional scaling, or scatter to disjoint positions in self."""
         var shape = dims(block.node[].shape)
-        var direct = strides == _contiguous(block.node[].shape)
+        var scalar, n = self.numel() == 1, block.numel()
+        if not n:
+            return
+        var data, flat = self.unsafe_ptr().unsafe_offset(base), block.unsafe_ptr()
+        var src, dst = (flat, data) if write else (data, flat)
+        if scale == 1 and strides == strides_for(block.node[].shape):
+            return _copy(self.node[].device, dst, src, n)
+
+        def transfer(i: Int, j: Int) {var}:
+            comptime if write:
+                data[unsafe_offset=j] = flat[unsafe_offset=i]
+            else:
+                flat[unsafe_offset=i] = data[unsafe_offset=j] * scale
+
+        if not self.node[].device.is_gpu and not scalar:
+            # Collapse the longest suffix whose addresses have constant
+            # spacing. Decode the preceding axes only once per CPU run.
+            var run, step = 1, 1
+            for axis in reversed(range(MAX_RANK)):
+                if shape[axis] == 1:
+                    continue
+                if run == 1:
+                    step = strides[axis]
+                if strides[axis] != step * run:
+                    break
+                run *= shape[axis]
+
+            def rows(first: Int, last: Int) {var}:
+                for row in range(first, last):
+                    var i = row * run
+                    var j = offset(i, shape, strides)
+                    if step == 1 and scale == 1:
+                        # SAFETY: nontrivial movements always have disjoint buffers.
+                        unsafe_memcpy(dest=dst.unsafe_offset(j if write else i), src=src.unsafe_offset(i if write else j), count=run)
+                    else:
+                        for k in range(run):
+                            transfer(i + k, j + k * step)
+
+            return self.node[].device._chunks(n // run, run + 8, rows)
 
         def body[w: Int, al: Int = 1](c: Coord) {var}:
+            var start = Int(c[0])
+            comptime if not write:
+                if scalar:
+                    flat.unsafe_offset(start).unsafe_store(SIMD[Self.dtype, w](data[] * scale))
+                    return
             comptime for l in range(w):
-                var i = Int(c[0]) + l
+                var i = start + l
                 # SAFETY: the caller bounds the strided region within self.
-                var j = base + (i if direct else offset(i, shape, strides))
-                comptime if write:
-                    data[unsafe_offset=j] = flat[unsafe_offset=i]
-                else:
-                    flat[unsafe_offset=i] = data[unsafe_offset=j]
+                transfer(i, offset(i, shape, strides))
 
-        self.node[].device.launch(block.numel(), body)
+        self.node[].device.launch[Self.dtype](n, body)
 
     def _gather(self, var shape: List[Int], src: Dims, base: Int = 0) raises -> Self:
         var res = Self.unsafe_empty(self.device(), shape^)
@@ -741,14 +767,16 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         var shape = self.shape()
         if start < 0 or length < 0 or start > shape[a] - length:
             raise Error("slice out of range")
-        var strides = _contiguous(shape)
+        var strides = strides_for(shape)
         var base = start * strides[MAX_RANK - self.ndim() + a]
         shape[a] = length
         return self._result(self._gather(shape^, strides, base), NARROW, [self.copy()], [base])
 
     def select(self, axis: Int, index: Int) raises -> Self:
         """Take one position and remove its axis."""
-        return self._reduced(self.narrow(axis, index, 1), self._axes(axis), False)
+        var shape = self.shape()
+        _ = shape.pop(_axis(axis, self.ndim()))
+        return self.narrow(axis, index, 1).reshape(shape^)
 
     def split(self, size: Int, axis: Int = 0) raises -> List[Self]:
         """Split into blocks of at most size elements along axis."""
@@ -776,7 +804,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
                 raise Error("cat axis too large")
             total += shape[a]
         shape[a] = total
-        var strides = _contiguous(shape)
+        var strides = strides_for(shape)
         var res = Self.unsafe_empty(first.device(), shape^)
         var base = 0
         for x in parts:
@@ -805,20 +833,15 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         shape.append(2)
         var ids = Tensor[.int32].unsafe_empty(self.device(), shape.copy())
         var offsets = Tensor[.int32].unsafe_empty(self.device(), shape^)
-        var src = ptr(self.node[].buf)
-        var local = ptr(ids.node[].buf)
-        var flat = ptr(offsets.node[].buf)
+        var src, local, flat = self.unsafe_ptr(), ids.unsafe_ptr(), offsets.unsafe_ptr()
 
         def body[w: Int, al: Int = 1](c: Coord) {var}:
             comptime for l in range(w):
                 var row = Int(c[0]) + l
                 var base = row * width
                 # SAFETY: each row has at least two columns and owns two output slots.
-                var first = 0
-                var second = 1
-                if src[unsafe_offset=base + 1] > src[unsafe_offset=base]:
-                    first = 1
-                    second = 0
+                var first = Int(src[unsafe_offset=base + 1] > src[unsafe_offset=base])
+                var second = 1 - first
                 # Strict comparisons keep earlier IDs ahead of equal scores.
                 for j in range(2, width):
                     var score = src[unsafe_offset=base + j]
@@ -832,7 +855,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
                 flat[unsafe_offset=2 * row] = Int32(base + first)
                 flat[unsafe_offset=2 * row + 1] = Int32(base + second)
 
-        self.node[].device.launch(self.numel() // width, body, cost=width)
+        self.node[].device.launch[Self.dtype](self.numel() // width, body, cost=width)
         # Gather saves the flat indices for scatter-add in backward.
         return ids^, self.reshape([-1]).gather(offsets)
 
@@ -871,9 +894,8 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
 
         # Both directions traverse [outer, count, inner] and address [outer, extent, inner].
         var count = indices.numel()
-        var ids = ptr(indices.node[].buf)
-        var src = ptr(self.node[].buf)
-        var dst = ptr(res.node[].buf)
+        var ids = indices.unsafe_ptr()
+        var src, dst = self.unsafe_ptr(), res.unsafe_ptr()
 
         def body[w: Int, al: Int = 1](c: Coord) {var}:
             comptime for l in range(w):
@@ -895,25 +917,28 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         return self._result(res^, SCATTER if scatter else GATHER, [self.copy()], [a], indices=indices.node.copy())
 
     def permute(self, order: List[Int]) raises -> Self:
+        if len(order) != self.ndim():
+            raise Error("permute needs one entry per axis")
         var shape = List[Int]()
-        var base = _contiguous(self.node[].shape)
-        var src = Dims(0)
-        var off = MAX_RANK - self.ndim()
+        var base, src = strides_for(self.node[].shape), Dims(0)
+        var off, seen = MAX_RANK - self.ndim(), 0
         for i in range(len(order)):
             var a = _axis(order[i], self.ndim())
+            if seen & (1 << a):
+                raise Error("duplicate axis in permutation")
+            seen |= 1 << a
             shape.append(self.node[].shape[a])
             src[off + i] = base[off + a]
         return self._result(self._gather(shape^, src), PERMUTE, [self.copy()], order.copy())
 
     def transpose(self, a: Int = -2, b: Int = -1) raises -> Self:
-        var order = [i for i in range(self.ndim())]
-        var x = _axis(a, self.ndim())
-        var y = _axis(b, self.ndim())
-        order[x] = y
-        order[y] = x
+        var order = List[Int](range(self.ndim()))
+        order.swap_elements(_axis(a, self.ndim()), _axis(b, self.ndim()))
         return self.permute(order)
 
     def expand(self, var shape: List[Int]) raises -> Self:
+        if _broadcast(self.node[].shape, shape) != shape:
+            raise Error("cannot expand to requested shape")
         var src = strides_for(self.node[].shape, shape)
         return self._result(self._gather(shape^, src), EXPAND, [self.copy()])
 
@@ -921,12 +946,10 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         """Sum broadcast axes away so the result has `shape` (untracked)."""
         if self.node[].shape == shape:
             return self.copy()
-        var axes = List[Int]()
-        var lead = self.ndim() - len(shape)
-        for i in range(self.ndim()):
-            if i < lead or shape[i - lead] == 1:
-                axes.append(i)
-        return self._fold[SUM](axes).detach().reshape(shape.copy())
+        if self.numel() == 0:
+            return Self.full(shape.copy(), 0, self.device())
+        var axes = _folded_axes(self.node[].shape, shape)
+        return self._fold[SUM](axes).reshape(shape.copy()) if axes else self.reshape(shape.copy())
 
     # ------------------------------------------------------------ linear algebra
 
@@ -1173,7 +1196,7 @@ def _adjoint[dt: DType](
         return [g.gather(ids, args[0])]
     if op == NARROW:
         var gx = Tensor[dt].full(a.shape(), 0, a.device())
-        gx._move[True](g, _contiguous(a.node[].shape), args[0])
+        gx._move[True](g, strides_for(a.node[].shape), args[0])
         return [gx^]
     if op == CAT:
         var grads = List[Optional[Tensor[dt]]]()
@@ -1187,7 +1210,7 @@ def _adjoint[dt: DType](
         var inverse = List[Int](length=len(args), fill=0)
         for i in range(len(args)):
             inverse[args[i] + len(args) if args[i] < 0 else args[i]] = i
-        return [g.permute(inverse).detach()]
+        return [g.permute(inverse)]
     if op == EXPAND:
         return [g._sum_to(a.node[].shape)]
     comptime if dt == .float32:
@@ -1203,11 +1226,8 @@ def _adjoint[dt: DType](
 
 
 def _folded_axes(full: List[Int], kept: List[Int]) -> List[Int]:
-    var axes = List[Int]()
-    for i in range(len(full)):
-        if kept[i] == 1 and full[i] != 1:
-            axes.append(i)
-    return axes^
+    var lead = len(full) - len(kept)
+    return [i for i in range(len(full)) if full[i] != 1 and (i < lead or kept[i - lead] == 1)]
 
 
 def _matmul_adjoint[compute: DType, dt: DType](

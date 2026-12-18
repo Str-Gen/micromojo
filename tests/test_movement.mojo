@@ -31,6 +31,23 @@ def check_top_two(device: Device) raises:
 
 
 def check(device: Device) raises:
+    for width in [1, 7, 8, 11, 32, 63]:
+        var data = [Float32(i) for i in range(2 * 3 * 5 * width)]
+        var a = F32(data, [2, 3, 5, width], device, requires_grad=True)
+        var b = a.permute([0, 2, 1, -1])
+        var order = [Float32(((batch * 3 + j) * 5 + i) * width + k)
+                     for batch in range(2) for i in range(5) for j in range(3) for k in range(width)]
+        expect(b, order)
+        b.backward(b.detach())
+        expect(a.grad(), data)
+        expect(F32.cat(a.split(2, 2), 2), data)
+        expect(F32.full([], 7, device).expand([2, width]), List[Float32](length=2 * width, fill=7))
+        with assert_raises():
+            _ = a.permute([0, 2, 1, -3])
+        with assert_raises():
+            _ = a.permute([0, 1])
+        with assert_raises():
+            _ = a.expand([1, 3, 5, width])
     check_top_two(device)
     var x = F32([Float32(i) for i in range(12)], [2, 3, 2], device, requires_grad=True)
     var y = x.select(-2, 1)
