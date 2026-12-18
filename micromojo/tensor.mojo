@@ -31,11 +31,9 @@ comptime _Pair[dt: DType] = def[w: SIMDLength](SIMD[dt, w], SIMD[dt, w]) thin ->
 
 # Graph-only opcodes.
 comptime LEAF, SUM, MAX, NORM = 100, 101, 102, 106
-comptime MATMUL = 115
 comptime RESHAPE, PERMUTE, EXPAND = 103, 104, 105
 comptime IM2COL, NARROW, CAT = 107, 108, 109
 comptime GATHER, SCATTER, GROUPED, CUSTOM = 110, 111, 112, 114
-comptime BF16_MATMUL = 113
 comptime VJP[dt: DType] = def(
     Tensor[dt], Tensor[dt], List[Tensor[dt]]
 ) thin raises -> List[Optional[Tensor[dt]]]
@@ -1026,37 +1024,62 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
     # ------------------------------------------------------------ linear algebra
 
     def matmul[compute: DType = .float32](
-        self, other: Self, *, transpose_a: Bool = False, transpose_b: Bool = False
+        self, other: Self, *, transpose_a: Bool = False, transpose_b: Bool = False, bias: Optional[Self] = None,
     ) raises -> Self where Self.dtype == DType.float32:
-        """Rank-2 or batched rank-3 product. BF16 rounds both operands of
-        each forward and backward product, keeping sums and graph edges FP32.
+        """Multiply vectors or matrices, broadcasting any leading batch axes.
+        BF16 rounds both operands, keeping sums, optional column bias and graph edges FP32.
         """
         comptime assert compute in (DType.float32, DType.bfloat16)
         if not (self.device() == other.device()):
             raise Error("matmul needs matching devices")
         ref a = self.node[].shape
         ref b = other.node[].shape
-        if len(a) != len(b) or len(a) < 2 or len(a) > 3:
-            raise Error("matmul needs two rank-2 or rank-3 operands")
-        var r = len(a)
-        var m = a[r - 1] if transpose_a else a[r - 2]
-        var k = a[r - 2] if transpose_a else a[r - 1]
-        var n = b[r - 2] if transpose_b else b[r - 1]
-        if (b[r - 1] if transpose_b else b[r - 2]) != k or (r == 3 and a[0] != b[0]):
+        if not a or not b or (len(a) == 1 and transpose_a) or (len(b) == 1 and transpose_b):
+            raise Error("matmul needs vectors or matrices. Only matrices can be transposed")
+        if len(a) == 1 or len(b) == 1:
+            var x = self.reshape([1, a[0]]) if len(a) == 1 else self.copy()
+            var w = other.reshape([b[0], 1]) if len(b) == 1 else other.copy()
+            var y = x.matmul[compute](w, transpose_a=transpose_a, transpose_b=transpose_b, bias=bias)
+            var shape = y.shape()
+            if len(a) == 1:
+                _ = shape.pop(len(shape) - 2)
+            if len(b) == 1:
+                _ = shape.pop()
+            return y.reshape(shape^)
+        if len(b) == 2 and len(a) > 2 and not transpose_a:
+            # One view and one product for all leading axes. Share the weight.
+            var prefix = self.shape()
+            var width = prefix.pop()
+            var rows = self.reshape([_size(prefix), width])
+            var y = rows.matmul[compute](other, transpose_b=transpose_b, bias=bias)
+            prefix.append(y.node[].shape[1])
+            return y.reshape(prefix^)
+        var r, s = len(a) - 2, len(b) - 2
+        var m, k = (a[r + 1], a[r]) if transpose_a else (a[r], a[r + 1])
+        var n = b[s] if transpose_b else b[s + 1]
+        if (b[s + 1] if transpose_b else b[s]) != k:
             raise Error("matmul shapes do not match")
-        var shape: List[Int] = [m, n]
-        if r == 3:
-            shape = [a[0], m, n]
-        var res = Self.unsafe_empty(self.device(), shape^)
-        comptime if compute == .bfloat16:
-            _bf16_matmul(
-                self.cast[.bfloat16](), other.cast[.bfloat16](), res,
-                transpose_a, transpose_b, m, n, k,
-            )
-        else:
-            _matmul(self, other, res, transpose_a, transpose_b, m, n, k)
-        comptime op = BF16_MATMUL if compute == .bfloat16 else MATMUL
-        return self._result(res^, op, [self.copy(), other.copy()], [Int(transpose_a), Int(transpose_b)])
+        if a[:r] != b[:s]:
+            var batch = _broadcast(List(a[:r]), List(b[:s]))
+            var x = self.expand(batch + List(a[r:])) if a[:r] != batch[:] else self.copy()
+            var w = other.expand(batch + List(b[s:])) if b[:s] != batch[:] else other.copy()
+            return x.matmul[compute](w, transpose_a=transpose_a, transpose_b=transpose_b, bias=bias)
+        var inputs: List[Self] = [self.copy(), other.copy()]
+        if case .Some(extra) = bias:
+            if extra.ndim() != 1 or extra.numel() != n or extra.device() != self.device():
+                raise Error("matmul bias must match output columns and device")
+            inputs.append(extra.copy())
+        var shape = self.shape()
+        shape[r], shape[r + 1] = m, n
+        var res = Self.unsafe_empty(self.device(), shape^) if k else Self.full(shape^, 0, self.device())
+        comptime F32 = Tensor[DType.float32]
+        var combined = k and res.numel() and _matmul[compute](
+            rebind[List[F32]](inputs), rebind[F32](res), transpose_a, transpose_b, m, n, k,
+        )
+        if bias and not combined:
+            res = res._map[ADD](inputs[2])
+        return self._result(res^, CUSTOM, inputs,
+                            [Int(transpose_a), Int(transpose_b)], vjp=_matmul_adjoint[compute, Self.dtype])
 
     def _grouped_matmul(
         self, weights: Self, offsets: Tensor[.int32]
@@ -1145,54 +1168,28 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
             node[].grad = None
 
 
-def _bf16_matmul[dt: DType](
-    a: Tensor[.bfloat16], b: Tensor[.bfloat16], res: Tensor[dt],
-    ta: Bool, tb: Bool, m: Int, n: Int, k: Int,
-) raises:
-    """Portable reference path. Widen before multiplying to preserve the full product."""
-    comptime assert dt == .float32
-    var x = ptr(a.node[].buf)
-    var y = ptr(b.node[].buf)
-    var z = ptr(res.node[].buf)
-    var row_stride = 1 if ta else k
-    var col_stride = k if tb else 1
-    var step_a = m if ta else 1
-    var step_b = 1 if tb else n
-
-    def body[w: Int, al: Int = 1](c: Coord) {var}:
-        comptime for lane in range(w):
-            var i = Int(c[0]) + lane
-            var batch = i // (m * n)
-            var left = batch * m * k + (i // n % m) * row_stride
-            var right = batch * k * n + (i % n) * col_stride
-            var acc: Scalar[dt] = 0
-            for j in range(k):
-                var u = x[unsafe_offset=left + j * step_a]
-                var v = y[unsafe_offset=right + j * step_b]
-                acc += u.cast[dt]() * v.cast[dt]()
-            z[unsafe_offset=i] = acc
-
-    res.node[].device.launch(res.numel(), body, cost=k)
-    # Keep both cast buffers alive through enqueue on their allocating stream.
-    _ = a
-    _ = b
-
-
-def _matmul[dt: DType](a: Tensor[dt], b: Tensor[dt], res: Tensor[dt], ta: Bool, tb: Bool, m: Int, n: Int, k: Int) raises:
-    comptime F32 = DeviceBuffer[DType.float32]
-    var batches = a.node[].shape[0] if a.ndim() == 3 else 1
+def _matmul[compute: DType](
+    inputs: List[Tensor[.float32]], res: Tensor[.float32], ta: Bool, tb: Bool, m: Int, n: Int, k: Int,
+) raises -> Bool:
+    ref a = inputs[0]
+    var batches = res.numel() // (m * n)
     ref d = a.node[].device
-    ref x = rebind[F32](a.node[].buf[])
-    ref y = rebind[F32](b.node[].buf[])
-    ref z = rebind[F32](res.node[].buf[])
-    if ta and tb:
-        _ = gemm[True, True](d, x, y, z, m, n, k, batches)
-    elif ta:
-        _ = gemm[True, False](d, x, y, z, m, n, k, batches)
-    elif tb:
-        _ = gemm[False, True](d, x, y, z, m, n, k, batches)
-    else:
-        _ = gemm[False, False](d, x, y, z, m, n, k, batches)
+    ref x = a.node[].buf[]
+    ref y = inputs[1].node[].buf[]
+    ref z = res.node[].buf[]
+    var bias = inputs[2].node[].buf.copy() if len(inputs) == 3 else Optional[ArcPointer[DeviceBuffer[.float32]]]()
+    comptime for i in range(4):
+        comptime left, right = (i & 2) != 0, (i & 1) != 0
+        if ta == left and tb == right:
+            comptime if compute == .bfloat16:
+                # Preserve input rounding when native execution is unavailable.
+                var rounded: List[Tensor[.float32]] = [a._unary[ROUND_BF16](), inputs[1]._unary[ROUND_BF16]()]
+                return _matmul[.float32](rounded, res, ta, tb, m, n, k)
+            if m == 1 and right and (d.is_gpu or simd_width_of[DType.float32]() >= 8 or n * k < 16384):
+                _row_fold[MUL](d, z, y, x, n * batches, k, 1, n)
+            else:
+                return gemm[left, right](d, x, y, z, m, n, k, batches, bias)
+    return False
 
 
 def _grouped_product[ta: Bool, tb: Bool, dt: DType](
@@ -1291,11 +1288,6 @@ def _adjoint[dt: DType](
         return [g.permute(inverse)]
     if op == EXPAND:
         return [g._sum_to(a.node[].shape)]
-    comptime if dt == .float32:
-        if op == MATMUL:
-            return _matmul_adjoint[.float32](Bool(args[0]), Bool(args[1]), g, a, p[1])
-        if op == BF16_MATMUL:
-            return _matmul_adjoint[.bfloat16](Bool(args[0]), Bool(args[1]), g, a, p[1])
     if op == IM2COL:
         var gx = Tensor[dt].unsafe_empty(a.device(), a.shape())
         _col2im(a.node[].device, gx.node[].buf[], g.node[].buf[], args)
@@ -1309,20 +1301,17 @@ def _folded_axes(full: List[Int], kept: List[Int]) -> List[Int]:
 
 
 def _matmul_adjoint[compute: DType, dt: DType](
-    ta: Bool, tb: Bool, g: Tensor[dt], a: Tensor[dt], b: Tensor[dt]
+    res: Tensor[dt], g: Tensor[dt], inputs: List[Tensor[dt]]
 ) raises -> List[Optional[Tensor[dt]]] where dt == DType.float32:
-    var ga: Tensor[dt]
-    var gb: Tensor[dt]
-    if not ta and not tb:
-        ga = g.matmul[compute](b, transpose_b=True)
-        gb = a.matmul[compute](g, transpose_a=True)
-    elif not ta:
-        ga = g.matmul[compute](b)
-        gb = g.matmul[compute](a, transpose_a=True)
-    elif not tb:
-        ga = b.matmul[compute](g, transpose_b=True)
-        gb = a.matmul[compute](g)
-    else:
-        ga = b.matmul[compute](g, transpose_a=True, transpose_b=True)
-        gb = g.matmul[compute](a, transpose_a=True, transpose_b=True)
-    return [ga^, gb^]
+    ref a = inputs[0]
+    ref b = inputs[1]
+    ref node = res.node[]
+    var ta, tb = Bool(node.args[0]), Bool(node.args[1])
+    var grads = List[Optional[Tensor[dt]]](length=len(inputs), fill=None)
+    if node.parents[0][].tracked:
+        grads[0] = b.matmul[compute](g, transpose_a=tb, transpose_b=True) if ta else g.matmul[compute](b, transpose_b=not tb)
+    if node.parents[1][].tracked:
+        grads[1] = g.matmul[compute](a, transpose_a=True, transpose_b=ta) if tb else a.matmul[compute](g, transpose_a=not ta)
+    if len(inputs) == 3 and node.parents[2][].tracked:
+        grads[2] = g._sum_to(inputs[2].node[].shape)
+    return grads^

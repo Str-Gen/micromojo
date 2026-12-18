@@ -1,6 +1,6 @@
 from std.sys import has_accelerator
 from std.testing import assert_equal, assert_true, assert_raises
-from micromojo import BatchNorm, Conv2d, Device, LayerNorm, RMSNorm, RNG, Tensor
+from micromojo import BatchNorm, Conv2d, Device, LayerNorm, Linear, RMSNorm, RNG, Tensor
 from micromojo.nn import (
     ExpertRoutes, batch_norm, bce_with_logits, dropout, elu, gelu, l1_loss, l2_norm, layer_norm, leaky_relu,
     log_softmax, mish, mse_loss, poisson_nll, prelu, scaled_dot_product_attention,
@@ -301,7 +301,68 @@ def check_dropout(device: Device) raises:
         _ = dropout(x, 1, training=True, seed=19)
 
 
+def projection(device: Device) raises:
+    var rng = RNG(912)
+    var layer = Linear(7, 5, device, rng)
+    var x = rng.uniform([2, 1, 3, 7], -1, 1, device)
+    var y = layer(x)
+    assert_equal(y.shape(), [2, 1, 3, 5])
+    var g = rng.uniform(y.shape(), -1, 1, device, requires_grad=False)
+    y.backward(g)
+    var a = x.detach().reshape([6, 7])
+    var b = g.reshape([6, 5])
+    close(y, (a @ layer.weight.transpose() + layer.bias).values())
+    close(x.grad(), (b @ layer.weight).values())
+    close(layer.weight.grad(), (b.transpose() @ a).values())
+    close(layer.bias.grad(), b.sum(0).values())
+    for p in layer.parameters():
+        p.zero_grad()
+    var empty = F32.full([2, 0, 7], 1, device)
+    layer(empty).backward(F32.full([2, 0, 5], 1, device))
+    for p in layer.parameters():
+        assert_equal(p.grad().values(), List[Float32](length=p.numel(), fill=0))
+
+    # Each vector in a batch multiplies its own matrix. Exercise scalar tails.
+    for k in [1, 3, 5, 65, 255, 1024]:
+        var q = rng.uniform([3, 1, k], -0.5, 0.5, device)
+        var w = rng.uniform([3, 17, k], -0.5, 0.5, device)
+        var scores = q.matmul(w, transpose_b=True)
+        close(scores, (q * w).sum(-1).values())
+        var one = q.select(0, 0).select(0, 0).matmul(w.select(0, 0), transpose_b=True)
+        assert_equal(one.shape(), [17])
+        close(one, scores.select(0, 0).values())
+
+    var u = rng.uniform([5], -1, 1, device)
+    var dot = u @ u
+    assert_equal(dot.shape(), List[Int]())
+    close(dot, u.square().sum().values())
+    dot.backward()
+    close(u.grad(), (u * 2).values())
+    var matrices = rng.uniform([2, 1, 3, 1, 4, 5], -1, 1, device)
+    var expected = (matrices * u).sum(-1)
+    var right = matrices @ u
+    var left = u.matmul(matrices, transpose_b=True)
+    for z in [right^, left^]:
+        assert_equal(z.shape(), expected.shape())
+        close(z, expected.values())
+    with assert_raises():
+        _ = matrices @ F32.full([4, 2, 5, 6], 1, device)
+    with assert_raises():
+        _ = u.matmul(u, transpose_a=True)
+    with assert_raises():
+        _ = u @ dot
+
+    var a0 = F32.full([2, 0, 3, 0], 1, device, requires_grad=True)
+    var b0 = F32.full([1, 0, 5], 1, device, requires_grad=True)
+    var z0 = a0 @ b0
+    assert_equal(z0.shape(), [2, 0, 3, 5])
+    z0.backward(F32.full(z0.shape(), 1, device))
+    assert_equal(a0.grad().shape(), a0.shape())
+    assert_equal(b0.grad().shape(), b0.shape())
+
+
 def check(device: Device) raises:
+    projection(device)
     maximum(device)
     pointwise(device)
     pointwise_conv(device)

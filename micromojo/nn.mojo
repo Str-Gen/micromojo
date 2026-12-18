@@ -8,6 +8,7 @@ from .random import RNG
 from .tensor import SILU, Tensor
 
 comptime F32 = Tensor[DType.float32]
+comptime _Bias = def(F32, F32) thin raises -> F32
 
 
 struct Linear(Copyable):
@@ -22,7 +23,10 @@ struct Linear(Copyable):
         self.bias = rng.uniform([out_features], -bound, bound, device)
 
     def __call__[compute: DType = .float32](self, x: F32) raises -> F32:
-        return x.matmul[compute](self.weight, transpose_b=True) + self.bias
+        return x.matmul[compute](self.weight, transpose_b=True, bias=self.bias.copy())
+
+    def __call__[compute: DType = .float32, *, combine: _Bias](self, x: F32) raises -> F32:
+        return combine(x.matmul[compute](self.weight, transpose_b=True), self.bias)
 
     def parameters(self) -> List[F32]:
         return [self.weight.copy(), self.bias.copy()]
