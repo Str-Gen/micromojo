@@ -30,7 +30,34 @@ def check_top_two(device: Device) raises:
         _ = F32.full([2, 1], 0, device).top_two()
 
 
+def check_patches(device: Device) raises:
+    # A host scatter gives an independent oracle for the device gather VJP.
+    var data = [Float32(i + 1) for i in range(2 * 3 * 5 * 7)]
+    var x = F32(data.copy(), [2, 3, 5, 7], device, requires_grad=True)
+    var patches = x.im2col((2, 3), stride=2, padding=2, dilation=2)
+    assert_equal(patches.shape(), [32, 18])
+    var expected = List[Float32]()
+    var seed = [Float32(i % 23 - 11) for i in range(patches.numel())]
+    var dx = List[Float32](length=len(data), fill=0)
+    for batch in range(2):
+        for top in range(-2, 6, 2):
+            for left in range(-2, 6, 2):
+                for channel in range(3):
+                    for y in range(top, top + 4, 2):
+                        for z in range(left, left + 6, 2):
+                            if 0 <= y < 5 and 0 <= z < 7:
+                                var i = ((batch * 3 + channel) * 5 + y) * 7 + z
+                                dx[i] += seed[len(expected)]
+                                expected.append(data[i])
+                            else:
+                                expected.append(0)
+    expect(patches, expected)
+    patches.backward(F32(seed, patches.shape(), device))
+    expect(x.grad(), dx)
+
+
 def check(device: Device) raises:
+    check_patches(device)
     for width in [1, 7, 8, 11, 32, 63]:
         var data = [Float32(i) for i in range(2 * 3 * 5 * width)]
         var a = F32(data, [2, 3, 5, width], device, requires_grad=True)

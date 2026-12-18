@@ -9,6 +9,7 @@ from std.collections import Set
 from std.math import ceildiv, exp, expm1, log, log1p, sqrt, tanh
 from std.memory import ArcPointer, unsafe_memcpy
 from std.sys import simd_width_of, size_of
+from std.sys.info import is_gpu
 from max.gpu.host import DeviceBuffer
 from max.gpu import WARP_SIZE
 from max.gpu.primitives import block, warp
@@ -274,50 +275,57 @@ def _reduce[op: Int, dt: DType](
     device.launch[dt](n_out * parts, body, chunk)
 
 
+@always_inline
+def _split_index(i: Int, width: Int) -> Tuple[Int, Int]:
+    """Keep nonnegative coordinates in 32 bits when both fit."""
+    var row = Int(UInt32(i) // UInt32(width)) if max(i, width) <= Int(UInt32.MAX) else i // width
+    return row, i - row * width
+
+
 def _im2col[dt: DType](device: Device, res: DeviceBuffer[dt], x: DeviceBuffer[dt], g: List[Int]) raises:
-    """`[N, C, H, W]` to `[N*OH*OW, C*KH*KW]` patches; res-of-image reads are 0."""
-    var po = ptr(res)
-    var px = ptr(x)
-    var C = g[1]; var H = g[2]; var W = g[3]; var KH = g[4]; var KW = g[5]
-    var S = g[6]; var P = g[7]; var D = g[8]; var OH = g[9]; var OW = g[10]
+    """Map `[N,C,H,W]` to `[N*OH*OW,C*KH*KW]` patches with zero padding."""
+    var po, px = ptr(res), ptr(x)
+    var C, H, W, KH, KW = g[1], g[2], g[3], g[4], g[5]
+    var S, P, D, OH, OW = g[6], g[7], g[8], g[9], g[10]
 
-    def body[w: Int, al: Int = 1](c: Coord) {var}:
-        var i0 = Int(c[0])
+    # A worker owns all channels of one patch on CPU, a kernel row on GPU.
+    var n = g[0] * OH * OW * (C * KH if device.is_gpu else 1)
+
+    def patch[w: Int, al: Int = 1](p: Coord) {var}:
+        var rows, channels = 1 if is_gpu() else KH, 1 if is_gpu() else C
         comptime for l in range(w):
-            var i = i0 + l
-            var col = i % (C * KH * KW)
-            var row = i // (C * KH * KW)
-            var ow = row % OW
-            var oh = (row // OW) % OH
-            var b = row // (OW * OH)
-            var kw = col % KW
-            var kh = (col // KW) % KH
-            var ch = col // (KW * KH)
-            var ih = oh * S - P + kh * D
-            var iw = ow * S - P + kw * D
-            var inside = ih >= 0 and ih < H and iw >= 0 and iw < W
-            po[unsafe_offset=i] = (
-                px[unsafe_offset=((b * C + ch) * H + ih) * W + iw] if inside else Scalar[dt](0)
-            )
+            var index = Int(p[0]) + l
+            var row, part = _split_index(index, C * KH) if is_gpu() else (index, 0)
+            var batch, pos = _split_index(row, OH * OW)
+            var oh, ow = _split_index(pos, OW)
+            var ch, kh = _split_index(part, KH) if is_gpu() else (0, 0)
+            var out = index * channels * rows * KW
+            for c in range(channels):
+                for i in range(rows):
+                    var ih = oh * S - P + (kh + i) * D
+                    var start = ((batch * C + ch + c) * H + ih) * W
+                    for j in range(KW):
+                        var iw = ow * S - P + j * D
+                        var inside = 0 <= ih < H and 0 <= iw < W
+                        po[unsafe_offset=out + j] = px[unsafe_offset=start + iw] if inside else Scalar[dt](0)
+                    out += KW
 
-    device.launch(g[0] * OH * OW * C * KH * KW, body)
+    device.launch[dt](n, patch, C * KH * KW * 4)
 
 
 def _col2im[dt: DType](device: Device, res: DeviceBuffer[dt], cols: DeviceBuffer[dt], g: List[Int]) raises:
     """Adjoint of `_im2col`: each input pixel gathers its patch entries in order."""
-    var po = ptr(res)
-    var pc = ptr(cols)
-    var C = g[1]; var H = g[2]; var W = g[3]; var KH = g[4]; var KW = g[5]
-    var S = g[6]; var P = g[7]; var D = g[8]; var OH = g[9]; var OW = g[10]
+    var po, pc = ptr(res), ptr(cols)
+    var C, H, W, KH, KW = g[1], g[2], g[3], g[4], g[5]
+    var S, P, D, OH, OW = g[6], g[7], g[8], g[9], g[10]
 
     def body[w: Int, al: Int = 1](c: Coord) {var}:
         var i0 = Int(c[0])
         comptime for l in range(w):
             var i = i0 + l
-            var iw = i % W
-            var ih = (i // W) % H
-            var ch = (i // (W * H)) % C
-            var b = i // (W * H * C)
+            var plane, pos = _split_index(i, H * W)
+            var b, ch = _split_index(plane, C)
+            var ih, iw = _split_index(pos, W)
             var acc = Scalar[dt](0)
             for kh in range(KH):
                 var y = ih + P - kh * D
@@ -331,7 +339,7 @@ def _col2im[dt: DType](device: Device, res: DeviceBuffer[dt], cols: DeviceBuffer
                     acc += pc[unsafe_offset=row * (C * KH * KW) + (ch * KH + kh) * KW + kw]
             po[unsafe_offset=i] = acc
 
-    device.launch(g[0] * C * H * W, body, KH * KW)
+    device.launch[dt](g[0] * C * H * W, body, KH * KW)
 
 
 # ---------------------------------------------------------------- graph
@@ -1072,10 +1080,13 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         ref s = self.node[].shape
         if len(s) != 4:
             raise Error("im2col needs NCHW input")
-        var kh = kernel[0]
-        var kw = kernel[1]
+        var kh, kw = kernel
+        if min(kh, kw, stride, dilation) < 1 or padding < 0:
+            raise Error("invalid patch size, stride, dilation or padding")
         var oh = (s[2] + 2 * padding - dilation * (kh - 1) - 1) // stride + 1
         var ow = (s[3] + 2 * padding - dilation * (kw - 1) - 1) // stride + 1
+        if oh < 1 or ow < 1:
+            raise Error("patch does not fit the padded input")
         var g: List[Int] = [s[0], s[1], s[2], s[3], kh, kw, stride, padding, dilation, oh, ow]
         var res = Self.unsafe_empty(self.device(), [s[0] * oh * ow, s[1] * kh * kw])
         _im2col(self.node[].device, res.node[].buf[], self.node[].buf[], g)
