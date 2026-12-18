@@ -334,6 +334,36 @@ def check_dropout(device: Device) raises:
         _ = dropout(x, 1, training=True, seed=19)
 
 
+def inference(device: Device) raises:
+    var rng = RNG(157)
+    var x = rng.uniform([2, 5, 8], -0.5, 0.5, device)
+    var ids = Tensor[.int32]([1, 0], [2], device)
+    var stream = device.copy()
+
+    def forward() raises {imm} -> F32:
+        var q = layer_norm(x.gather(ids))
+        return scaled_dot_product_attention(q, q, q, causal=True)
+
+    var training = forward()
+    assert_true(training.requires_grad())
+    with device.no_grad():
+        with stream.no_grad():
+            var gathered = x.gather(ids)
+            assert_true(not gathered.requires_grad() and not gathered.node[].indices)
+        var y = forward()
+        assert_true(not y.requires_grad() and len(y.node[].parents) == 0)
+        assert_equal(y.values(), training.values())
+        assert_true(x.requires_grad())
+        with assert_raises():
+            y.sum().backward()
+    with assert_raises():
+        with stream.no_grad():
+            raise Error("intentional error inside no_grad")
+    assert_true(forward().requires_grad())
+    training.sum().backward()
+    assert_equal(x.grad().shape(), x.shape())
+
+
 def projection(device: Device) raises:
     var rng = RNG(912)
     var layer = Linear(7, 5, device, rng)
@@ -395,6 +425,7 @@ def projection(device: Device) raises:
 
 
 def check(device: Device) raises:
+    inference(device)
     projection(device)
     maximum(device)
     pointwise(device)

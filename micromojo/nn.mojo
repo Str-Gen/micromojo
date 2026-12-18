@@ -3,6 +3,7 @@
 from std.atomic import Atomic, Ordering
 from std.math import ceil, sqrt
 from layout import Coord
+from ._attention import online
 from ._rows import L2, LAYER, LOG_PROBS, PROBS, RMS, nll, normalize
 from .device import Device
 from .random import RNG
@@ -186,18 +187,44 @@ comptime softmax = _probabilities[PROBS, ...]
 
 
 def scaled_dot_product_attention(
-    q: F32, k: F32, v: F32, *, mask: Optional[F32] = None
+    q: F32, k: F32, v: F32, *, mask: Optional[F32] = None,
+    causal: Bool = False, window: Int = 0, heads: Int = 1,
 ) raises -> F32:
     """Attend from Q[B,T,D] to K[B,S,D] and V[B,S,Vd], returning [B,T,Vd].
 
-    Fold heads into B. Add the optional mask to QKᵀ / √D before softmax.
-    The mask must broadcast to [B,T,S], e.g. [1,T,T] for causal attention.
+    Set heads=H for Q[B,T,H*D] and K,V[B,S,G*D] with G dividing H.
+    Adjacent query heads share each KV head. For a single head, dense
+    attention also supports a different value width.
+    Causal queries align to the final T keys. A positive
+    window limits each query to that many keys including its current key.
+    An explicit additive mask must broadcast to [B,T,S] and uses dense ops.
     """
-    var shape = q.shape()
-    if len(shape) != 3 or shape[2] <= 0:
-        raise Error("attention needs rank-3 queries with positive head width")
+    ref shape = q.node[].shape
+    if len(shape) != 3 or shape[2] <= 0 or heads < 1 or shape[2] % heads:
+        raise Error("attention needs rank-3 queries with a positive width per head")
     if not (q.device() == k.device() and q.device() == v.device()):
         raise Error("attention inputs must share a device")
+    var d = shape[2] // heads
+    ref ks = k.node[].shape
+    ref vs = v.node[].shape
+    if len(ks) != 3 or len(vs) != 3 or ks[0] != shape[0] or vs[0] != shape[0] or (
+        ks[1] == 0 or ks[1] != vs[1] or not ks[2] or ks[2] % d or shape[2] % ks[2]
+    ):
+        raise Error("attention needs compatible Q[B,T,D], K[B,S,D] and V[B,S,Vd]")
+    if window < 0 or (window and not causal) or (causal and (mask or shape[1] > ks[1])):
+        raise Error("causal attention needs T <= S and no explicit mask. Windows require causal attention")
+    if not mask and vs[2] == ks[2] and d <= 128:
+        # Full tiles at D=64 share 8 keys per 8-lane group across 4 queries.
+        var t, s = shape[1], ks[1]
+        if d == 64 and not causal and t % 64 == s % 128 == 0 and min(t, s) >= (512 if q.node[].device.is_gpu else 1024):
+            return online[64, 4](q, k, v, causal, window, heads)
+        comptime for i in range(3):
+            comptime width = 32 << i
+            if d == width:
+                return online[width](q, k, v, causal, window, heads)
+        return online[0](q, k, v, causal, window, heads)
+    if causal or heads > 1:
+        raise Error("causal or grouped attention needs equal head widths up to 128 and no explicit mask")
     var scale = 1 / sqrt(Float64(shape[2]))
     var scores = q.matmul(k, transpose_b=True) * scale
     if case .Some(bias) = mask:
@@ -205,7 +232,7 @@ def scaled_dot_product_attention(
         if masked.shape() != scores.shape():
             raise Error("attention mask cannot expand the scores")
         scores = masked^
-    return log_softmax(scores).exp() @ v
+    return softmax(scores) @ v
 
 
 def cross_entropy[dt: DType](logits: F32, labels: Tensor[dt]) raises -> F32:

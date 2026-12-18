@@ -1,0 +1,139 @@
+"""Check online attention against the original dense equation, including VJPs."""
+
+from std.math import sqrt
+from std.sys import has_accelerator
+from std.testing import assert_equal, assert_raises
+from micromojo import Device, RNG, Tensor
+from micromojo.nn import log_softmax, scaled_dot_product_attention
+
+comptime F = Tensor[.float32]
+
+
+def close(a: F, b: F) raises:
+    assert_equal(a.shape(), b.shape())
+    var x = a.values()
+    var y = b.values()
+    for i in range(len(x)):
+        if not (abs(x[i] - y[i]) <= 2e-5 + 2e-4 * abs(y[i])):
+            raise Error(String(t"element {i}: {x[i]} vs {y[i]}"))
+
+
+def single_key(device: Device) raises:
+    # One key means unit probability even when the score is in the millions.
+    # Its softmax derivative is zero. Any score drift shows up directly in dV.
+    for width in [7, 32, 64, 96, 128]:
+        var rng = RNG(3167)
+        var shape: List[Int] = [32, 1, width]
+        var q = rng.uniform(shape.copy(), -3000, 3000, device)
+        var k = rng.uniform(shape.copy(), -3000, 3000, device)
+        var v = rng.uniform(shape.copy(), -1, 1, device)
+        var seed = rng.uniform(shape.copy(), -1, 1, device, requires_grad=False)
+        var y = scaled_dot_product_attention(q, k, v)
+        close(y, v)
+        y.backward(seed)
+        var zero = F.full(shape^, 0, device)
+        close(q.grad(), zero)
+        close(k.grad(), zero)
+        close(v.grad(), seed)
+
+
+def compare(device: Device, t: Int, s: Int, d: Int, causal: Bool, window: Int = 0, only: Int = -1, heads: Int = 1, kv: Int = 1) raises:
+    var rng = RNG(27)
+    var q = rng.uniform([2, t, heads * d], -2, 2, device, requires_grad=only in (-1, 0))
+    var k = rng.uniform([2, s, kv * d], -2, 2, device, requires_grad=only in (-1, 1))
+    var v = rng.uniform([2, s, kv * d], -1, 1, device, requires_grad=only in (-1, 2))
+    var g = rng.uniform(q.shape(), -1, 1, device, requires_grad=False)
+    var actual = scaled_dot_product_attention(q, k, v, causal=causal, window=window, heads=heads)
+    assert_equal(len(actual.node[].parents), 4)
+    assert_equal(actual.node[].parents[3][].shape, [2 * t * heads, 3])
+    var output = scaled_dot_product_attention(q.detach(), k.detach(), v.detach(), causal=causal, window=window, heads=heads)
+    assert_equal(len(output.node[].parents), 0)
+    close(actual, output)
+    # Dense oracle materializes each head independently and explicitly
+    # repeats the shared keys and values before the two matrix products.
+    def split(x: F, count: Int) raises {imm} -> F:
+        var n = x.shape()[1]
+        var y = x.reshape([2, n, count, 1, d]).expand([2, n, count, heads // count, d])
+        return y.reshape([2, n, heads, d]).permute([0, 2, 1, 3]).reshape([-1, n, d])
+
+    var scores = split(q, heads).matmul(split(k, kv), transpose_b=True) / sqrt(Float64(d))
+    if causal:
+        var mask = List[Float32]()
+        for i in range(t):
+            for j in range(s):
+                var distance = s - t + i - j
+                var keep = distance >= 0 and (window == 0 or distance < window)
+                mask.append(Float32(0) if keep else Float32(-1e9))
+        scores = scores + F(mask, [1, t, s], device)
+    var context = log_softmax(scores).exp() @ split(v, kv)
+    var expected = context.reshape([2, heads, t, d]).permute([0, 2, 1, 3]).reshape(q.shape())
+    close(actual, expected)
+    expected.backward(g)
+    var inputs = [q.copy(), k.copy(), v.copy()]
+    var gradients = [x.grad() if x.requires_grad() else x.copy() for x in inputs]
+    for x in inputs:
+        x.zero_grad()
+    for step in range(1, 3):
+        actual.backward(g)
+        for i in range(3):
+            if inputs[i].requires_grad():
+                close(inputs[i].grad() / Float64(step), gradients[i])
+            else:
+                with assert_raises():
+                    _ = inputs[i].grad()
+
+
+def check(device: Device) raises:
+    single_key(device)
+    compare(device, 1, 1, 4, False)
+    compare(device, 5, 7, 9, False)
+    compare(device, 17, 17, 32, True)
+    compare(device, 63, 65, 33, True, 7)
+    compare(device, 64, 64, 64, False)
+    # Packed queries, shared heads and partial last tiles.
+    compare(device, 576 if device.is_gpu else 1024, 1024, 64, False, heads=2)
+    compare(device, 512, 576, 64, False, heads=2)
+    compare(device, 513, 512, 64, False)
+    compare(device, 65, 65, 64, True, 1)
+    compare(device, 7, 11, 97, True, 20)
+    compare(device, 3, 5, 128, True)
+    compare(device, 1, 41, 64, True, 5)
+    compare(device, 131, 145, 64, True, 129)
+    compare(device, 69, 77, 127, False)
+    compare(device, 11, 13, 9, False, heads=3, kv=3)
+    compare(device, 17, 47, 32, True, heads=6, kv=2)
+    compare(device, 1, 41, 64, True, 5, heads=4)
+    compare(device, 65, 73, 128, True, 70, heads=4, kv=2)
+    for only in range(3):
+        compare(device, 5, 11, 7, True, 2, only=only, heads=4)
+        compare(device, 69, 73, 128, True, only=only)
+        if device.is_gpu:
+            compare(device, 512, 512, 64, False, only=only)
+    var q = F.full([1, 2, 4], 1024, device)
+    var v = F([1, 2, 3, 4, 5, 6, 7, 8], q.shape(), device, requires_grad=True)
+    var y = scaled_dot_product_attention(q, q, v, causal=True)
+    close(y, F([1, 2, 3, 4, 3, 4, 5, 6], q.shape(), device))
+    y.sum().backward()
+    close(v.grad(), F([1.5, 1.5, 1.5, 1.5, 0.5, 0.5, 0.5, 0.5], q.shape(), device))
+    with assert_raises():
+        _ = scaled_dot_product_attention(q, q, q, window=1)
+    with assert_raises():
+        _ = scaled_dot_product_attention(q, q, q, causal=True, window=-1)
+    with assert_raises():
+        _ = scaled_dot_product_attention(q, q, q, causal=True, mask=q.copy())
+    with assert_raises():
+        _ = scaled_dot_product_attention(q, q, v.reshape([1, 1, 8]))
+    for heads in [0, -1, 3]:
+        with assert_raises():
+            _ = scaled_dot_product_attention(q, q, v, heads=heads)
+    with assert_raises():
+        _ = scaled_dot_product_attention(q, q, v, mask=q.copy(), heads=2)
+    with assert_raises():
+        _ = scaled_dot_product_attention(q, q.narrow(2, 0, 3), v, heads=2)
+    print("attention PASS", device.name())
+
+
+def main() raises:
+    check(Device())
+    comptime if has_accelerator():
+        check(Device.gpu())
