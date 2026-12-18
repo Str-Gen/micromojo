@@ -5,7 +5,8 @@ from std.math import ceil, sqrt
 from layout import Coord
 from .device import Device
 from .random import RNG
-from .tensor import SILU, Tensor
+from .fusion import Dual, fused
+from .tensor import Tensor
 
 comptime F32 = Tensor[DType.float32]
 comptime _Bias = def(F32, F32) thin raises -> F32
@@ -207,24 +208,32 @@ def softplus(x: Tensor[_]) raises -> type_of(x):
     return x.softplus()
 
 
-def sigmoid(x: Tensor[_]) raises -> type_of(x):
-    return (-softplus(-x)).exp()
-
-
 def tanh(x: Tensor[_]) raises -> type_of(x):
     return x.tanh()
 
 
-def silu(x: Tensor[_]) raises -> type_of(x):
-    # Keep the composition for autograd, but stream inference in one pass.
-    if not x.requires_grad():
-        return x._unary[SILU]()
-    return x * sigmoid(x)
+def _silu[dt: DType, w: Int](x: Dual[dt, w]) -> Dual[dt, w]:
+    return x * x.sigmoid()
 
 
-def gelu(x: Tensor[_]) raises -> type_of(x):
-    """GELU with the cubic tanh approximation."""
-    return x * 0.5 * (1 + tanh((x + x * x * x * 0.044715) * 0.7978845608028654))
+def _swiglu[dt: DType, w: Int](x: Dual[dt, w], gate: Dual[dt, w]) -> Dual[dt, w]:
+    return x * _silu(gate)
+
+
+def _gelu[dt: DType, w: Int](x: Dual[dt, w]) -> Dual[dt, w]:
+    return x * 0.5 * (((x + x * x * x * 0.044715) * 0.7978845608028654).tanh() + 1)
+
+
+def _mish[dt: DType, w: Int](x: Dual[dt, w]) -> Dual[dt, w]:
+    return x * x.softplus().tanh()
+
+
+# Partially apply the scalar programs. The caller supplies the tensor dtype.
+comptime sigmoid = fused[Dual[...].sigmoid, ...]
+comptime silu = fused[_silu, ...]
+comptime swiglu = fused[_swiglu, ...]
+comptime gelu = fused[_gelu, ...]  # cubic tanh approximation
+comptime mish = fused[_mish, ...]
 
 
 def leaky_relu(x: Tensor[_], slope: Float64 = 0.01) raises -> type_of(x):
@@ -242,10 +251,6 @@ def elu(x: Tensor[_], alpha: Float64 = 1) raises -> type_of(x):
 
 def selu(x: Tensor[_]) raises -> type_of(x):
     return elu(x, 1.6732632423543772) * 1.0507009873554805
-
-
-def mish(x: Tensor[_]) raises -> type_of(x):
-    return x * tanh(softplus(x))
 
 
 def softsign(x: Tensor[_]) raises -> type_of(x):

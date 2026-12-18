@@ -26,7 +26,6 @@ comptime EXP, LOG, ROUND_BF16 = 12, 13, 14
 comptime SQRT, SQRT_BACK, RELU, RELU_BACK = 15, 16, 17, 18
 comptime SOFTPLUS, SOFTPLUS_BACK = 19, 20
 comptime TANH, TANH_BACK, SQUARE, SQUARE_BACK = 21, 22, 23, 24
-comptime SILU = 25
 
 comptime _Pair[dt: DType] = def[w: SIMDLength](SIMD[dt, w], SIMD[dt, w]) thin -> SIMD[dt, w]
 
@@ -60,8 +59,6 @@ def _apply_unary[op: Int, dt: DType, w: Int](
             return log(a)
         elif op == SOFTPLUS:
             return max(a, SIMD[dt, w](0)) + log1p(exp(-abs(a)))
-        elif op == SILU:
-            return a * exp(-_apply_unary[SOFTPLUS](-a, s, t))
         elif op == TANH:
             return tanh(a)
         else:

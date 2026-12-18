@@ -1,6 +1,7 @@
 """micromojo: tensors, autograd, layers and optimizers on any MAX device."""
 
 from .device import Device
+from .fusion import Dual, fused
 from .tensor import Tensor
 from .random import RNG
 from .nn import BatchNorm, Conv2d, Embedding, LayerNorm, Linear, RMSNorm, cross_entropy, log_softmax, max_pool2d
