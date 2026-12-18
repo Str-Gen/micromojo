@@ -4,11 +4,11 @@ Compute C = op(A) @ op(B) for row-major batches. A transposed operand
 has its two stored dimensions exchanged. MAX may select a platform library.
 """
 
-from std.math import ceildiv
+from std.math import align_up, ceildiv
 from std.algorithm import tile
 from std.sys import has_accelerator, simd_width_of
 from std.runtime import parallelism_level
-from std.sys.info import _has_sm_8x_or_newer
+from std.sys.info import _has_sm_8x_or_newer, default_accelerator
 from std.memory import ArcPointer, stack_allocation
 from std.utils import StaticTuple
 from max.gpu import MAX_THREADS_PER_BLOCK_METADATA, block_idx, global_idx, thread_idx
@@ -18,6 +18,7 @@ from max.gpu.primitives import warp
 from max.gpu.host import DeviceAttribute, DeviceBuffer, DeviceContext
 from layout import Coord, TileTensor, row_major
 from .device import Device, _load, _merge, _store, ptr
+from ._mma import _BLOCK, _PACK, _pack_pair
 from linalg.bmm import batched_matmul
 from linalg.gemv import gevm_kernel
 from linalg.matmul import matmul
@@ -312,6 +313,27 @@ def gpu_gemm[ta: Bool, tb: Bool](
             comptime kernel = gevm_kernel[.float32, .float32, .float32, tile_size=1024]
             ctx.enqueue_function[kernel](c, a, b, Int32(1), Int32(n), Int32(k), grid_dim=n // lanes, block_dim=1024)
             return False
+    # MAX dispatches full-precision SIMD-group products on Metal. Its
+    # general FP32 GPU entry point allows TF32 on other accelerators.
+    comptime if default_accelerator().is_apple_gpu():
+        # A long reduction with few outputs needs split K to fill the device.
+        if (batches == 1 and alpha == 1 and beta == 0 and min(m, n) > 1
+            and k and (k % 16 == 0 or min(m, n, k) >= _PACK)
+            and (m * n > 1024 or k <= 1024)):
+            if ta or k % 16:
+                # The SIMD-group kernel reads contiguous K tiles. A left
+                # transpose alone needs no copy of B when K already fits.
+                var depth = align_up(k, _PACK)
+                var pair = _pack_pair[.float32](device, a, b, ta, tb, m, n if depth != k else 0, k, depth, 1)
+                if depth != k:
+                    var right = ptr(pair).unsafe_offset(align_up(m, _BLOCK) * depth)
+                    _max_one[True, "gpu"](ptr(pair), right, ptr(c), m, n, depth, ctx)
+                else:
+                    _max_one[tb, "gpu"](ptr(pair), ptr(b), ptr(c), m, n, k, ctx)
+                _ = pair^
+            else:
+                _max_one[tb, "gpu"](ptr(a), ptr(b), ptr(c), m, n, k, ctx)
+            return False
     # An optional column bias replaces the beta * C term.
     var prior = ptr(bias.value()) if bias else ptr(c)
     # A full output tile wastes most lanes on vector and very small products.
@@ -430,7 +452,30 @@ def _max_one[tb: Bool, target: StaticString = "cpu"](
     var x = TileTensor(a, row_major(Int64(m), Int64(k))).as_imm()
     var y = TileTensor(b, row_major(Int64(n if tb else k), Int64(k if tb else n))).as_imm()
     var z = TileTensor(c, row_major(Int64(m), Int64(n)))
-    matmul[target=target, transpose_b=tb](z, x, y, ctx)
+    comptime if target == "gpu" and default_accelerator().is_apple_gpu():
+        from linalg.matmul.gpu.apple import gemm_kernel_apple_8x8
+        from linalg.utils import no_compute_fn, no_epilogue_fn
+
+        # MAX's 8x8 SIMD-group kernel. Favor contiguous columns in B,
+        # keeping the strided fragment loads short for transposed B.
+        def launch[bm: Int, bn: Int]() raises {imm}:
+            comptime kernel = gemm_kernel_apple_8x8[
+                z.dtype, x.dtype, y.dtype, type_of(z).LayoutType, type_of(x).LayoutType, type_of(y).LayoutType,
+                type_of(z).Engine, type_of(x).Engine, type_of(y).Engine, tb, BLOCK_M=bm, BLOCK_N=bn,
+            ]
+            ctx.value().enqueue_function[kernel](
+                z, x, y, Int32(m), Int32(n), Int32(k), host_arg=no_epilogue_fn, host_arg2=no_compute_fn,
+                grid_dim=(ceildiv(n, bn), ceildiv(m, bm)), block_dim=128,
+            )
+
+        comptime if tb:
+            launch[64, 32]()
+        else:
+            if m * n < 8 * 64 * 64 * DeviceContext.default_device_info.sm_count:
+                return launch[32, 64]()
+            launch[64, 64]()
+    else:
+        matmul[target=target, transpose_b=tb](z, x, y, ctx)
 
 
 def _panels[ta: Bool, tb: Bool, pack_a: Bool = False](

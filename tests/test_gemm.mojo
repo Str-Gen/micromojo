@@ -59,6 +59,11 @@ def run(device: Device) raises:
             check[Bool(ta), Bool(tb)](device, 68, 128, 24, 64, -0.5)
             # The intermediate tile with partial rows, columns and K.
             check[Bool(ta), Bool(tb)](device, 68, 68, 268, 56, -0.25)
+            # Unit scaling enables the SIMD-group kernel. Exercise both
+            # padded operands, a single transpose and the aligned path.
+            check[Bool(ta), Bool(tb)](device, 67, 65, 113, 1, 0, 1)
+            check[Bool(ta), Bool(tb)](device, 35, 91, 48, 1, 0, 1)
+            check[Bool(ta), Bool(tb)](device, 65, 128, 64, 1, 0, 1)
     # Cross a 16-tile row group and exercise a long, uneven reduction.
     check[True, False](device, 68, 68, 264, 56, -0.25)
     check[False, True](device, 517, 35, 7, 2, 0)
