@@ -37,11 +37,11 @@ test-sequence = "mojo run -I . -I examples tests/test_sequence.mojo"
 test-movement = "mojo run -I . tests/test_movement.mojo"
 test-one-cycle = "mkdir -p build && mojo build -O3 -I . tests/test_one_cycle.mojo -o build/test-one-cycle && build/test-one-cycle"
 
+bench-matrices = "mkdir -p build && mojo build -O3 -I . benchmarks/matrices.mojo -o build/matrices && build/matrices"
 bench-steps = "mkdir -p build && mojo build -O3 -I . benchmarks/steps.mojo -o build/steps && build/steps"
 bench-replay = "mkdir -p build && mojo build -O3 -I . benchmarks/replay.mojo -o build/replay && build/replay"
 
-# Opt-in environment for kernel micro-benchmarks. cuBLAS is only a reference
-# ceiling for `bench-sgemm`; micromojo itself never links a vendor BLAS.
+# Optional cuBLAS references for FP32 and BF16 kernel benchmarks.
 [feature.bench]
 platforms = ["linux-64"]
 
@@ -52,6 +52,7 @@ cuda-nvcc-tools = ">=13"
 cuda-cuobjdump = ">=13"
 
 [feature.bench.tasks]
+bench-products = "mkdir -p build && mojo build -O3 -I . benchmarks/products.mojo -o build/products && build/products"
 bench-sgemm = "mkdir -p build && mojo build -O3 -I . benchmarks/sgemm.mojo -o build/sgemm && build/sgemm"
 
 [environments]

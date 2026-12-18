@@ -1,18 +1,16 @@
-"""Kernel-level FP32 GEMM micro-benchmark against a cuBLAS reference.
+"""Compare FP32 GEMM against cuBLAS on rectangular and square matrices.
 
-Run with `pixi run -e bench bench-sgemm [iterations] [filter]`. Each case
-checks micromojo's `gpu_gemm` against cuBLAS on random inputs, then times
-both with back-to-back launches and one synchronization, so the numbers
-reflect device throughput rather than host overhead. cuBLAS is only a
-measuring stick: micromojo never links it.
+Run with `pixi run -e bench bench-sgemm [iterations] [filter]`. Check random
+inputs, then alternate seven synchronized windows of back-to-back launches.
+Each throughput uses the median window. Iterations count products per window.
 """
 
+from std.math import isfinite
 from std.random import random_float64, seed
 from std.sys import argv
 from std.time import perf_counter_ns
 from max.gpu.host import DeviceBuffer, DeviceContext
-from layout import TileTensor, row_major
-from linalg.matmul.vendor import blas as vendor_blas
+from blas_reference import blas_handle, reference
 
 from micromojo import Device
 from micromojo._gemm import gpu_gemm
@@ -54,75 +52,32 @@ def _micromojo(
         _ = gpu_gemm[False, False](device, a, b, c, shape.m, shape.n, shape.k)
 
 
-def _cublas(
-    ctx: DeviceContext,
-    shape: Case,
-    a: DeviceBuffer[DType.float32],
-    b: DeviceBuffer[DType.float32],
-    c: DeviceBuffer[DType.float32],
-) raises:
-    var out = c
-    var c_t = TileTensor(out, row_major(Int64(shape.m), Int64(shape.n)))
-    if shape.ta:
-        var a_t = TileTensor(a, row_major(Int64(shape.k), Int64(shape.m)))
-        var b_t = TileTensor(b, row_major(Int64(shape.k), Int64(shape.n)))
-        vendor_blas.matmul(
-            ctx, c_t, a_t.as_imm(), b_t.as_imm(),
-            c_row_major=True, transpose_a=True,
-        )
-    elif shape.tb:
-        var a_t = TileTensor(a, row_major(Int64(shape.m), Int64(shape.k)))
-        var b_t = TileTensor(b, row_major(Int64(shape.n), Int64(shape.k)))
-        vendor_blas.matmul(
-            ctx, c_t, a_t.as_imm(), b_t.as_imm(),
-            c_row_major=True, transpose_b=True,
-        )
-    else:
-        var a_t = TileTensor(a, row_major(Int64(shape.m), Int64(shape.k)))
-        var b_t = TileTensor(b, row_major(Int64(shape.k), Int64(shape.n)))
-        vendor_blas.matmul(
-            ctx, c_t, a_t.as_imm(), b_t.as_imm(), c_row_major=True
-        )
-
-
-def _run[
-    reference: Bool
-](
-    device: Device,
-    shape: Case,
-    a: DeviceBuffer[DType.float32],
-    b: DeviceBuffer[DType.float32],
-    c: DeviceBuffer[DType.float32],
-) raises:
-    comptime if reference:
-        _cublas(device.ctx[], shape, a, b, c)
-    else:
-        _micromojo(device, shape, a, b, c)
-
-
-def _time[
-    reference: Bool
-](
-    device: Device,
-    shape: Case,
-    a: DeviceBuffer[DType.float32],
-    b: DeviceBuffer[DType.float32],
-    c: DeviceBuffer[DType.float32],
+def _times(
+    device: Device, shape: Case, a: DeviceBuffer[.float32], b: DeviceBuffer[.float32], c: DeviceBuffer[.float32],
     iterations: Int,
-) raises -> Float64:
-    """Median-free steady-state time: warm up, then average one batch."""
-    for _ in range(3):
-        _run[reference](device, shape, a, b, c)
-    device.synchronize()
-    var start = perf_counter_ns()
-    for _ in range(iterations):
-        _run[reference](device, shape, a, b, c)
-    device.synchronize()
-    return Float64(perf_counter_ns() - start) / Float64(iterations)
+) raises -> Tuple[Float64, Float64]:
+    var handle = blas_handle(device.ctx[])
+    var times = [List[Float64](), List[Float64]()]
+    for window in range(8):
+        for i in range(2):
+            var vendor = (i + window) % 2
+            device.synchronize()
+            var start = perf_counter_ns()
+            for _ in range(iterations if window else 3):
+                if vendor:
+                    reference(handle, a, b, c, shape.ta, shape.tb, shape.m, shape.n, shape.k)
+                else:
+                    _micromojo(device, shape, a, b, c)
+            device.synchronize()
+            if window:
+                times[vendor].append(Float64(perf_counter_ns() - start) / Float64(iterations))
+    for i in range(2):
+        sort(Span(times[i]))
+    var ours = times[0][3]
+    return ours, times[1][3]
 
 
 def _max_error(
-    ctx: DeviceContext,
     got: DeviceBuffer[DType.float32],
     want: DeviceBuffer[DType.float32],
     count: Int,
@@ -134,7 +89,10 @@ def _max_error(
     with got.map_to_host() as g:
         with want.map_to_host() as w:
             for i in range(count):
-                worst = max(worst, abs(Float64(g[i]) - Float64(w[i])))
+                var delta = abs(Float64(g[i]) - Float64(w[i]))
+                if not isfinite(delta):
+                    raise Error("nonfinite product")
+                worst = max(worst, delta)
     return worst / (Float64(k) ** 0.5)
 
 
@@ -149,8 +107,10 @@ def _fmt(value: Float64, digits: Int = 1) -> String:
 
 def main() raises:
     var args = argv()
-    var iterations = Int(String(args[1])) if len(args) > 1 else 20
+    var iterations = Int(String(args[1])) if len(args) > 1 else 4
     var filter = String(args[2]) if len(args) > 2 else String("")
+    if iterations < 1:
+        raise Error("iterations must be positive")
     seed(0)
     var device = Device.gpu(cache_bytes=256 << 20)
     ref ctx = device.ctx[]
@@ -183,12 +143,13 @@ def main() raises:
         var c = ctx.enqueue_create_buffer[DType.float32](shape.m * shape.n)
         var ref_c = ctx.enqueue_create_buffer[DType.float32](shape.m * shape.n)
         _micromojo(device, shape, a, b, c)
-        _cublas(ctx, shape, a, b, ref_c)
+        reference(blas_handle(ctx), a, b, ref_c, shape.ta, shape.tb, shape.m, shape.n, shape.k)
         ctx.synchronize()
-        var err = _max_error(ctx, c, ref_c, shape.m * shape.n, shape.k)
+        var err = _max_error(c, ref_c, shape.m * shape.n, shape.k)
+        if err > 2e-5:
+            raise Error("FP32 product differs from cuBLAS")
         var flops = 2.0 * Float64(shape.m) * Float64(shape.n) * Float64(shape.k)
-        var ours = _time[False](device, shape, a, b, c, iterations)
-        var theirs = _time[True](device, shape, a, b, ref_c, iterations)
+        var ours, theirs = _times(device, shape, a, b, c, iterations)
         var ours_tf = flops / ours / 1e3
         var theirs_tf = flops / theirs / 1e3
         print(
