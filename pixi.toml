@@ -40,6 +40,9 @@ test-one-cycle = "mkdir -p build && mojo build -O3 -I . tests/test_one_cycle.moj
 bench-matrices = "mkdir -p build && mojo build -O3 -I . benchmarks/matrices.mojo -o build/matrices && build/matrices"
 bench-steps = "mkdir -p build && mojo build -O3 -I . benchmarks/steps.mojo -o build/steps && build/steps"
 bench-replay = "mkdir -p build && mojo build -O3 -I . benchmarks/replay.mojo -o build/replay && build/replay"
+bench-attention = "mkdir -p build && mojo build -O3 -I . benchmarks/attention.mojo -o build/attention && build/attention"
+bench-latent = "mkdir -p build && mojo build -O3 -I . -I examples benchmarks/latent.mojo -o build/latent && build/latent"
+bench-fusion = "mkdir -p build && mojo build -O3 -I . benchmarks/fusion.mojo -o build/fusion && build/fusion"
 
 # Optional cuBLAS references for FP32 and BF16 kernel benchmarks.
 [feature.bench]
