@@ -1,10 +1,11 @@
 """Check Mamba's convolution and affine scan against token equations."""
 
 from std.sys import has_accelerator
-from std.testing import assert_equal, assert_true
+from std.testing import assert_equal, assert_true, assert_raises
 from micromojo import Device, RNG
 from micromojo.nn import silu
 from ramp_common import F32, WIDTH
+from ramp_scan import selective_scan
 from ramp_sequence import Mamba, affine_scan, causal_depthwise3, compose_affine, unrolled_scan
 
 
@@ -36,6 +37,8 @@ def check_affine(device: Device) raises:
         var decay = rng.uniform([2, length, 3], 0.25, 0.95, device)
         var injection = rng.uniform(decay.shape(), -1, 1, device)
         var actual = affine_scan(decay, injection)
+        var fused = selective_scan(decay, injection)
+        close(fused, actual)
         var scale = F32.full([2, 3], 1, device)
         var shift = F32.full([2, 3], 0, device)
         for t in range(length):
@@ -68,6 +71,29 @@ def check_affine(device: Device) raises:
         (parallel * seed).sum().backward()
         close(a_seq.grad(), da)
         close(b_seq.grad(), db)
+        a_seq.zero_grad()
+        b_seq.zero_grad()
+        var states = selective_scan(a_seq, b_seq)
+        close(states, serial)
+        states.backward(seed)
+        close(a_seq.grad(), da)
+        close(b_seq.grad(), db)
+
+    # A vector spanning a batch boundary takes the scalar path.
+    for width in [1, 3, 7, 17]:
+        var x = rng.uniform([5, 23, width], -0.5, 0.5, device)
+        var dy = rng.uniform(x.shape(), -1, 1, device, requires_grad=False)
+        unrolled_scan(x, x).backward(dy)
+        var grad = x.grad()
+        x.zero_grad()
+        selective_scan(x, x).backward(dy)
+        close(x.grad(), grad)
+        with device.no_grad():
+            assert_true(not selective_scan(x, x).requires_grad())
+    with assert_raises():
+        _ = selective_scan(one, one)
+    with assert_raises():
+        _ = selective_scan(one.reshape([1, 1]), F32.full([1, 2], 0, device))
     print("Affine scan PASS", device.name())
 
 

@@ -1,7 +1,7 @@
-"""Attention and selective state-space equations using existing tensor ops.
+"""Attention and selective state-space equations using tensor ops.
 
-These are unfused references. Neither the online softmax graph nor the unrolled
-selective scan claims the IO/memory properties of a specialized GPU kernel.
+The eager online softmax and unrolled scan provide independent references
+for fused attention and the two scan schedules.
 """
 
 from std.math import sin, cos
@@ -9,6 +9,7 @@ from std.testing import assert_true, assert_equal
 from micromojo import Tensor, Device, Linear, RNG, log_softmax
 from micromojo.nn import elu, scaled_dot_product_attention, silu, softplus
 from ramp_common import BATCH, TOKENS, WIDTH, F32, I32, Model, finite
+from ramp_scan import selective_scan
 
 
 def selectors(device: Device) raises -> List[F32]:
@@ -212,7 +213,7 @@ struct SelectiveSSM(Model):
     def __call__(self, x: F32) raises -> F32:
         var shape = x.shape()
         var terms = self.terms(x.reshape([-1, WIDTH]))
-        var states = affine_scan(
+        var states = selective_scan(
             terms[0].reshape([shape[0], shape[1], WIDTH, 3]),
             terms[1].reshape([shape[0], shape[1], WIDTH, 3]),
         )
@@ -225,11 +226,10 @@ struct SelectiveSSM(Model):
         var result = F32.full([BATCH, TOKENS, WIDTH], 0, x.device())
         for t in range(TOKENS):
             var state = F32.full([BATCH, WIDTH, 3], 0, x.device())
-            for s in range(t + 1):
-                var contribution = terms[s][1].copy()
-                for j in range(s + 1, t + 1):
-                    contribution = contribution * terms[j][0]
-                state = state + contribution
+            var weight = F32.full([BATCH, WIDTH, 3], 1, x.device())
+            for s in reversed(range(t + 1)):
+                state = state + weight * terms[s][1]
+                weight = weight * terms[s][0]
             var y = (state * terms[t][2]).sum(-1) + token(x, selection[t]) * self.skip
             result = result + y.reshape([BATCH, 1, WIDTH]) * selection[t]
         return result^
