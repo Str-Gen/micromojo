@@ -68,6 +68,45 @@ def _norm(inputs: List[F32]) raises -> F32:
     return chunks._fold[NORM]([0]).reshape([]) if total > 1 else chunks.reshape([])
 
 
+def _descent(
+    p: F32, var g: F32, buf: F32, lr: Float64, coefficient: Float64, decay: Float64 = 0,
+    momentum: Float64 = 0, classic: Bool = False, nesterov: Bool = False, pre_wd: Bool = True,
+    steps: Int = 0, coefficients: List[Float64] = [],
+) raises:
+    """SGD, LARS and the final LAMB step share one pass. Muon splits it around orthogonalization."""
+    var r = _norm([p.copy()]) if coefficient else p.copy()
+    var n = _norm([g.copy()]) if coefficient else g.copy()
+    var a, b, x, velocity = r.unsafe_ptr(), n.unsafe_ptr(), p.unsafe_ptr(), buf.unsafe_ptr()
+    var rate, mom, c, wd = Float32(lr), Float32(momentum), Float32(coefficient), Float32(decay)
+    for phase in range(2 if coefficients else 1):
+        var first, last = phase == 0, phase == 1 or not coefficients
+        var outp = p.copy() if last else F32.unsafe_empty(p.device(), p.shape())
+        var src, dst = g.unsafe_ptr(), outp.unsafe_ptr()
+        def update[w: Int, al: Int = 1](coord: Coord) {var}:
+            var i = Int(coord[0])
+            var t = x.unsafe_offset(i).unsafe_load[width=w]()
+            var u = src.unsafe_offset(i).unsafe_load[width=w]()
+            var trust = c * a[] / (b[] + wd * a[]) if c != 0 and a[] > 0 and b[] > 0 else Float32(1)
+            if first and pre_wd and wd > 0:
+                u += t * wd
+            if first and classic:
+                u *= trust * rate
+            if first and mom != 0:
+                var v = velocity.unsafe_offset(i).unsafe_load[width=w]() * mom + u
+                velocity.unsafe_offset(i).unsafe_store(v)
+                u = u + v * mom if nesterov else v
+            if last and not classic:
+                u *= trust * rate
+            if last and not pre_wd and wd > 0:
+                u += t * (wd * rate)
+            dst.unsafe_offset(i).unsafe_store(t - u if last else u)
+
+        p.node[].device.launch[gpu_width=4](p.numel(), update)
+        if not last:
+            g = newton_schulz(outp.reshape([p.node[].shape[0], -1]), steps, coefficients).reshape(p.shape())
+    _ = (r^, n^, g^)
+
+
 def clip_grad_norm(params: List[F32], max_norm: Float32) raises -> F32:
     """Clip the joint L2 norm in place and return its original value on device."""
     if not isfinite(max_norm) or max_norm <= 0:
@@ -122,30 +161,18 @@ struct LARS(Movable, Optimizer):
     var b: List[F32]
 
     def __init__(
-        out self,
-        params: List[F32],
-        lr: Float64 = 0.001,
-        momentum: Float64 = 0.9,
-        weight_decay: Float64 = 1e-4,
-        ns_steps: Int = 0,
-        var ns_coefficients: List[Float64] = [],
-        nesterov: Bool = False,
-        classic: Bool = True,
-        pre_wd: Bool = True,
-        tcoef: Float64 = 0.001,
+        out self, params: List[F32], lr: Float64 = 0.001, momentum: Float64 = 0.9,
+        weight_decay: Float64 = 1e-4, ns_steps: Int = 0, var ns_coefficients: List[Float64] = [],
+        nesterov: Bool = False, classic: Bool = True, pre_wd: Bool = True, tcoef: Float64 = 0.001,
     ) raises:
         if lr < 0 or momentum < 0:
             raise Error("learning rate and momentum must be nonnegative")
         self.params = _params(params)
-        self.lr = lr
-        self.momentum = momentum
-        self.weight_decay = weight_decay
+        self.lr, self.momentum, self.weight_decay = lr, momentum, weight_decay
         self.ns_steps = ns_steps
         self.ns_coefficients = ns_coefficients^
-        self.nesterov = nesterov
-        self.classic = classic
-        self.pre_wd = pre_wd
-        self.tcoef = tcoef
+        self.nesterov, self.classic = nesterov, classic
+        self.pre_wd, self.tcoef = pre_wd, tcoef
         self.b = _zeros_like(self.params) if momentum != 0 else []
 
     def zero_grad(self):
@@ -157,33 +184,11 @@ struct LARS(Movable, Optimizer):
             _validate(self.params, self.b)
         else:
             _validate(self.params)
-        var updates = List[F32]()
-        var wd = self.weight_decay
         for i in range(len(self.params)):
-            var t = self.params[i].detach()
-            var g = self.params[i].grad()
-            var r = F32.full([], 1, t.device())
-            if self.tcoef != 0:
-                var r1 = t.square().sum().sqrt()
-                var r2 = g.square().sum().sqrt()
-                r = _trust(r1, r1 * self.tcoef, r2 + r1 * wd, r2)
-            if self.pre_wd and wd > 0:
-                g = g + t * wd
-            if self.classic:
-                g = g * r * self.lr
-            if self.momentum != 0:
-                self.b[i].assign(self.b[i] * self.momentum + g)
-                g = (g + self.b[i] * self.momentum) if self.nesterov else self.b[i].copy()
-            if self.ns_coefficients:
-                var shape = g.shape()
-                g = newton_schulz(g.reshape([shape[0], -1]), self.ns_steps, self.ns_coefficients).reshape(shape^)
-            if not self.classic:
-                g = g * r * self.lr
-            if not self.pre_wd and wd > 0:
-                g = g + t * (wd * self.lr)
-            updates.append(g^)
-        for i in range(len(self.params)):
-            self.params[i].assign(self.params[i].detach() - updates[i])
+            ref p = self.params[i]
+            var b = self.b[i].copy() if self.momentum else p.copy()
+            _descent(p, p.grad(), b, self.lr, self.tcoef, self.weight_decay, self.momentum,
+                     self.classic, self.nesterov, self.pre_wd, self.ns_steps, self.ns_coefficients)
 
 
 struct LAMB(Movable, Optimizer):
@@ -250,24 +255,16 @@ struct LAMB(Movable, Optimizer):
 
 
 def SGD(
-    params: List[F32],
-    lr: Float64 = 0.001,
-    momentum: Float64 = 0.0,
-    weight_decay: Float64 = 0.0,
-    nesterov: Bool = False,
-    classic: Bool = False,
+    params: List[F32], lr: Float64 = 0.001, momentum: Float64 = 0.0,
+    weight_decay: Float64 = 0.0, nesterov: Bool = False, classic: Bool = False,
 ) raises -> LARS:
     return LARS(params, lr, momentum, weight_decay, 0, [], nesterov, classic, True, 0.0)
 
 
 def Muon(
-    params: List[F32],
-    lr: Float64 = 0.001,
-    momentum: Float64 = 0.95,
-    weight_decay: Float64 = 0.1,
-    ns_steps: Int = 5,
-    var ns_coefficients: List[Float64] = [3.4445, -4.775, 2.0315],
-    nesterov: Bool = True,
+    params: List[F32], lr: Float64 = 0.001, momentum: Float64 = 0.95,
+    weight_decay: Float64 = 0.1, ns_steps: Int = 5,
+    var ns_coefficients: List[Float64] = [3.4445, -4.775, 2.0315], nesterov: Bool = True,
 ) raises -> LARS:
     return LARS(params, lr, momentum, weight_decay, ns_steps, ns_coefficients^, nesterov, False, False, 0.0)
 

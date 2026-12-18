@@ -3,7 +3,7 @@
 from std.math import sqrt
 from std.sys import has_accelerator
 from std.testing import assert_equal, assert_true, assert_raises
-from micromojo import AdamW, Device, OneCycle, SGD, Tensor, clip_grad_norm
+from micromojo import AdamW, Device, LARS, Muon, OneCycle, SGD, Tensor, clip_grad_norm
 
 comptime F32 = Tensor[DType.float32]
 
@@ -113,6 +113,68 @@ def test_updates(device: Device) raises:
     print("PASS scheduled SGD and AdamW on", device.name())
 
 
+def orthogonalize(var x: List[Float64]) -> List[Float64]:
+    # Independent FP64 oracle for two Newton-Schulz steps on a 2 by 3 matrix.
+    var norm: Float64 = 0
+    for v in x:
+        norm += v * v
+    for i in range(6):
+        x[i] /= sqrt(norm) + 1e-7
+    for _ in range(2):
+        var a = List[Float64](length=4, fill=0)
+        for i in range(4):
+            for j in range(3):
+                a[i] += x[i // 2 * 3 + j] * x[i % 2 * 3 + j]
+        var y = [v * 3.4445 for v in x]
+        for i in range(2):
+            for k in range(2):
+                var b = -4.775 * a[i * 2 + k]
+                for j in range(2):
+                    b += 2.0315 * a[2 * i + j] * a[2 * j + k]
+                for j in range(3):
+                    y[i * 3 + j] += b * x[k * 3 + j]
+        x = y^
+    return x^
+
+
+def test_descent(device: Device) raises:
+    for mode in range(5):
+        var classic, pre, nesterov = mode == 1 or mode == 3, mode < 3, mode != 1
+        var coef: Float64 = 0.3 if 0 < mode < 4 else 0
+        var x = [Float64(i - 3) / 4 for i in range(6)]
+        var buf = List[Float64](length=6, fill=0)
+        var w = F32([Float32(v) for v in x], [2, 3], device, requires_grad=True)
+        var opt = Muon([w.copy()], 0.03, 0.7, 0.2, 2) if mode == 4 else LARS(
+            [w.copy()], 0.03, 0.7, 0.2, nesterov=nesterov, classic=classic, pre_wd=pre, tcoef=coef,
+        )
+        for step in range(3):
+            var g = [Float64((i + step) % 4 - 1) / 2 for i in range(6)]
+            opt.zero_grad()
+            w.backward(F32([Float32(v) for v in g], w.shape(), device))
+            opt.step()
+            var a, b = Float64(0), Float64(0)
+            for i in range(6):
+                a += x[i] * x[i]
+                b += g[i] * g[i]
+            var rate = 0.03 * (coef * sqrt(a) / (sqrt(b) + 0.2 * sqrt(a)) if coef else 1)
+            for i in range(6):
+                if pre:
+                    g[i] += 0.2 * x[i]
+                if classic:
+                    g[i] *= rate
+                buf[i] = buf[i] * 0.7 + g[i]
+                g[i] = g[i] + 0.7 * buf[i] if nesterov else buf[i]
+            if mode == 4:
+                g = orthogonalize(g^)
+            var actual = w.values()
+            var velocity = opt.b[0].values()
+            for i in range(6):
+                x[i] -= g[i] * (1 if classic else rate) + (0 if pre else 0.006 * x[i])
+                close(Float64(actual[i]), x[i], 2e-6)
+                close(Float64(velocity[i]), buf[i], 2e-6)
+    print("PASS SGD, LARS and Muon", device.name())
+
+
 def test_invalid_state(device: Device) raises:
     # A bad second parameter must leave the first weight and all state untouched.
     var p = F32.full([1], 5, device, requires_grad=True)
@@ -196,9 +258,11 @@ def main() raises:
     var device = Device()
     test_clipping(device)
     test_updates(device)
+    test_descent(device)
     test_invalid_state(device)
     comptime if has_accelerator():
         var gpu = Device.gpu()
         test_clipping(gpu)
         test_updates(gpu)
+        test_descent(gpu)
         test_invalid_state(gpu)
