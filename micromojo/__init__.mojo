@@ -1,6 +1,6 @@
-"""micromojo: tensors, autograd, layers and optimizers on any MAX device."""
+"""Tensors, autograd, layers and optimizers on any MAX device."""
 
-from .device import Device
+from .device import Device, gpu_target_available
 from .fusion import Dual, fused
 from .tensor import Tensor
 from .random import RNG

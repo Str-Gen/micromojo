@@ -1,4 +1,4 @@
-from std.sys import has_accelerator
+from micromojo import gpu_target_available
 from std.testing import assert_equal, assert_raises
 from micromojo import Device, Embedding, RNG, Tensor
 
@@ -121,7 +121,7 @@ def check(device: Device) raises:
     with assert_raises():
         _ = x.gather(I32.full([1, 1, 1, 1, 1], 0, device))
     with assert_raises():
-        _ = seed.scatter_add(ids, Int.MAX, 1)
+        _ = seed.scatter_add(ids, Int.max, 1)
 
     var rng = RNG(42)
     var embedding = Embedding(3, 2, device, rng)
@@ -159,7 +159,7 @@ def check(device: Device) raises:
 
 def main() raises:
     check(Device())
-    comptime if has_accelerator():
+    comptime if gpu_target_available():
         var gpu = Device.gpu()
         check(gpu)
         with assert_raises():

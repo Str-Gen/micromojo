@@ -10,7 +10,7 @@ from .tensor import CUSTOM, Tensor
 comptime F = Tensor[.float32]
 
 
-@always_inline
+@inline(.always)
 def _pair[pack: Int, lanes: Int, by_key: Bool = False](
     var row: Int, count: Int, outer: Int, heads: Int, inner: Int, other: Int, balance: Bool,
 ) -> Tuple[Int, Int, Int]:
@@ -26,7 +26,7 @@ def _pair[pack: Int, lanes: Int, by_key: Bool = False](
     return pos, tile * pack * heads + head, batch * inner * other + head * other // heads
 
 
-@always_inline
+@inline(.always)
 def _dots[width: Int, team: Int, w: Int, depth: Int](
     x: SIMD[.float32, w], source: Ptr[.float32], rows: StaticTuple[Int, depth], d: Int, col: Int,
 ) -> SIMD[.float32, depth]:

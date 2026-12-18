@@ -70,7 +70,7 @@ struct ExpertRoutes(Movable):
         var pair = logits.top_two()
         ref ids = pair[0]
         var count = ids.numel()
-        if count > Int(Int32.MAX):
+        if count > Int(Int32.max):
             raise Error("expert offsets must fit in Int32")
         var device = logits.device()
         var counts = I32.full(ids.shape(), 1, device).scatter_add(ids, experts)
@@ -99,7 +99,7 @@ struct ExpertRoutes(Movable):
                 # SAFETY: top_two emits valid IDs. Each increment reserves
                 # one unique slot in the range counted for this expert.
                 var e = Int(expert[unsafe_offset=i])
-                var slot = Int(Atomic[Int32].fetch_add[ordering=Ordering.RELAXED](cursor.unsafe_offset(e), 1))
+                var slot = Int(Atomic[Int32].fetch_add[ordering=Ordering.relaxed](cursor.unsafe_offset(e), 1))
                 token[unsafe_offset=slot] = Int32(i // 2)
                 index[unsafe_offset=slot] = Int32(i)
 
@@ -265,7 +265,7 @@ def scaled_dot_product_attention(
         raise Error("causal or grouped attention needs equal head widths up to 128 and no explicit mask")
     var scale = 1 / sqrt(Float64(shape[2]))
     var scores = q.matmul(k, transpose_b=True) * scale
-    if case .Some(bias) = mask:
+    if case .some(bias) = mask:
         var masked = scores + bias
         if masked.shape() != scores.shape():
             raise Error("attention mask cannot expand the scores")

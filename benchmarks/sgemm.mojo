@@ -26,7 +26,7 @@ struct Case(Copyable):
     var tb: Bool
 
 
-def _random(ctx: DeviceContext, count: Int) raises -> DeviceBuffer[DType.float32]:
+def _random(ctx: DeviceContext[], count: Int) raises -> DeviceBuffer[DType.float32]:
     var host = ctx.enqueue_create_host_buffer[DType.float32](count)
     ctx.synchronize()
     for i in range(count):
@@ -56,7 +56,7 @@ def _times(
     device: Device, shape: Case, a: DeviceBuffer[.float32], b: DeviceBuffer[.float32], c: DeviceBuffer[.float32],
     iterations: Int,
 ) raises -> Tuple[Float64, Float64]:
-    var handle = blas_handle(device.ctx[])
+    var handle = blas_handle(device.gpu_context())
     var times = [List[Float64](), List[Float64]()]
     for window in range(8):
         for i in range(2):
@@ -113,7 +113,7 @@ def main() raises:
         raise Error("iterations must be positive")
     seed(0)
     var device = Device.gpu(cache_bytes=256 << 20)
-    ref ctx = device.ctx[]
+    var ctx = device.gpu_context()
     var cases = List[Case]()
     # Square reference points.
     cases.append(Case("square-2048", 2048, 2048, 2048, False, False))

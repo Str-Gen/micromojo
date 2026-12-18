@@ -9,7 +9,9 @@ from std.collections import Set
 from std.math import ceildiv, exp, expm1, log, log1p, sqrt, tanh
 from std.memory import ArcPointer, unsafe_memcpy
 from std.sys import simd_width_of, size_of
-from std.sys.info import _has_sm_8x_or_newer, is_gpu
+from std.sys.info import is_gpu
+from max.gpu.host.info import default_accelerator
+from .device import gpu_target_available
 from max.gpu.host import DeviceBuffer
 from max.gpu import WARP_SIZE
 from max.gpu.primitives import block, warp
@@ -39,7 +41,7 @@ comptime VJP[dt: DType] = def(
 ) thin raises -> List[Optional[Tensor[dt]]]
 
 
-@always_inline
+@inline(.always)
 def _apply_unary[op: Int, dt: DType, w: Int](
     a: SIMD[dt, w], s: Scalar[dt], t: Scalar[dt]
 ) -> SIMD[dt, w]:
@@ -66,7 +68,7 @@ def _apply_unary[op: Int, dt: DType, w: Int](
             return sqrt(a)
 
 
-@always_inline
+@inline(.always)
 def _apply[op: Int, dt: DType](a: Scalar[dt], b: Scalar[dt]) -> Scalar[dt]:
     comptime if op == ADD:
         return a + b
@@ -128,7 +130,7 @@ def _broadcast(a: List[Int], b: List[Int]) raises -> List[Int]:
     return res^
 
 
-@always_inline
+@inline(.always)
 def _bias[w: Int, dt: DType](p: Ptr[dt], i: Int, n: Int) -> SIMD[dt, w]:
     """Load a repeated vector. Only the lanes crossing a row need wrapping."""
     var j = i & (n - 1) if n & (n - 1) == 0 else i % n
@@ -151,7 +153,7 @@ def _axis(axis: Int, rank: Int) raises -> Int:
 # ---------------------------------------------------------------- kernels
 
 
-@always_inline
+@inline(.always)
 def _reduce_row[op: Int, lanes: Int, dt: DType, *, magnitude: Bool = False, combine: _Pair[dt] = SIMD[dt, ...].__mul__](
     x: Ptr[dt], start: Int, n: Int, lane: Int, other: Ptr[dt], shift: Scalar[dt] = 0,
 ) -> Scalar[dt]:
@@ -271,10 +273,10 @@ def _reduce[op: Int, dt: DType](
     device.launch[dt](n_out * parts, body, chunk)
 
 
-@always_inline
+@inline(.always)
 def _split_index(i: Int, width: Int) -> Tuple[Int, Int]:
     """Keep nonnegative coordinates in 32 bits when both fit."""
-    var row = Int(UInt32(i) // UInt32(width)) if max(i, width) <= Int(UInt32.MAX) else i // width
+    var row = Int(UInt32(i) // UInt32(width)) if max(i, width) <= Int(UInt32.max) else i // width
     return row, i - row * width
 
 
@@ -389,7 +391,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
     def _checked_size(shape: List[Int]) raises -> Int:
         if len(shape) > MAX_RANK:
             raise Error("tensor rank exceeds MAX_RANK")
-        var limit = Int.MAX // size_of[Self.S]()
+        var limit = Int.max // size_of[Self.S]()
         for d in shape:
             if d < 0 or d > limit:
                 raise Error("invalid tensor extent")
@@ -488,7 +490,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         return res^
 
     def grad(self) raises -> Self:
-        if case .Some(g) = self.node[].grad:
+        if case .some(g) = self.node[].grad:
             return Self(g.copy())
         raise Error("no gradient; call backward first")
 
@@ -868,7 +870,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
             shape[a] = x.node[].shape[a]
             if shape != x.node[].shape:
                 raise Error("cat shapes differ outside axis")
-            if shape[a] > Int.MAX - total:
+            if shape[a] > Int.max - total:
                 raise Error("cat axis too large")
             total += shape[a]
         shape[a] = total
@@ -894,7 +896,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         """Return last-axis IDs and scores in descending order, lower ID first on ties."""
         if self.ndim() == 0 or self.node[].shape[self.ndim() - 1] < 2:
             raise Error("top_two needs at least two scores per row")
-        if self.numel() > Int(Int32.MAX) + 1:
+        if self.numel() > Int(Int32.max) + 1:
             raise Error("top_two flat gather indices must fit in Int32")
         var shape = self.shape()
         var width = shape.pop()
@@ -977,7 +979,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
                     continue
                 var j = (row // count * extent + k) * inner + i % inner
                 comptime if scatter:
-                    _ = Atomic[Self.S].fetch_add[ordering=Ordering.RELAXED](dst.unsafe_offset(j), src[unsafe_offset=i])
+                    _ = Atomic[Self.S].fetch_add[ordering=Ordering.relaxed](dst.unsafe_offset(j), src[unsafe_offset=i])
                 else:
                     dst[unsafe_offset=i] = src[unsafe_offset=j]
 
@@ -1063,7 +1065,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
             var w = other.expand(batch + List(b[s:])) if b[:s] != batch[:] else other.copy()
             return x.matmul[compute](w, transpose_a=transpose_a, transpose_b=transpose_b, bias=bias)
         var inputs: List[Self] = [self.copy(), other.copy()]
-        if case .Some(extra) = bias:
+        if case .some(extra) = bias:
             if extra.ndim() != 1 or extra.numel() != n or extra.device() != self.device():
                 raise Error("matmul bias must match output columns and device")
             inputs.append(extra.copy())
@@ -1127,7 +1129,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         if not self.node[].tracked:
             raise Error("backward on an untracked tensor")
         if self.node[].op == LEAF:
-            if case .Some(prior) = self.node[].grad:
+            if case .some(prior) = self.node[].grad:
                 self.node[].grad = Self(prior.copy())._map[ADD](gradient).node.copy()
             else:
                 self.node[].grad = gradient._unary[AFFINE](1).node.copy()
@@ -1157,7 +1159,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
                 var update = grads[j].value().copy()
                 if update.requires_grad() or update.node[].shape != p.shape or update.node[].device != p.device:
                     raise Error("a VJP must return untracked gradients matching each input")
-                if case .Some(prior) = p.grad:
+                if case .some(prior) = p.grad:
                     update = Self(prior.copy())._map[ADD](update)
                 elif p.op == LEAF and held.insert(Int(Pointer(to=update.node[].buf[]))):
                     # Mutable leaf gradients must be separate from inputs, seeds and each other.
@@ -1180,7 +1182,7 @@ def _matmul[compute: DType](
         comptime left, right = (i & 2) != 0, (i & 1) != 0
         if ta == left and tb == right:
             comptime if compute == .bfloat16:
-                comptime if _has_sm_8x_or_newer():
+                comptime if gpu_target_available() and default_accelerator()._is_sm_8x_or_newer():
                     if d.is_gpu and bf16_gemm[left, right](d, x, y, z, m, n, k, batches, bias):
                         return True
                 # Preserve input rounding when native execution is unavailable.
@@ -1259,7 +1261,7 @@ def _adjoint[dt: DType](
         return [hit._map[MUL](g._map[DIV](count))]
     if op == RESHAPE:
         return [g.reshape(a.shape())]
-    if case .Some(saved) = res.node[].indices:
+    if case .some(saved) = res.node[].indices:
         var ids = Tensor[.int32](saved.copy())
         comptime if dt == .float32:
             if op == GROUPED:

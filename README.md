@@ -7,11 +7,13 @@ Mojo specializes the kernels at compile time. There is no separate JIT.
 
 ```sh
 pixi run --locked test              # CPU and any GPU the compiler detects
+pixi run --locked test-cpu          # explicit accelerator-free build
+pixi run --locked test-package      # isolated compiled consumers
 pixi run --locked ramp -- cpu
 pixi run --locked ramp -- gpu       # requires a GPU
 ```
 
-The lockfile pins Mojo 1.2.0 and MAX 26.7.0. The suite includes 45 small
+The lockfile pins Mojo 1.3.0 and MAX 26.8.0. The suite includes 45 small
 [training probes](#architecture-ramp). See [measurements](benchmarks/steps.md)
 for full-step times, correctness checks and bottlenecks on Ryzen, Intel,
 Apple silicon and NVIDIA. The [persistent engineering prompt](docs/astra.md)
@@ -108,6 +110,11 @@ through submission on the same stream.
 ## Devices and execution
 
 `Device()` uses MAX's CPU context. `Device.gpu()` requires an accelerator.
+Use `comptime if gpu_target_available():` before compiling accelerator-only
+work. This tests MAX's target table, including an explicit
+`--target-accelerator=none` build. `device.gpu_context()` returns a handle
+to the same accelerator stream and raises on a CPU device. Complete work
+on that stream before reusing borrowed storage.
 Copies of a device share stream, inference mode and optional storage cache.
 For inference with trainable weights, `with device.no_grad():` suppresses
 new graph edges and saved tensors. Set `training=False` separately on

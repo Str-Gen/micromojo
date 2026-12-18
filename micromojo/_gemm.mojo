@@ -6,9 +6,10 @@ has its two stored dimensions exchanged. MAX may select a platform library.
 
 from std.math import align_up, ceildiv
 from std.algorithm import tile
-from std.sys import has_accelerator, simd_width_of
+from std.sys import simd_width_of
+from .device import gpu_target_available
 from std.runtime import parallelism_level
-from std.sys.info import _has_sm_8x_or_newer, default_accelerator
+from max.gpu.host.info import default_accelerator
 from std.memory import ArcPointer, stack_allocation
 from std.utils import StaticTuple
 from max.gpu import MAX_THREADS_PER_BLOCK_METADATA, block_idx, global_idx, thread_idx
@@ -27,7 +28,7 @@ from linalg.transpose import _process_tile
 comptime _Buffer = DeviceBuffer[.float32]
 comptime _Read = ImmPointer[Float32, ImmUntrackedOrigin]
 comptime _Write = MutPointer[Float32, MutUntrackedOrigin]
-comptime _SharedPtr = MutPointer[Float32, MutUntrackedOrigin, address_space=AddressSpace.SHARED]
+comptime _SharedPtr = MutPointer[Float32, MutUntrackedOrigin, address_space=AddressSpace.shared]
 comptime _Vec = SIMD[.float32, 4]
 
 # Each warp covers 64×32 values on the larger tiles. The portable
@@ -39,7 +40,7 @@ comptime _threads[size: Int, vec: Bool, ta: Bool] = (
 )
 
 
-@always_inline
+@inline(.always)
 def _load_frags[edge: Int](
     a: _SharedPtr, b: _SharedPtr, offset: Int,
 ) -> Tuple[SIMD[.float32, edge], SIMD[.float32, edge]]:
@@ -51,7 +52,7 @@ def _load_frags[edge: Int](
     return left, right
 
 
-@always_inline
+@inline(.always)
 def _tile_coords(tile: Int, tiles_m: Int, tiles_n: Int) -> Tuple[Int, Int, Int]:
     """Visit columns within a strip of tile rows to share A and B panels in L2."""
     comptime strip = 16
@@ -62,7 +63,7 @@ def _tile_coords(tile: Int, tiles_m: Int, tiles_n: Int) -> Tuple[Int, Int, Int]:
     return (batch, first + within % height, within // height)
 
 
-@always_inline
+@inline(.always)
 def _store4[vec: Bool](c: _Write, index: Int, col: Int, remaining: Int, var value: _Vec, beta: Float32, prior: _Write):
     """The vector variant has four valid columns. Mask the last scalar group."""
     var dst = c.unsafe_offset(index)
@@ -105,7 +106,7 @@ def _gemm_kernel[transpose_a: Bool, transpose_b: Bool, vec: Bool, size: Int](
     )
 
 
-@always_inline
+@inline(.always)
 def _multiply_tile[transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size: Int = _TILE](
     a: _Read, b: _Read, c: _Write, partial: _Write, a_base: Int, b_base: Int, c_base: Int,
     rows: Int, cols: Int, depth: Int, row0: Int, col0: Int, var k_start: Int, k_stop: Int,
@@ -114,7 +115,7 @@ def _multiply_tile[transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size
     # Teams share small tiles, splitting K and merging within the block.
     comptime small = size <= _TILE
     comptime edge = 4 if small else 8
-    comptime pipelined = _has_sm_8x_or_newer()
+    comptime pipelined = default_accelerator()._is_sm_8x_or_newer()
     comptime threads = (size // edge) ** 2
     comptime groups = _threads[size, vec, transpose_a] // threads
     comptime stages = (4 if pipelined else 1) if size == _TILE else (2 if size == 128 else 3)
@@ -130,7 +131,7 @@ def _multiply_tile[transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size
     comptime pitch = size + 8
     comptime slice_size = BK * pitch
     comptime plane = stages * slice_size
-    var shared = stack_allocation[2 * groups * plane, Float32, address_space=.SHARED, alignment=16]()
+    var shared = stack_allocation[2 * groups * plane, Float32, address_space=.shared, alignment=16]()
     var As, Bs = shared.unsafe_offset(part * plane), shared.unsafe_offset((part + groups) * plane)
     var x0 = a.unsafe_offset(a_base + (k_start * rows + row0 if transpose_a else row0 * depth + k_start))
     var y0 = b.unsafe_offset(b_base + (col0 * depth + k_start if transpose_b else k_start * cols + col0))
@@ -143,7 +144,7 @@ def _multiply_tile[transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size
         comptime lanes = size // width
         var start, extent = (row0, rows) if left else (col0, cols)
         var row_step, k_step = (depth, 1) if along_k else (1, extent)
-        var src = (x0 if left else y0).unsafe_address_space_cast[AddressSpace.GLOBAL]()
+        var src = (x0 if left else y0).unsafe_address_space_cast[AddressSpace.global]()
         var dst = (As if left else Bs).unsafe_offset(stage)
         comptime if left:
             x0 = x0.unsafe_offset(BK * k_step)
@@ -237,7 +238,7 @@ def _tail_splits(tiles: Int, slots: Int, k: Int, grain: Int) -> Int:
     return best
 
 
-@always_inline
+@inline(.always)
 def _group[weight_grad: Bool](
     offsets: ImmPointer[Int32, _], e: Int, width: Int, n: Int, total: Int,
 ) -> Tuple[Int, Int, Int, Int, Int]:
@@ -279,10 +280,10 @@ def grouped_gemm[ta: Bool, tb: Bool](
     if total == 0:
         return
     if device.is_gpu:
-        comptime if has_accelerator():
+        comptime if gpu_target_available():
             var rows = width if ta else ceildiv(total, groups)
             var tiles = ceildiv(rows, _TILE)
-            device.ctx[].enqueue_function[_grouped_kernel[ta, tb]](
+            device.gpu_context().enqueue_function[_grouped_kernel[ta, tb]](
                 a, b, c, offsets, Int64(total), Int64(width), Int64(n), Int64(tiles),
                 grid_dim=groups * tiles * ceildiv(n, _TILE), block_dim=_threads[_TILE, False, ta],
             )
@@ -303,13 +304,13 @@ def gpu_gemm[ta: Bool, tb: Bool](
     bias: Optional[ArcPointer[_Buffer]] = None,
 ) raises -> Bool:
     """Return whether the kernel included the requested column bias."""
-    ref ctx = device.ctx[]
+    var ctx = device.gpu_context()
     comptime if not tb:
         # MAX gives adjacent lanes adjacent outputs, with no tail masks.
-        comptime lanes = DeviceContext.default_device_info.warp_size
+        comptime lanes = DeviceContext[].default_device_info.warp_size
         if (m == batches == 1 and alpha == 1 and beta == 0 and min(n, k) >= 128
-            and n % lanes == k % lanes == 0 and n * k <= Int(Int32.MAX)
-            and ctx.get_attribute(DeviceAttribute.MAX_THREADS_PER_BLOCK) >= 1024):
+            and n % lanes == k % lanes == 0 and n * k <= Int(Int32.max)
+            and ctx.device().get_attribute(DeviceAttribute.MAX_THREADS_PER_BLOCK) >= 1024):
             comptime kernel = gevm_kernel[.float32, .float32, .float32, tile_size=1024]
             ctx.enqueue_function[kernel](c, a, b, Int32(1), Int32(n), Int32(k), grid_dim=n // lanes, block_dim=1024)
             return False
@@ -358,7 +359,7 @@ def gpu_gemm[ta: Bool, tb: Bool](
 
         device.rows(m * n * batches, k, dot)
         return Bool(bias)
-    var sms = max(ctx.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT), 1)
+    var sms = max(ctx.device().get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT), 1)
     var tiles = ceildiv(m, _TILE) * ceildiv(n, _TILE) * batches
 
     def launch[vec: Bool, size: Int]() raises {imm} -> Bool:
@@ -374,7 +375,7 @@ def gpu_gemm[ta: Bool, tb: Bool](
         var dp_tiles = blocks - tail_tiles
         var scratch = device._storage[.float32](splits * tail_tiles * size * size) if tail_tiles else ArcPointer(c.copy())
         ref partial = scratch[]
-        device.ctx[].enqueue_function[kernel](
+        device.gpu_context().enqueue_function[kernel](
             a, b, c, partial, Int64(m), Int64(n), Int64(k), alpha, beta, prior,
             Int64(dp_tiles), Int64(max(1, tail_tiles)), Int64(k_chunk),
             grid_dim=dp_tiles + tail_tiles * splits,
@@ -410,7 +411,7 @@ def gpu_gemm[ta: Bool, tb: Bool](
         _ = scratch^
         return Bool(bias)
 
-    comptime if _has_sm_8x_or_newer():
+    comptime if default_accelerator()._is_sm_8x_or_newer():
         def aligned(size: Int) {imm} -> Bool:
             return k % BK == m % (4 if ta else size) == n % (size if tb else 4) == 0
 
@@ -447,7 +448,7 @@ def _transpose_into(
 
 def _max_one[tb: Bool, target: StaticString = "cpu"](
     a: ImmPointer[Float32, _], b: ImmPointer[Float32, _], c: MutPointer[Float32, _],
-    m: Int, n: Int, k: Int, ctx: Optional[DeviceContext] = None,
+    m: Int, n: Int, k: Int, ctx: DeviceContext.Optional = DeviceContext.NoneValue,
 ) raises:
     var x = TileTensor(a, row_major(Int64(m), Int64(k))).as_imm()
     var y = TileTensor(b, row_major(Int64(n if tb else k), Int64(k if tb else n))).as_imm()
@@ -464,18 +465,18 @@ def _max_one[tb: Bool, target: StaticString = "cpu"](
                 type_of(z).Engine, type_of(x).Engine, type_of(y).Engine, tb, BLOCK_M=bm, BLOCK_N=bn,
             ]
             ctx.value().enqueue_function[kernel](
-                z, x, y, Int32(m), Int32(n), Int32(k), host_arg=no_epilogue_fn, host_arg2=no_compute_fn,
+                z, x, y, Int32(m), Int32(n), Int32(k), no_epilogue_fn, no_compute_fn,
                 grid_dim=(ceildiv(n, bn), ceildiv(m, bm)), block_dim=128,
             )
 
         comptime if tb:
             launch[64, 32]()
         else:
-            if m * n < 8 * 64 * 64 * DeviceContext.default_device_info.sm_count:
+            if m * n < 8 * 64 * 64 * DeviceContext[].default_device_info.sm_count:
                 return launch[32, 64]()
             launch[64, 64]()
     else:
-        matmul[target=target, transpose_b=tb](z, x, y, ctx)
+        matmul[transpose_b=tb](z, x, y, ctx)
 
 
 def _panels[ta: Bool, tb: Bool, pack_a: Bool = False](
@@ -611,7 +612,7 @@ def gemm[transpose_a: Bool, transpose_b: Bool](
     """Compute a row-major batch. Return whether the column bias was applied."""
     if m * n * batches:
         if device.is_gpu:
-            comptime if has_accelerator():
+            comptime if gpu_target_available():
                 return gpu_gemm[transpose_a, transpose_b](device, a, b, c, m, n, k, batches, bias=bias)
         else:
             cpu_gemm[transpose_a, transpose_b](device, ptr(a), ptr(b), ptr(c), m, n, k, batches)

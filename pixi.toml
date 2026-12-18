@@ -9,11 +9,14 @@ channels = [
 platforms = ["linux-64", "osx-arm64"]
 
 [dependencies]
-mojo = "==1.2.0"
-max-core = "==26.7.0"
-mojo-compiler = "==1.2.0"
+mojo = "==1.3.0"
+max-core = "==26.8.0"
+mojo-compiler = "==1.3.0"
 
 [tasks]
+package = "mkdir -p build && mojo precompile micromojo -o build/micromojo.mojoc"
+test-package = { cmd = "bash scripts/check_package.sh", depends-on = ["package"] }
+test-cpu = "mkdir -p build && mojo build --target-accelerator=none -O3 -I . -I examples tests/run.mojo -o build/tests-cpu && build/tests-cpu"
 build-yolov8 = "mkdir -p build && mojo build -O3 -I . examples/yolov8.mojo -o build/yolov8"
 yolov8 = { cmd = "PYTHONPATH=build/yolopy build/yolov8", depends-on = ["build-yolov8"] }
 # End-to-end check: pixi run mnist -- [linear|cnn] [cpu|gpu] [steps]

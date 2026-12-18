@@ -14,7 +14,7 @@ comptime F = Tensor[.float32]
 
 
 def measure[ta: Bool, tb: Bool](d: Device, n: Int, repeats: Int) raises:
-    ref ctx = d.ctx[]
+    var ctx = d.gpu_context()
     # Dyadic inputs keep every partial sum exactly representable even at K=4096.
     var x = F([Float32((i * 3) % 31 - 15) / 32 for i in range(n * n)], [n, n], d)
     var y = F([Float32((i * 7) % 37 - 18) / 32 for i in range(n * n)], [n, n], d)
@@ -113,7 +113,7 @@ def main() raises:
         raise Error("usage: products [positive reps|trace] [128|256|1024|2048|4096]")
     var sizes: List[Int] = [Int(args[2])] if len(args) > 2 else [1024, 2048, 4096]
     var d = Device.gpu(cache_bytes=256 << 20)
-    with d.ctx[].push_context() as active:
+    with d.gpu_context().push_context() as active:
         for n in sizes:
             if profile:
                 trace(d, n)

@@ -145,7 +145,7 @@ def fused[f: Expression, dt: DType, *, mean: Bool = False](
     x: Tensor[dt], *, bias: Optional[Tensor[dt]] = None,
 ) raises -> Tensor[dt]:
     """Evaluate f(x + bias) with an optional last-axis bias and optional mean."""
-    if case .Some(b) = bias:
+    if case .some(b) = bias:
         if b.ndim() != 1 or not x.ndim() or b.numel() != x.node[].shape[x.ndim() - 1] or x.device() != b.device():
             raise Error("bias must match the last axis and device")
         comptime if mean:

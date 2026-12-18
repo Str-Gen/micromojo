@@ -1,6 +1,6 @@
 """Fixed-buffer replay with changing input data, weights, moments and gradients."""
 
-from std.sys import has_accelerator
+from micromojo import gpu_target_available
 from std.testing import assert_equal, assert_raises
 from micromojo import AdamW, Device, RNG, Tensor, cross_entropy
 from micromojo.nn import gelu
@@ -54,9 +54,9 @@ def main() raises:
 
     with assert_raises():
         _ = Device().capture(empty)
-    comptime if has_accelerator():
+    comptime if gpu_target_available():
         var d = Device.gpu(cache_bytes=16 << 20)
-        if d.ctx[].api() != "cuda" and d.ctx[].api() != "hip":
+        if d.gpu_context().api() != "cuda" and d.gpu_context().api() != "hip":
             with assert_raises():
                 _ = d.capture(empty)
             return

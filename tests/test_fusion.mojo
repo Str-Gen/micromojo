@@ -1,7 +1,7 @@
 """A new composite scalar expression, its seeded VJP and graph ownership."""
 
 from std.math import exp, log1p, tanh
-from std.sys import has_accelerator
+from micromojo import gpu_target_available
 from std.testing import assert_equal, assert_raises, assert_true
 from micromojo import Device, Dual, Tensor, fused
 from micromojo.nn import silu, swiglu
@@ -218,5 +218,5 @@ def check(device: Device) raises:
 
 def main() raises:
     check(Device())
-    comptime if has_accelerator():
+    comptime if gpu_target_available():
         check(Device.gpu())

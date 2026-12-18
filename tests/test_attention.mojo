@@ -1,7 +1,7 @@
 """Check online attention against the original dense equation, including VJPs."""
 
 from std.math import sqrt
-from std.sys import has_accelerator
+from micromojo import gpu_target_available
 from std.testing import assert_equal, assert_raises
 from micromojo import Device, RNG, Tensor
 from micromojo.nn import log_softmax, scaled_dot_product_attention
@@ -135,5 +135,5 @@ def check(device: Device) raises:
 
 def main() raises:
     check(Device())
-    comptime if has_accelerator():
+    comptime if gpu_target_available():
         check(Device.gpu())

@@ -1,6 +1,6 @@
 """Compare row kernels with unfused equations on full and partial vectors."""
 
-from std.sys import has_accelerator
+from micromojo import gpu_target_available
 from std.testing import assert_equal, assert_raises, assert_true
 from micromojo import Device, RNG, Tensor
 from micromojo.nn import cross_entropy, layer_norm, l2_norm, log_softmax, rms_norm, softmax
@@ -72,5 +72,5 @@ def check(device: Device) raises:
 
 def main() raises:
     check(Device())
-    comptime if has_accelerator():
+    comptime if gpu_target_available():
         check(Device.gpu())

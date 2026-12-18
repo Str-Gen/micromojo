@@ -70,7 +70,7 @@ struct LatentAttention(Model):
             var start = h * (d + 4)
             var q = queries.narrow(-1, start, d)
             var r = rope(queries.narrow(-1, start + d, 4), angle)
-            if case .Some(mask) = dense_mask:
+            if case .some(mask) = dense_mask:
                 var c = cache.narrow(-1, 0, rank)
                 var k = F32.cat([c @ self.keys[h], cache.narrow(-1, rank, 4)], -1)
                 var scores = F32.cat([q^, r^], -1).matmul(k, transpose_b=True) / sqrt(Float64(d + 4))

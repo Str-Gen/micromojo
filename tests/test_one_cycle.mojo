@@ -1,7 +1,7 @@
 """Schedule boundaries and optimizer updates against scalar recurrences."""
 
 from std.math import sqrt
-from std.sys import has_accelerator
+from micromojo import gpu_target_available
 from std.testing import assert_equal, assert_true, assert_raises
 from micromojo import AdamW, Device, LAMB, LARS, Muon, OneCycle, SGD, Tensor, clip_grad_norm
 
@@ -310,7 +310,7 @@ def main() raises:
     test_trust(device)
     test_invalid_state(device)
     test_groups(device)
-    comptime if has_accelerator():
+    comptime if gpu_target_available():
         var gpu = Device.gpu()
         test_clipping(gpu)
         test_updates(gpu)

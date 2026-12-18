@@ -1,6 +1,6 @@
 """Check GEMM against scalar products in storage order."""
 
-from std.sys import has_accelerator
+from micromojo import gpu_target_available
 from std.testing import assert_equal
 from micromojo import Device
 from micromojo._gemm import gemm, gpu_gemm
@@ -17,7 +17,7 @@ def check[ta: Bool, tb: Bool](
     var y = device.upload(b)
     var z = device.upload(c)
     if device.is_gpu:
-        comptime if has_accelerator():
+        comptime if gpu_target_available():
             _ = gpu_gemm[ta, tb](device, x, y, z, m, n, k, batches, alpha, beta)
     else:
         _ = gemm[ta, tb](device, x, y, z, m, n, k, batches)
@@ -97,5 +97,5 @@ def run(device: Device) raises:
 
 def main() raises:
     run(Device())
-    comptime if has_accelerator():
+    comptime if gpu_target_available():
         run(Device.gpu())

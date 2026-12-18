@@ -1,7 +1,7 @@
 """One Linear / cross-entropy / AdamW step with BF16 matrix operands."""
 
 from std.memory import bitcast
-from std.sys import has_accelerator
+from micromojo import gpu_target_available
 from std.testing import assert_equal, assert_raises, assert_true
 from micromojo import AdamW, Conv2d, Device, Linear, RNG, Tensor, cross_entropy
 from micromojo.nn import log_softmax
@@ -206,5 +206,5 @@ def check(device: Device) raises:
 
 def main() raises:
     check(Device())
-    comptime if has_accelerator():
+    comptime if gpu_target_available():
         check(Device.gpu())

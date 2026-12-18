@@ -1,6 +1,6 @@
 """Compile once and exercise the complete library and architecture ramp."""
 
-from std.sys import has_accelerator
+from micromojo import gpu_target_available
 import architecture_ramp
 import test_attention
 import test_bf16
@@ -34,6 +34,6 @@ def main() raises:
     test_sequence.main()
     test_yolov8.main()
     architecture_ramp.run(False)
-    comptime if has_accelerator():
+    comptime if gpu_target_available():
         architecture_ramp.run(True)
     print("All checks passed")

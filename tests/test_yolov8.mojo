@@ -1,4 +1,4 @@
-from std.sys import has_accelerator
+from micromojo import gpu_target_available
 from std.testing import assert_equal
 
 from micromojo import Device, Tensor
@@ -31,5 +31,5 @@ def check(device: Device) raises:
 
 def main() raises:
     check(Device())
-    comptime if has_accelerator():
+    comptime if gpu_target_available():
         check(Device.gpu())

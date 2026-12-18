@@ -8,9 +8,9 @@ from std.algorithm import tile
 from std.atomic import Atomic
 from std.memory import ArcPointer, stack_allocation
 from std.runtime import parallelism_level
-from std.sys import has_accelerator, simd_width_of, size_of
-from std.sys.info import default_accelerator
-from std.utils import IndexList
+from std.sys import simd_width_of, size_of
+from max.gpu.host.info import default_accelerator, try_default_accelerator_succeeds
+from std.utils import IndexList, Variant
 from std.math import ceildiv
 from max.gpu import WARP_SIZE, barrier, block_idx, global_idx, thread_idx
 from max.gpu.primitives import warp
@@ -26,9 +26,16 @@ comptime Kernel = (def[width: Int, alignment: Int = 1](Coord[...]) -> None)
 comptime RowKernel = def[lanes: Int](Int, Int) -> None
 
 
+def gpu_target_available() -> Bool:
+    """Return whether this build has a usable MAX accelerator target."""
+    # A nonempty architecture such as --target-accelerator=none can make
+    # std.sys.has_accelerator() true even when MAX has no target entry.
+    return try_default_accelerator_succeeds()
+
+
 def _gpu_supports[dt: DType]() -> Bool:
     # Metal cannot lower FP64 arithmetic, even in an unused GPU branch.
-    comptime if has_accelerator():
+    comptime if gpu_target_available():
         return dt != .float64 or not default_accelerator().is_apple_gpu()
     return False
 
@@ -90,35 +97,61 @@ struct _NoGrad(Movable):
         return False
 
 
+comptime _Context = Variant[DeviceContext.CPU, DeviceContext[] if gpu_target_available() else NoneType]
+
+
 struct Device(Copyable, Equatable):
     """A CPU or GPU stream. Copies share the stream."""
 
     var is_gpu: Bool
     # Mojo drops fields in order. Cached buffers enqueue frees on this context.
     var _state: ArcPointer[_StreamState]
-    var ctx: ArcPointer[DeviceContext]
+    var _context: ArcPointer[_Context]
 
     def __init__(out self, *, gpu: Bool = False, ordinal: Int = 0, cache_bytes: Int = 0) raises:
         self._state = ArcPointer(_StreamState(cache_bytes))
         self.is_gpu = gpu
-        if gpu and not has_accelerator():
-            raise Error("Mojo could not detect a GPU")
-        self.ctx = ArcPointer(DeviceContext(ordinal) if gpu else DeviceContext(api="cpu"))
+        if gpu:
+            comptime if gpu_target_available():
+                self._context = ArcPointer(_Context(DeviceContext(ordinal)))
+            else:
+                raise Error("Mojo could not detect a GPU")
+        else:
+            self._context = ArcPointer(_Context(DeviceContext.cpu()))
+
+    def gpu_context(self) raises -> DeviceContext[]:
+        """Return the active accelerator stream. Only valid on a GPU device."""
+        if not self.is_gpu:
+            raise Error("a CPU device has no accelerator context")
+        return self._context[][DeviceContext[]].copy()
 
     @staticmethod
     def gpu(ordinal: Int = 0, *, cache_bytes: Int = 0) raises -> Self:
         return Self(gpu=True, ordinal=ordinal, cache_bytes=cache_bytes)
 
     def __eq__(self, other: Self) -> Bool:
-        var same_stream = Pointer(to=self.ctx[]) == Pointer(to=other.ctx[])
+        var same_stream = Pointer(to=self._context[]) == Pointer(to=other._context[])
         return self.is_gpu == other.is_gpu and (not self.is_gpu or same_stream)
 
     def name(self) -> String:
-        return self.ctx[].name() if self.is_gpu else "cpu"
+        comptime if gpu_target_available():
+            if self.is_gpu:
+                try:
+                    return self.gpu_context().device().get_name()
+                except:
+                    return "gpu"
+        return "cpu"
 
     def synchronize(self) raises:
         self._check_host_access()
-        self.ctx[].synchronize()
+        self._join()
+
+    def _join(self) raises:
+        comptime if gpu_target_available():
+            if self.is_gpu:
+                self.gpu_context().synchronize()
+                return
+        self._context[][DeviceContext.CPU].synchronize()
 
     def _check_host_access(self) raises:
         if self._state[].recording:
@@ -132,20 +165,23 @@ struct Device(Copyable, Equatable):
         """Record device work once on an exclusive stream. Host state is fixed."""
         if not self.is_gpu or self._state[].recording:
             raise Error("capture needs an idle GPU stream")
-        var stream = self.ctx[]
-        var saved = _Saved([])
+        comptime if not gpu_target_available():
+            raise Error("capture needs an idle GPU stream")
+        else:
+            var stream = self.gpu_context()
+            var saved = _Saved([])
 
-        def build[o: ImmOrigin](mut builder: DeviceGraphBuilder[o]) raises {imm}:
-            self.ctx[] = builder.recording_context()
-            self._state[].recording = saved.copy()
-            try:
-                body()
-            finally:
-                self._state[].recording = None
-                self.ctx[] = stream
+            def build[o: ImmOrigin](mut builder: DeviceGraphBuilder[o]) raises {imm}:
+                self._context[][DeviceContext[]] = builder.recording_context()
+                self._state[].recording = saved.copy()
+                try:
+                    body()
+                finally:
+                    self._state[].recording = None
+                    self._context[][DeviceContext[]] = stream
 
-        var graph = DeviceGraph.create(stream, build)
-        return Recording[Body](graph, saved^, body^)
+            var graph = DeviceGraph.create(stream, build)
+            return Recording[Body](graph, saved^, body^)
 
     def supports[dt: DType](self) -> Bool:
         """Check the device precision limit before requesting FP64 work."""
@@ -154,12 +190,17 @@ struct Device(Copyable, Equatable):
     def alloc[dt: DType](self, n: Int) raises -> DeviceBuffer[dt]:
         if not self.supports[dt]():
             raise Error("unsupported dtype on this accelerator")
-        var buf = self.ctx[].enqueue_create_buffer[dt](max(n, 1))
-        if case .Some(saved) = self._state[].recording:
-            # Buffer views retain their parent. Recordings must never borrow
-            # scratch from the eager stream's reusable buffer cache.
-            saved[].append(buf.create_sub_buffer[.uint8](0, len(buf) * size_of[Scalar[dt]]()))
-        return buf^
+        if not self.is_gpu:
+            return self._context[][DeviceContext.CPU].enqueue_create_buffer[dt](max(n, 1))
+        comptime if not gpu_target_available():
+            raise Error("GPU unavailable")
+        else:
+            var buf = self._context[][DeviceContext[]].enqueue_create_buffer[dt](max(n, 1))
+            if case .some(saved) = self._state[].recording:
+                # Buffer views retain their parent. Recordings must never borrow
+                # scratch from the eager stream's reusable buffer cache.
+                saved[].append(buf.create_sub_buffer[.uint8](0, len(buf) * size_of[Scalar[dt]]()))
+            return buf^
 
     def _storage[dt: DType](self, n: Int) raises -> ArcPointer[DeviceBuffer[dt]]:
         comptime if dt == .float32:
@@ -167,7 +208,10 @@ struct Device(Copyable, Equatable):
             var expected = Int32(0)
             if not cache.recording and 0 < n <= cache.capacity and cache.busy.compare_exchange(expected, 1):
                 try:
-                    return rebind[ArcPointer[DeviceBuffer[dt]]](cache.acquire(self.ctx[], n))
+                    comptime if gpu_target_available():
+                        if self.is_gpu:
+                            return rebind[ArcPointer[DeviceBuffer[dt]]](cache.acquire(self.gpu_context(), n))
+                    return rebind[ArcPointer[DeviceBuffer[dt]]](cache.acquire(self._context[][DeviceContext.CPU], n))
                 finally:
                     cache.busy.store(0)
         return ArcPointer(self.alloc[dt](n))
@@ -176,10 +220,16 @@ struct Device(Copyable, Equatable):
         self._check_host_access()
         var buf = self.alloc[dt](len(data))
         if data:
-            self.ctx[].enqueue_copy(buf, data.unsafe_ptr())
+            comptime if gpu_target_available():
+                if self.is_gpu:
+                    self.gpu_context().enqueue_copy(buf, data.unsafe_ptr())
+                else:
+                    self._context[][DeviceContext.CPU].enqueue_copy(buf, data.unsafe_ptr())
+            else:
+                self._context[][DeviceContext.CPU].enqueue_copy(buf, data.unsafe_ptr())
         # Host copies are asynchronous on the CPU stream too: `data` must
         # outlive the copy.
-        self.ctx[].synchronize()
+        self._join()
         _ = data
         return buf^
 
@@ -189,17 +239,24 @@ struct Device(Copyable, Equatable):
             raise Error("the requested element count must match the buffer")
         var res = List[Scalar[dt]](length=n, fill=Scalar[dt](0))
         if n:
-            self.ctx[].enqueue_copy(res.unsafe_ptr(), buf)
-        self.ctx[].synchronize()
+            comptime if gpu_target_available():
+                if self.is_gpu:
+                    self.gpu_context().enqueue_copy(res.unsafe_ptr(), buf)
+                else:
+                    self._context[][DeviceContext.CPU].enqueue_copy(res.unsafe_ptr(), buf)
+            else:
+                self._context[][DeviceContext.CPU].enqueue_copy(res.unsafe_ptr(), buf)
+        self._join()
         return res^
 
-    def _parallel[F: def(Int) -> None](self, f: F, count: Int) raises:
+    def _parallel[F: ImplicitlyCopyable & def(Int) -> None](self, f: F, count: Int) raises:
         """Run CPU tasks on this stream and join before their captures expire."""
         if count == 1:
             f(0)
         elif count > 1:
-            self.ctx[].enqueue_cpu_range(f, count)
-            self.ctx[].synchronize()
+            ref cpu = self._context[][DeviceContext.CPU]
+            cpu.enqueue_cpu_range(f, count)
+            cpu.synchronize()
 
     def _chunks[F: def(Int, Int) -> None](self, n: Int, cost: Int, f: F) raises:
         """Split nonempty work into contiguous ranges. Keep small kernels local."""
@@ -231,7 +288,7 @@ struct Device(Copyable, Equatable):
                         for j in range(i, n):
                             f[1](Coord(j))
 
-                self.ctx[].enqueue_function(kernel, grid_dim=ceildiv(n, 256 * gpu_width), block_dim=256)
+                self._context[][DeviceContext[]].enqueue_closure(kernel, grid_dim=ceildiv(n, 256 * gpu_width), block_dim=256)
             else:
                 raise Error("unsupported dtype on this accelerator")
             return
@@ -252,14 +309,14 @@ struct Device(Copyable, Equatable):
             return
         if self.is_gpu:
             comptime if _gpu_supports[dt]():
-                comptime lanes = DeviceContext.default_device_info.warp_size
+                comptime lanes = DeviceContext[].default_device_info.warp_size
                 comptime for i in range((2 if wide else 1) if block_threshold else 0):
                     comptime threads = 512 if wide and not i else 128
                     if cost >= block_threshold * (threads // 128):
                         def kernel() {var}:
                             f[threads](block_idx.x, thread_idx.x)
 
-                        self.ctx[].enqueue_function(kernel, grid_dim=count, block_dim=threads)
+                        self._context[][DeviceContext[]].enqueue_closure(kernel, grid_dim=count, block_dim=threads)
                         return
 
                 def group() {var}:
@@ -267,7 +324,7 @@ struct Device(Copyable, Equatable):
                     if row < count:
                         f[lanes](row, lane)
 
-                self.ctx[].enqueue_function(group, grid_dim=ceildiv(count * lanes, 256), block_dim=256)
+                self._context[][DeviceContext[]].enqueue_closure(group, grid_dim=ceildiv(count * lanes, 256), block_dim=256)
                 return
 
             raise Error("unsupported dtype on this accelerator")
@@ -279,7 +336,7 @@ struct Device(Copyable, Equatable):
         self._chunks(count, cost, chunk)
 
 
-@always_inline
+@inline(.always)
 def offset(i: Int, shape: Dims, strides: Dims) -> Int:
     """Storage offset of row-major element `i` of `shape` under `strides`."""
     var o, r = 0, i
@@ -309,18 +366,18 @@ def strides_for(shape: List[Int], res: List[Int] = []) -> Dims:
     return s
 
 
-@always_inline
+@inline(.always)
 def ptr[dt: DType](buf: DeviceBuffer[dt]) -> Ptr[dt]:
     """The caller keeps a handle to the shared allocation alive through launch."""
     return buf.unsafe_ptr().unsafe_mut_cast[True]().unsafe_origin_cast[MutUntrackedOrigin]()
 
 
-@always_inline
+@inline(.always)
 def ptr[dt: DType](buf: ArcPointer[DeviceBuffer[dt]]) -> Ptr[dt]:
     return ptr(buf[])
 
 
-@always_inline
+@inline(.always)
 def _load[w: Int, full: Bool, dt: DType](p: Pointer[Scalar[dt], ...], row: Int, d: Int, col: Int) -> SIMD[dt, w]:
     # SAFETY: row is in bounds. Missing lanes contribute zero to dot products.
     comptime if full and w >= 4 and dt == .float32:
@@ -334,7 +391,7 @@ def _load[w: Int, full: Bool, dt: DType](p: Pointer[Scalar[dt], ...], row: Int, 
     return v
 
 
-@always_inline
+@inline(.always)
 def _store[w: Int, dt: DType](p: Ptr[dt], row: Int, d: Int, col: Int, v: SIMD[dt, w]):
     if col + w <= d:
         p.unsafe_offset(row * d + col).unsafe_store(v)
@@ -343,7 +400,7 @@ def _store[w: Int, dt: DType](p: Ptr[dt], row: Int, d: Int, col: Int, v: SIMD[dt
             p[unsafe_offset=row * d + col + j] = v[j]
 
 
-@always_inline
+@inline(.always)
 def _merge[groups: Int, team: Int, w: Int, dt: DType](x: SIMD[dt, w]) -> SIMD[dt, w]:
     var result = x
     comptime if team < WARP_SIZE:
@@ -353,7 +410,7 @@ def _merge[groups: Int, team: Int, w: Int, dt: DType](x: SIMD[dt, w]) -> SIMD[dt
         # Shuffle within warps first. Team zero keeps its sum in registers.
         comptime span = max(WARP_SIZE, team)
         comptime count = groups * team // span - 1
-        var tmp = stack_allocation[count * team * w, Scalar[dt], address_space=.SHARED, alignment=16]()
+        var tmp = stack_allocation[count * team * w, Scalar[dt], address_space=.shared, alignment=16]()
         var lane = thread_idx.x
         if lane >= span and lane % span < team:
             tmp.unsafe_offset(((lane // span - 1) * team + lane % span) * w).unsafe_store(result)

@@ -1,6 +1,6 @@
 """Packed expert execution on both Device targets."""
 
-from std.sys import has_accelerator
+from micromojo import gpu_target_available
 from std.testing import assert_equal, assert_true
 from micromojo import AdamW, Device, RNG, Tensor
 from micromojo.nn import ExpertRoutes
@@ -140,5 +140,5 @@ def check(device: Device) raises:
 
 def main() raises:
     check(Device())
-    comptime if has_accelerator():
+    comptime if gpu_target_available():
         check(Device.gpu())

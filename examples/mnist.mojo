@@ -96,7 +96,7 @@ def train[M: Model](
         var loss = cross_entropy(model(xy[0]), xy[1])
         opt.zero_grad()
         loss.backward()
-        if case .Some(limit) = max_norm:
+        if case .some(limit) = max_norm:
             _ = clip_grad_norm(opt.params, limit)
         opt.step()
         if step % 100 == 0 or step == steps - 1:

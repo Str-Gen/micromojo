@@ -1,7 +1,8 @@
 """Compare one residual block with local backward replay. Pass eager or replay for profiling."""
 
 from std.collections import Set
-from std.sys import argv, has_accelerator, size_of
+from std.sys import argv, size_of
+from micromojo import gpu_target_available
 from std.testing import assert_equal, assert_true
 from std.time import perf_counter_ns
 from micromojo import AdamW, Device, RNG, cross_entropy
@@ -117,5 +118,5 @@ def main() raises:
         _ = run(Device.gpu(), args[1] == "replay", 5)
         return
     check(Device())
-    comptime if has_accelerator():
+    comptime if gpu_target_available():
         check(Device.gpu())

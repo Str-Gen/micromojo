@@ -19,7 +19,7 @@ struct Live(Movable):
     def _bytes[dt: DType](buffers: List[WeakPointer[DeviceBuffer[dt]]]) -> Int:
         var n = 0
         for buffer in buffers:
-            if case .Some(b) = buffer.try_upgrade():
+            if case .some(b) = buffer.try_upgrade():
                 n += len(b[]) * 4
         return n
 

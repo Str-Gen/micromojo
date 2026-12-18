@@ -1,7 +1,7 @@
 """Round-trip a scheduled MNIST update through a real file."""
 
 from std.os import remove, rmdir
-from std.sys import has_accelerator
+from micromojo import gpu_target_available
 from std.tempfile import mkdtemp
 from std.testing import assert_equal, assert_raises
 from micromojo import Device, Tensor
@@ -59,7 +59,7 @@ def main() raises:
     var path = directory + "/linear"
     try:
         check(Device(), path)
-        comptime if has_accelerator():
+        comptime if gpu_target_available():
             check(Device.gpu(), path)
     finally:
         remove(path)

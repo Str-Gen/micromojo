@@ -11,7 +11,7 @@ from max.gpu.memory import external_memory
 from max.gpu.sync import barrier
 from layout import Coord, Idx, row_major, stack_allocation
 from layout.tile_iterator import TileTensorIter
-from layout.tile_layout import Layout as TileLayout
+from layout.layout import Layout as TileLayout
 from linalg.matmul.gpu._multistage_gemm_gpu import multistage_mma
 
 comptime _BF = DType.bfloat16
@@ -22,7 +22,7 @@ comptime _Input = ImmPointer[Float32, ImmUntrackedOrigin]
 comptime _Packed = ArcPointer[DeviceBuffer[.float32]]
 
 
-@always_inline
+@inline(.always)
 def _pack[dt: DType](
     src: _Input, dst: MutPointer[Scalar[dt], MutUntrackedOrigin],
     r: Int, k: Int, stride: Int, i: Int, transpose: Bool, padded: Int,
@@ -32,7 +32,7 @@ def _pack[dt: DType](
     var x, y = thread_idx.x, thread_idx.y
     var base = block_idx.z * r * k
     # Extra column keeps transposed reads in distinct shared memory banks.
-    var tile = stack_allocation[dtype=.float32, address_space=.SHARED](row_major[_PACK, _PACK + 1]())
+    var tile = stack_allocation[dtype=.float32, address_space=.shared](row_major[_PACK, _PACK + 1]())
     if transpose:
         comptime for t in range(0, _PACK, 8):
             var value: Float32 = 0
@@ -88,12 +88,12 @@ def _mma[bm: Int, bk: Int, stages: Int](
                        layout, bound=bm * k, stride=bk)
     comptime stage = row_major[bm, bk]()
     comptime size = bm * bk * stages
-    var sm = external_memory[Scalar[_BF], address_space=.SHARED, alignment=16]()
-    comptime Shared = TileTensorIter[_BF, type_of(stage), MutUntrackedOrigin, address_space=.SHARED, circular=True]
+    var sm = external_memory[Scalar[_BF], address_space=.shared, alignment=16]()
+    comptime Shared = TileTensorIter[_BF, type_of(stage), MutUntrackedOrigin, address_space=.shared, circular=True]
     var xs, ys = Shared(sm, stage, bound=size), Shared(sm.unsafe_offset(size), stage, bound=size)
     comptime side = bm // 2
     comptime assert _THREADS == 4 * WARP_SIZE
-    var acc = stack_allocation[dtype=.float32, address_space=.LOCAL](
+    var acc = stack_allocation[dtype=.float32, address_space=.local](
         row_major[(side // 16) * (side // 8), 4]()).fill(0)
     multistage_mma[bm, bm, bk, side, side, _THREADS, stages, True](
         acc, left, right, xs, ys, k // bk)
@@ -157,7 +157,7 @@ def _direct[ta: Bool, tb: Bool](
 
 def _tile(m: Int, n: Int, batches: Int) -> Int:
     """Compare the work per SM including the last, possibly incomplete wave."""
-    comptime sms = DeviceContext.default_device_info.sm_count
+    comptime sms = DeviceContext[].default_device_info.sm_count
     var tiles = ceildiv(m, 64) * ceildiv(n, 64) * batches
     if 2 * tiles <= sms:
         return 32
@@ -173,7 +173,7 @@ def _pack_pair[dt: DType = _BF](
     comptime assert dt == _BF or dt == .float32
     comptime slots = 2 if dt == _BF else 1
     var pair = d._storage[.float32](batches * (rows + cols) * depth // slots)
-    d.ctx[].enqueue_function[_operands[dt]](
+    d.gpu_context().enqueue_function[_operands[dt]](
         a, b, pair[], Int64(m), Int64(n), Int64(k), Int64(depth), Int32(ta), Int32(tb), Int64(rows),
         grid_dim=(depth // _PACK, (rows + cols) // _PACK, batches), block_dim=(_PACK, 8),
     )
@@ -181,7 +181,7 @@ def _pack_pair[dt: DType = _BF](
 
 
 def _product(
-    ctx: DeviceContext, pair: _Packed, c: DeviceBuffer[.float32],
+    ctx: DeviceContext[], pair: _Packed, c: DeviceBuffer[.float32],
     m: Int, n: Int, depth: Int, batches: Int, tile: Int, bias: Optional[_Packed] = None,
 ) raises:
     var extra = bias.value().copy() if bias else pair.copy()
@@ -206,13 +206,13 @@ def bf16_gemm[ta: Bool, tb: Bool](
     var rows = (ceildiv(m, tile) + ceildiv(n, tile)) * tile
     if batches * depth * rows > max(1 << 20, 4 * batches * k * (m + n)):
         return False
-    ref ctx = d.ctx[]
-    if batches > ctx.get_attribute(DeviceAttribute.MAX_GRID_DIM_Z) or (
-        rows // _PACK > ctx.get_attribute(DeviceAttribute.MAX_GRID_DIM_Y)
+    var ctx = d.gpu_context()
+    if batches > ctx.device().get_attribute(DeviceAttribute.MAX_GRID_DIM_Z) or (
+        rows // _PACK > ctx.device().get_attribute(DeviceAttribute.MAX_GRID_DIM_Y)
     ):
         return False
     # Up to two waves of 16x16 blocks. Avoid the packing launch for short products.
-    var small = m * n * batches <= 2 * 16 * 16 * DeviceContext.default_device_info.sm_count
+    var small = m * n * batches <= 2 * 16 * 16 * DeviceContext[].default_device_info.sm_count
     if small and k <= 256 and m % 16 == n % 16 == k % 16 == 0:
         ctx.enqueue_function[_direct[ta, tb]](
             a, b, bias.value()[] if bias else b, c, Int64(m), Int64(n), Int64(k), Int32(Bool(bias)),
