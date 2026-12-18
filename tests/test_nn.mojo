@@ -28,6 +28,23 @@ def difference(a: Float32, b: Float32) -> Float32:
     return a - b
 
 
+def maximum(device: Device) raises:
+    var x = F32([-1, 2], [2, 1], device, requires_grad=True)
+    var y = F32([1, 2, -1], [1, 3], device, requires_grad=True)
+    var z = x.maximum(y)
+    close(z, [1, 2, -1, 2, 2, 2])
+    z.backward(F32([1, 2, 3, 4, 5, 6], [2, 3], device))
+    close(x.grad(), [1.5, 12.5])
+    close(y.grad(), [1, 4.5, 1.5])
+    x.zero_grad()
+    x.maximum(x).sum().backward()
+    close(x.grad(), [1, 1])
+    y.zero_grad()
+    x.detach().maximum(y).sum().backward()
+    close(y.grad(), [1, 1.5, 0.5])
+    close(x.grad(), [1, 1])
+
+
 def pointwise(device: Device) raises:
     # Exercise full SIMD vectors and a tail with distinct values in each lane.
     var data = [Float32(i - 16) for i in range(33)]
@@ -273,6 +290,7 @@ def check_dropout(device: Device) raises:
 
 
 def check(device: Device) raises:
+    maximum(device)
     pointwise(device)
     pointwise_conv(device)
     check_dropout(device)

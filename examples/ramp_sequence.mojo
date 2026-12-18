@@ -78,8 +78,8 @@ def online_softmax(q: F32, k: F32, v: F32) raises -> F32:
         var kt = k.narrow(1, t, 1)
         var vt = v.narrow(1, t, 1)
         var score = q.matmul(kt, transpose_b=True) * 0.5
-        # Treat stability shifts as constants; quotient invariance preserves gradients.
-        var next_max = maximum.maximum(score)
+        # A common stability shift cancels out of the quotient.
+        var next_max = maximum.maximum(score.detach())
         var correction = (maximum - next_max).exp()
         var probability = (score - next_max).exp()
         numerator = numerator * correction + probability * vt

@@ -14,26 +14,16 @@ from layout import Coord
 from .device import Device, Dims, MAX_RANK, Ptr, dims, offset, ptr, strides_for
 from ._gemm import gemm, grouped_gemm
 
-# Pointwise opcodes.
-comptime ADD = 1
-comptime SUB = 2
-comptime MUL = 3
-comptime DIV = 4
-comptime EQ = 5
-comptime GT = 6
-comptime AFFINE = 7  # a * s + t
-comptime EXP = 8
-comptime LOG = 9
-comptime SQRT = 10
-comptime RELU = 11
-comptime RELU_BACK = 12  # b where a > 0
-comptime MAXIMUM = 13
-comptime SOFTPLUS = 14
-comptime TANH = 15
-comptime SOFTPLUS_BACK = 16
-comptime AFFINE_RELU = 17
-comptime ADD_RELU = 18
-comptime SILU = 19
+# Pointwise opcodes. The reverse rules reuse the same pointwise kernels.
+comptime ADD, SUB, MUL, DIV = 1, 2, 3, 4
+comptime EQ, GT, MAXIMUM, MAX_SHARE = 5, 6, 7, 8
+comptime AFFINE, AFFINE_RELU, ADD_RELU = 9, 10, 11
+comptime EXP, LOG, ROUND_BF16 = 12, 13, 14
+comptime SQRT, SQRT_BACK, RELU, RELU_BACK = 15, 16, 17, 18
+comptime SOFTPLUS, SOFTPLUS_BACK = 19, 20
+comptime TANH, TANH_BACK, SQUARE, SQUARE_BACK = 21, 22, 23, 24
+comptime SILU = 25
+
 # Graph-only opcodes.
 comptime LEAF, SUM, MAX, MATMUL = 100, 101, 102, 106
 comptime RESHAPE, PERMUTE, EXPAND = 103, 104, 105
@@ -51,14 +41,16 @@ def _apply_unary[op: Int, dt: DType, w: Int](
 ) -> SIMD[dt, w]:
     comptime if op == AFFINE:
         return a * s + t
-    elif op == AFFINE_RELU:
-        return _apply_unary[RELU](_apply_unary[AFFINE](a, s, t), s, t)
-    elif op == RELU:
-        return max(a, SIMD[dt, w](0))
+    elif op == SQUARE:
+        return a * a
+    elif op == AFFINE_RELU or op == RELU:
+        return max(a * s + t if op == AFFINE_RELU else a, SIMD[dt, w](0))
     else:
         comptime assert dt.is_floating_point(), "transcendental functions need a float dtype"
         comptime if op == EXP:
             return exp(a)
+        elif op == ROUND_BF16:
+            return a.cast[.bfloat16]().cast[dt]()
         elif op == LOG:
             return log(a)
         elif op == SOFTPLUS:
@@ -88,6 +80,14 @@ def _apply[op: Int, dt: DType](a: Scalar[dt], b: Scalar[dt]) -> Scalar[dt]:
         return Scalar[dt](1) if a == b else Scalar[dt](0)
     elif op == GT:
         return Scalar[dt](1) if a > b else Scalar[dt](0)
+    elif op == MAX_SHARE:
+        return Float32(0.5).cast[dt]() if a == b else _apply[GT](a, b)
+    elif op == SQUARE_BACK:
+        return (a * b) * 2
+    elif op == TANH_BACK:
+        return b * (1 - a * a)
+    elif op == SQRT_BACK:
+        return b / (2 * a)
     elif op == SOFTPLUS_BACK:
         comptime assert dt.is_floating_point()
         # sigmoid(x) = 1 - exp(-softplus(x)), using the saved output.
@@ -128,6 +128,19 @@ def _broadcast(a: List[Int], b: List[Int]) raises -> List[Int]:
             raise Error("shapes do not broadcast")
         res[i] = y if x == 1 else x
     return res^
+
+
+@always_inline
+def _bias[w: Int, dt: DType](p: Ptr[dt], i: Int, n: Int) -> SIMD[dt, w]:
+    """Load a repeated vector. Only the lanes crossing a row need wrapping."""
+    var j = i & (n - 1) if n & (n - 1) == 0 else i % n
+    if w == 1 or j + w <= n:
+        return p.unsafe_offset(j).unsafe_load[width=w]()
+    var v = SIMD[dt, w](0)
+    for k in range(w):
+        v[k] = p[unsafe_offset=j]
+        j = 0 if j + 1 == n else j + 1
+    return v
 
 
 def _axis(axis: Int, rank: Int) raises -> Int:
@@ -468,15 +481,14 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         return res^
 
     def _unary_into[op: Int](self, res: Self, s: Self.S, t: Self.S) raises:
-        var src = ptr(self.node[].buf)
-        var dst = ptr(res.node[].buf)
+        var src, dst = self.unsafe_ptr(), res.unsafe_ptr()
 
         def body[w: Int, al: Int = 1](c: Coord) {var}:
             var i = Int(c[0])
             var x = src.unsafe_offset(i).unsafe_load[width=w]()
             dst.unsafe_offset(i).unsafe_store(_apply_unary[op](x, s, t))
 
-        self.node[].device.launch(res.numel(), body)
+        self.node[].device.launch[Self.dtype, gpu_width=4](res.numel(), body)
 
     # ------------------------------------------------------------ pointwise
 
@@ -494,9 +506,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
 
     def affine(self, scale: Float64, shift: Float64 = 0) raises -> Self:
         """`self * scale + shift`."""
-        var s = Scalar[DType.float64](scale).cast[Self.dtype]()
-        var t = Scalar[DType.float64](shift).cast[Self.dtype]()
-        var res = self._unary[AFFINE](s, t)
+        var res = self._unary[AFFINE](scale.cast[Self.dtype](), shift.cast[Self.dtype]())
         return self._result(res^, AFFINE, [self.copy()], scale=scale)
 
     def affine_relu(self, scale: Float64, shift: Float64 = 0) raises -> Self:
@@ -508,8 +518,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         """Inference only. Overwrite an untracked output, reusing its storage."""
         if self.requires_grad() or dst.requires_grad():
             raise Error("affine_relu_into requires untracked tensors")
-        if self.node[].shape != dst.node[].shape or not (self.device() == dst.device()):
-            raise Error("affine_relu_into needs the same shape and device")
+        self._check_match(dst)
         self._unary_into[AFFINE_RELU](dst, scale.cast[Self.dtype](), shift.cast[Self.dtype]())
 
     def add_relu(self, other: Self) raises -> Self:
@@ -559,7 +568,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         return self._result(self._unary[RELU](), RELU, [self.copy()])
 
     def square(self) raises -> Self:
-        return self * self
+        return self._result(self._unary[SQUARE](), SQUARE, [self.copy()])
 
     def eq(self, other: Self) raises -> Self:
         return self._map[EQ](other)
@@ -568,7 +577,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         return self._map[GT](other)
 
     def maximum(self, other: Self) raises -> Self:
-        return self._map[MAXIMUM](other)
+        return self._result(self._map[MAXIMUM](other), MAXIMUM, [self.copy(), other.copy()])
 
     def map[f: def(Scalar[Self.dtype], Scalar[Self.dtype]) thin -> Scalar[Self.dtype]](self, other: Self) raises -> Self:
         """Untracked broadcast pointwise op from a user function; runs on any device."""
@@ -578,26 +587,24 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
             raise Error("tensors are on different devices")
         var res = Self.unsafe_empty(a.device, _broadcast(a.shape, b.shape))
         ref shape = res.node[].shape
-        var po = ptr(res.node[].buf)
-        var pa = ptr(a.buf)
-        var pb = ptr(b.buf)
-        var d = dims(shape)
-        var sa = strides_for(a.shape, shape)
-        var sb = strides_for(b.shape, shape)
-        # A nonempty dense operand needs indexing only if broadcasting repeats it.
-        var n = res.numel()
-        var flat_a = self.numel() == n
-        var flat_b = other.numel() == n
-        if flat_a and flat_b and not a.device.is_gpu:
-            # Keep runtime broadcast indexing out of the dense SIMD loop.
+        var po, pa, pb = res.unsafe_ptr(), ptr(a.buf), ptr(b.buf)
+        var n, repeat = res.numel(), other.numel()
+        var flat_a, flat_b = self.numel() == n, repeat == n
+        if flat_a and (flat_b or repeat == 1 or (other.ndim() == 1 and repeat > 0)):
+            # Contiguous operands or a single repeated bias vector.
             def dense[w: Int, al: Int = 1](c: Coord) {var}:
+                var i = Int(c[0])
+                var b = pb.unsafe_offset(i).unsafe_load[width=w]() if flat_b else _bias[w](pb, i, repeat)
+                var out = pa.unsafe_offset(i).unsafe_load[width=w]()
                 comptime for l in range(w):
-                    var i = Int(c[0]) + l
-                    po[unsafe_offset=i] = f(pa[unsafe_offset=i], pb[unsafe_offset=i])
+                    out[l] = f(out[l], b[l])
+                po.unsafe_offset(i).unsafe_store(out)
 
-            a.device.launch(n, dense)
+            a.device.launch[Self.dtype, gpu_width=4](n, dense)
             return res^
 
+        var d = dims(shape)
+        var sa, sb = strides_for(a.shape, shape), strides_for(b.shape, shape)
         def body[w: Int, al: Int = 1](c: Coord) {var}:
             comptime for l in range(w):
                 var i = Int(c[0]) + l
@@ -606,7 +613,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
                     pb[unsafe_offset=i if flat_b else offset(i, d, sb)],
                 )
 
-        a.device.launch(n, body)
+        a.device.launch[Self.dtype](n, body)
         return res^
 
     # ------------------------------------------------------------ reductions
@@ -1116,35 +1123,35 @@ def _adjoint[dt: DType](
     ref args = res.node[].args
     ref a = p[0]
     ref parents = res.node[].parents
-    if op == ADD:
-        return [g._sum_to(a.node[].shape), g._sum_to(p[1].node[].shape)]
-    if op == ADD_RELU:
-        var masked = res._map[RELU_BACK](g)
-        return [masked._sum_to(a.node[].shape), masked._sum_to(p[1].node[].shape)]
-    if op == AFFINE_RELU:
-        return [res._map[RELU_BACK](g)._unary[AFFINE](res.node[].scale.cast[dt]())]
-    if op == SUB:
-        return [g._sum_to(a.node[].shape), g._unary[AFFINE](-1)._sum_to(p[1].node[].shape)]
-    if op == MUL:
-        return [g._map[MUL](p[1])._sum_to(a.node[].shape), g._map[MUL](a)._sum_to(p[1].node[].shape)]
-    if op == DIV:
-        ref b = p[1]
-        var gb = g._map[MUL](a)._map[DIV](b._map[MUL](b))._unary[AFFINE](-1)
-        return [g._map[DIV](b)._sum_to(a.node[].shape), gb._sum_to(b.node[].shape)]
-    if op == AFFINE:
-        return [g._unary[AFFINE](res.node[].scale.cast[dt]())]
-    if op == EXP:
-        return [g._map[MUL](res)]
+    if op in (ADD, ADD_RELU, SUB, MUL, DIV, MAXIMUM):
+        var seed = res._map[RELU_BACK](g) if op == ADD_RELU else g.copy()
+        var grads = List[Optional[Tensor[dt]]](length=2, fill=None)
+        comptime for j in range(2):
+            if parents[j][].tracked:
+                var dx = seed.copy()
+                if op == MUL:
+                    dx = dx._map[MUL](p[1 - j])
+                elif op == MAXIMUM:
+                    dx = dx._map[MUL](p[j]._map[MAX_SHARE](p[1 - j]))
+                elif op == DIV:
+                    comptime if j:
+                        dx = dx._map[MUL](res)
+                    dx = dx._map[DIV](p[1])
+                dx = dx._sum_to(p[j].node[].shape)
+                grads[j] = -dx if j and (op == SUB or op == DIV) else dx^
+        return grads^
+    if op == AFFINE or op == AFFINE_RELU:
+        var seed = res._map[RELU_BACK](g) if op == AFFINE_RELU else g.copy()
+        return [seed._unary[AFFINE](res.node[].scale.cast[dt]())]
+    if op == SQUARE:
+        return [g._map[SQUARE_BACK](a)]
     if op == LOG:
         return [g._map[DIV](a)]
-    if op == SQRT:
-        return [g._map[DIV](res._unary[AFFINE](2))]
-    if op == SOFTPLUS:
-        return [res._map[SOFTPLUS_BACK](g)]
-    if op == TANH:
-        return [g * (1 - res.detach().square())]
-    if op == RELU:
-        return [a._map[RELU_BACK](g)]
+    # These derivatives depend only on the saved output and the upstream gradient.
+    comptime rules = ((EXP, MUL), (SQRT, SQRT_BACK), (SOFTPLUS, SOFTPLUS_BACK), (TANH, TANH_BACK), (RELU, RELU_BACK))
+    comptime for i in range(len(rules)):
+        if op == rules[i][0]:
+            return [res._map[rules[i][1]](g)]
     if op == SUM:
         return [g.reshape(res.shape()).detach().expand(a.shape()).detach()]
     if op == MAX:
