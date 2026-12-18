@@ -18,9 +18,9 @@ def check[ta: Bool, tb: Bool](
     var z = device.upload(c)
     if device.is_gpu:
         comptime if has_accelerator():
-            gpu_gemm[ta, tb](device.ctx[], x, y, z, m, n, k, batches, alpha, beta)
+            _ = gpu_gemm[ta, tb](device, x, y, z, m, n, k, batches, alpha, beta)
     else:
-        gemm[ta, tb](device, x, y, z, m, n, k, batches)
+        _ = gemm[ta, tb](device, x, y, z, m, n, k, batches)
     var result = device.download(z, len(c))
     for batch in range(batches):
         for row in range(m):
@@ -39,24 +39,50 @@ def run(device: Device) raises:
         comptime for tb in range(2):
             check[Bool(ta), Bool(tb)](device, 37, 67, 19, 3, -0.25)
             check[Bool(ta), Bool(tb)](device, 64, 32, 16, 2, 0)
+            # Aligned small tiles before and after the pipeline fills.
+            check[Bool(ta), Bool(tb)](device, 64, 96, 32, 1, 0)
+            check[Bool(ta), Bool(tb)](device, 64, 96, 64, 1, -0.5)
+            # Sixteen-wide tiles with eight teams, including a partial ring.
+            check[Bool(ta), Bool(tb)](device, 112, 48, 192, 1, 0.25)
+            check[Bool(ta), Bool(tb)](device, 64, 48, 128, 2, -0.5)
+            check[Bool(ta), Bool(tb)](device, 128, 64, 128, 2, 0)
+            check[Bool(ta), Bool(tb)](device, 96, 64, 224, 2, 0.25)
             # A second K panel, the last column panel and partial six-row tile.
             check[Bool(ta), Bool(tb)](device, 101, 80, 256, 1, -0.5)
             check[Bool(ta), Bool(tb)](device, 1, 5, 1, 1, 0)
             check[Bool(ta), Bool(tb)](device, 1, 255, 257, 3, 0)
+            # Enough independent work for pipelined scalar and vector copies.
+            check[Bool(ta), Bool(tb)](device, 65, 131, 19, 48, -0.25)
+            check[Bool(ta), Bool(tb)](device, 68, 132, 20, 48, 0)
+            # Full K slices with vector-aligned tails on one or both outer axes.
+            check[Bool(ta), Bool(tb)](device, 128, 68, 24, 64, 0.25)
+            check[Bool(ta), Bool(tb)](device, 68, 128, 24, 64, -0.5)
+            # The intermediate tile with partial rows, columns and K.
+            check[Bool(ta), Bool(tb)](device, 68, 68, 268, 56, -0.25)
     # Cross a 16-tile row group and exercise a long, uneven reduction.
+    check[True, False](device, 68, 68, 264, 56, -0.25)
     check[False, True](device, 517, 35, 7, 2, 0)
     check[True, False](device, 7, 11, 1031, 2, 0.25)
     check[True, False](device, 7, 13, 8193, 1, 0)
     check[True, False](device, 27, 16, 4096, 1, 0)
+    # Two local slices on a partial tile, alone and within a longer split.
+    check[True, False](device, 513, 257, 127, 1, -0.5)
+    check[True, True](device, 53, 117, 401, 2, 0.25)
     check[True, False](device, 67, 65, 3, 1, 0)
     check[True, False](device, 129, 35, 177, 1, 0)
     check[False, False](device, 129, 1, 257, 1, 0)
     check[False, False](device, 1, 1031, 517, 1, 0)
+    # A full vector–matrix tile, strided tails and a transposed vector.
+    check[False, False](device, 1, 1024, 1024, 1, 0, 1)
+    check[False, False](device, 1, 513, 256, 1, 0, 1)
+    check[False, False](device, 1, 256, 513, 1, 0, 1)
+    check[True, False](device, 1, 320, 192, 1, 0, 1)
     check[True, False](device, 1, 307, 271, 1, 0)
     check[False, True](device, 79, 63, 581, 2, -0.5)
     check[True, False](device, 64, 72, 1024, 1, 0.25)
     check[False, False](device, 128, 96, 768, 1, 0)
     check[True, True](device, 64, 68, 640, 1, -0.25)
+    check[False, True](device, 65, 131, 581, 12, 0.25)
     if not device.is_gpu:
         # A packed left panel with incomplete final row and column tiles.
         check[True, False](device, 1032, 1552, 128, 1, 0)

@@ -14,6 +14,7 @@ from max.gpu.host import DeviceBuffer, DeviceContext
 from layout import TileTensor, row_major
 from linalg.matmul.vendor import blas as vendor_blas
 
+from micromojo import Device
 from micromojo._gemm import gpu_gemm
 
 
@@ -39,18 +40,18 @@ def _random(ctx: DeviceContext, count: Int) raises -> DeviceBuffer[DType.float32
 
 
 def _micromojo(
-    ctx: DeviceContext,
+    device: Device,
     shape: Case,
     a: DeviceBuffer[DType.float32],
     b: DeviceBuffer[DType.float32],
     c: DeviceBuffer[DType.float32],
 ) raises:
     if shape.ta:
-        gpu_gemm[True, False](ctx, a, b, c, shape.m, shape.n, shape.k)
+        _ = gpu_gemm[True, False](device, a, b, c, shape.m, shape.n, shape.k)
     elif shape.tb:
-        gpu_gemm[False, True](ctx, a, b, c, shape.m, shape.n, shape.k)
+        _ = gpu_gemm[False, True](device, a, b, c, shape.m, shape.n, shape.k)
     else:
-        gpu_gemm[False, False](ctx, a, b, c, shape.m, shape.n, shape.k)
+        _ = gpu_gemm[False, False](device, a, b, c, shape.m, shape.n, shape.k)
 
 
 def _cublas(
@@ -87,22 +88,22 @@ def _cublas(
 def _run[
     reference: Bool
 ](
-    ctx: DeviceContext,
+    device: Device,
     shape: Case,
     a: DeviceBuffer[DType.float32],
     b: DeviceBuffer[DType.float32],
     c: DeviceBuffer[DType.float32],
 ) raises:
     comptime if reference:
-        _cublas(ctx, shape, a, b, c)
+        _cublas(device.ctx[], shape, a, b, c)
     else:
-        _micromojo(ctx, shape, a, b, c)
+        _micromojo(device, shape, a, b, c)
 
 
 def _time[
     reference: Bool
 ](
-    ctx: DeviceContext,
+    device: Device,
     shape: Case,
     a: DeviceBuffer[DType.float32],
     b: DeviceBuffer[DType.float32],
@@ -111,12 +112,12 @@ def _time[
 ) raises -> Float64:
     """Median-free steady-state time: warm up, then average one batch."""
     for _ in range(3):
-        _run[reference](ctx, shape, a, b, c)
-    ctx.synchronize()
+        _run[reference](device, shape, a, b, c)
+    device.synchronize()
     var start = perf_counter_ns()
     for _ in range(iterations):
-        _run[reference](ctx, shape, a, b, c)
-    ctx.synchronize()
+        _run[reference](device, shape, a, b, c)
+    device.synchronize()
     return Float64(perf_counter_ns() - start) / Float64(iterations)
 
 
@@ -151,7 +152,8 @@ def main() raises:
     var iterations = Int(String(args[1])) if len(args) > 1 else 20
     var filter = String(args[2]) if len(args) > 2 else String("")
     seed(0)
-    var ctx = DeviceContext()
+    var device = Device.gpu(cache_bytes=256 << 20)
+    ref ctx = device.ctx[]
     var cases = List[Case]()
     # Square reference points.
     cases.append(Case("square-2048", 2048, 2048, 2048, False, False))
@@ -180,13 +182,13 @@ def main() raises:
         var b = _random(ctx, shape.k * shape.n)
         var c = ctx.enqueue_create_buffer[DType.float32](shape.m * shape.n)
         var ref_c = ctx.enqueue_create_buffer[DType.float32](shape.m * shape.n)
-        _micromojo(ctx, shape, a, b, c)
+        _micromojo(device, shape, a, b, c)
         _cublas(ctx, shape, a, b, ref_c)
         ctx.synchronize()
         var err = _max_error(ctx, c, ref_c, shape.m * shape.n, shape.k)
         var flops = 2.0 * Float64(shape.m) * Float64(shape.n) * Float64(shape.k)
-        var ours = _time[False](ctx, shape, a, b, c, iterations)
-        var theirs = _time[True](ctx, shape, a, b, ref_c, iterations)
+        var ours = _time[False](device, shape, a, b, c, iterations)
+        var theirs = _time[True](device, shape, a, b, ref_c, iterations)
         var ours_tf = flops / ours / 1e3
         var theirs_tf = flops / theirs / 1e3
         print(

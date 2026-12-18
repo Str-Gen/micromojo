@@ -1186,13 +1186,13 @@ def _matmul[dt: DType](a: Tensor[dt], b: Tensor[dt], res: Tensor[dt], ta: Bool, 
     ref y = rebind[F32](b.node[].buf[])
     ref z = rebind[F32](res.node[].buf[])
     if ta and tb:
-        gemm[True, True](d, x, y, z, m, n, k, batches)
+        _ = gemm[True, True](d, x, y, z, m, n, k, batches)
     elif ta:
-        gemm[True, False](d, x, y, z, m, n, k, batches)
+        _ = gemm[True, False](d, x, y, z, m, n, k, batches)
     elif tb:
-        gemm[False, True](d, x, y, z, m, n, k, batches)
+        _ = gemm[False, True](d, x, y, z, m, n, k, batches)
     else:
-        gemm[False, False](d, x, y, z, m, n, k, batches)
+        _ = gemm[False, False](d, x, y, z, m, n, k, batches)
 
 
 def _grouped_product[ta: Bool, tb: Bool, dt: DType](

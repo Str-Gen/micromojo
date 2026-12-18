@@ -15,23 +15,26 @@ def processed_rows(device: Device) raises:
     for t in range(97):
         scores.extend([2, 0, 1, Float32(3) if t == 96 else Float32(0)])
     var routes = ExpertRoutes(F32(scores, [97, 4], device))
-    var rows = F32.full([194, 35], 1, device, requires_grad=True)
+    # Distinct rows expose accidental reuse of the previous tile in either direction.
+    var rows = F32([Float32(i // 35 + 1) for i in range(194 * 35)], [194, 35], device, requires_grad=True)
     var weights = [F32.full([35, 33], Float64(e + 1), device, requires_grad=True) for e in range(4)]
     var output = routes.matmul(rows, weights)
-    output.sum().backward()
+    output.backward(F32([Float32(i // 33 + 1) for i in range(194 * 33)], output.shape(), device))
     var values = output.values()
     var dx = rows.grad().values()
     var start = 0
     var counts = [97, 0, 96, 1]
     for e in range(4):
-        # d(sum(X @ W))/dW counts the unit rows actually multiplied.
+        var dw = 0
+        for row in range(start, start + counts[e]):
+            dw += (row + 1) * (row + 1)
         for value in weights[e].grad().values():
-            assert_equal(value, Float32(counts[e]))
+            assert_equal(value, Float32(dw))
         for row in range(start, start + counts[e]):
             for j in range(33):
-                assert_equal(values[row * 33 + j], Float32(35 * (e + 1)))
+                assert_equal(values[row * 33 + j], Float32(35 * (e + 1) * (row + 1)))
             for j in range(35):
-                assert_equal(dx[row * 35 + j], Float32(33 * (e + 1)))
+                assert_equal(dx[row * 35 + j], Float32(33 * (e + 1) * (row + 1)))
         start += counts[e]
     assert_equal(start, output.shape()[0])
 

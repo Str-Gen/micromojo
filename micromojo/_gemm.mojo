@@ -8,571 +8,232 @@ from std.math import ceildiv
 from std.algorithm import tile
 from std.sys import has_accelerator, simd_width_of
 from std.runtime import parallelism_level
-from std.sys.info import default_accelerator
-from std.memory import stack_allocation
+from std.sys.info import _has_sm_8x_or_newer
+from std.memory import ArcPointer, stack_allocation
 from std.utils import StaticTuple
-from max.gpu import block_idx, global_idx, thread_idx
-from max.gpu.memory import (
-    AddressSpace,
-    async_copy,
-    async_copy_commit_group,
-    async_copy_wait_group,
-    external_memory,
-)
+from max.gpu import MAX_THREADS_PER_BLOCK_METADATA, block_idx, global_idx, thread_idx
+from max.gpu.memory import AddressSpace, async_copy, async_copy_commit_group, async_copy_wait_group
 from max.gpu.sync import barrier
-from max.gpu.host import (
-    DeviceAttribute,
-    DeviceBuffer,
-    DeviceContext,
-    FuncAttribute,
-)
-from layout import TileTensor, row_major
-from .device import Device, ptr
+from max.gpu.primitives import warp
+from max.gpu.host import DeviceAttribute, DeviceBuffer, DeviceContext
+from layout import Coord, TileTensor, row_major
+from .device import Device, _load, _merge, _store, ptr
 from linalg.bmm import batched_matmul
+from linalg.gemv import gevm_kernel
 from linalg.matmul import matmul
 from linalg.transpose import _process_tile
 
-# In the NVIDIA pipeline a block computes a BM x BN output tile from BK-deep slices of A and B, with
-# STAGES slices in flight. Warps tile the block in 64 x 64 pieces and each lane
-# owns an 8 x 16 sub-tile (two 4-row and four 4-column runs). Two shapes are
-# instantiated:
-#
-# | config | BM x BN   | threads | stages | blocks/SM | used for          |
-# |--------|-----------|---------|--------|-----------|-------------------|
-# | small  | 128 x 128 | 128     | 4      | 2         | few output tiles  |
-# | large  | 256 x 128 | 256     | 4      | 1         | many output tiles |
-#
-# The large tile moves 25% less data from L2 per FMA. On a power-capped GPU
-# that energy turns directly into clock speed.
+comptime _Buffer = DeviceBuffer[.float32]
+comptime _Read = ImmPointer[Float32, ImmUntrackedOrigin]
+comptime _Write = MutPointer[Float32, MutUntrackedOrigin]
+comptime _SharedPtr = MutPointer[Float32, MutUntrackedOrigin, address_space=AddressSpace.SHARED]
+comptime _Vec = SIMD[.float32, 4]
+
+# Each warp covers 64×32 values on the larger tiles. The portable
+# 32² block has one 4×4 register tile per thread.
 comptime BK = 8
-comptime TM = 8
-comptime TN = 16
-comptime _WARP_M = 64
-comptime _WARP_N = 64
+comptime _TILE = 32
+comptime _threads[size: Int, vec: Bool, ta: Bool] = (
+    (8 * size if vec else (128 if ta else 64)) if size <= _TILE else (size // 8) ** 2
+)
 
 
 @always_inline
-def _threads[bm: Int, bn: Int]() -> Int:
-    return (bm // _WARP_M) * (bn // _WARP_N) * 32
-
-
-@fieldwise_init
-struct _Loader[k_contig: Bool, vec: Bool, outer: Int, threads: Int](
-    TrivialRegisterPassable
-):
-    """One thread's share of the copies for one operand slice.
-
-    The slice is `outer` wide (BM for A, BN for B) and BK deep, stored K-major
-    in shared memory with rows of `outer + 4` floats: the padding keeps rows
-    16-byte aligned and puts the 8 k rows of a transposing copy in distinct
-    banks.
-
-    Every copy a thread issues is affine in k, so the loader keeps one source
-    pointer that advances a slice per tile, a mask of in-range outer indices,
-    and the thread's first k row. A k-contiguous operand (`[outer, k]`
-    storage) is transposed element by element: thread t copies k row t % 8 of
-    outer indices t // 8 + (threads / 8) l, so a warp reads whole 32-byte
-    sectors. An outer-contiguous operand (`[k, outer]`) copies 16-byte runs
-    when `vec` promises the outer extent is a multiple of 4, and single
-    elements otherwise. Out-of-range elements are zero-filled.
-    """
-
-    var src: Pointer[
-        Float32, ImmUntrackedOrigin, address_space=AddressSpace.GLOBAL
-    ]
-    # 32-bit fields: two loaders stay live across the k loop, and 64-bit
-    # integers would cost a register pair each.
-    var step: Int32  # elements between consecutive slices
-    var stride: Int32  # elements between a thread's copies within a slice
-    var dst: Int32
-    var mask: UInt32
-    var k_first: Int32
-
-    comptime STRIDE = Self.outer + 4
-    comptime SLICE = BK * Self.STRIDE
-    comptime WIDE = Self.vec and not Self.k_contig
-    comptime BYTES = 16 if Self.WIDE else 4
-    # Threads per k row of an outer-contiguous slice.
-    comptime ROW_THREADS = Self.outer // 4 if Self.WIDE else Self.outer
-    comptime COPIES = Self.outer * BK // (
-        Self.threads * (4 if Self.WIDE else 1)
-    )
-    # k-row spacing of a thread's copies (outer-contiguous operands only).
-    comptime K_STRIDE = Self.threads // Self.ROW_THREADS
-    comptime DST_STRIDE = (Self.threads // BK) if Self.k_contig else (
-        Self.K_STRIDE * Self.STRIDE
-    )
-
-    @staticmethod
-    @always_inline
-    def make(
-        src: ImmPointer[Float32, ImmUntrackedOrigin],
-        base: Int,
-        outer0: Int,
-        outer_size: Int,
-        depth: Int,
-        k0: Int,
-        tid: Int,
-    ) -> Self:
-        comptime assert Self.threads % BK == 0
-        comptime assert Self.threads % Self.ROW_THREADS == 0
-        var g = src.unsafe_address_space_cast[AddressSpace.GLOBAL]()
-        var mask: UInt32 = 0
-        comptime if Self.k_contig:
-            var o = tid // BK
-            comptime for l in range(Self.COPIES):
-                if outer0 + o + l * Self.DST_STRIDE < outer_size:
-                    mask |= UInt32(1) << UInt32(l)
-            return Self(
-                g.unsafe_offset(base + (outer0 + o) * depth + k0 + tid % BK),
-                Int32(BK),
-                Int32(Self.DST_STRIDE * depth),
-                Int32((tid % BK) * Self.STRIDE + o),
-                mask,
-                Int32(tid % BK),
-            )
-        else:
-            var o = (tid % Self.ROW_THREADS) * (4 if Self.WIDE else 1)
-            var kk = tid // Self.ROW_THREADS
-            if outer0 + o < outer_size:
-                mask = 1
-            return Self(
-                g.unsafe_offset(base + (k0 + kk) * outer_size + outer0 + o),
-                Int32(BK * outer_size),
-                Int32(Self.K_STRIDE * outer_size),
-                Int32(kk * Self.STRIDE + o),
-                mask,
-                Int32(kk),
-            )
-
-    @always_inline
-    def issue[
-        checked: Bool = True, pipelined: Bool = True
-    ](mut self, dst: _SharedPtr, k_left: Int):
-        """Copy the current slice into `dst`, then advance one slice.
-        `k_left` is the number of k rows remaining from this slice on;
-        `checked=False` promises a full slice inside the operand."""
-        comptime assert pipelined or (checked and not Self.WIDE)
-        var out = dst.unsafe_offset(Int(self.dst))
-        var left = Int32(k_left)
-        comptime for l in range(Self.COPIES):
-            var from_ = self.src.unsafe_offset(Int(Int32(l) * self.stride))
-            var to = out.unsafe_offset(l * Self.DST_STRIDE)
-            comptime if not checked:
-                async_copy[Self.BYTES](from_, to)
-            else:
-                var ok: Bool
-                comptime if Self.k_contig:
-                    ok = self.k_first < left and (
-                        self.mask >> UInt32(l)
-                    ) & 1 != 0
-                else:
-                    ok = self.mask != 0 and self.k_first + Int32(
-                        l * Self.K_STRIDE
-                    ) < left
-                comptime if pipelined:
-                    async_copy[Self.BYTES, fill = Float32(0)](
-                        from_, to, src_size=Int32(Self.BYTES) if ok else Int32(0)
-                    )
-                else:
-                    to[] = from_[] if ok else Float32(0)
-        self.src = self.src.unsafe_offset(Int(self.step))
-
-
-@fieldwise_init
-struct _Frags(TrivialRegisterPassable):
-    """One k step of a lane's operands: 8 A rows and 16 B columns."""
-
-    var a: SIMD[DType.float32, TM]
-    var b: SIMD[DType.float32, TN]
-
-
-comptime _SharedPtr = MutPointer[
-    Float32, MutUntrackedOrigin, address_space=AddressSpace.SHARED
-]
-
-
-@always_inline
-def _ld4(p: _SharedPtr, offset: Int) -> SIMD[DType.float32, 4]:
-    return p.unsafe_offset(offset).unsafe_load[width=4, alignment=16]()
-
-
-@always_inline
-def _load_frags[
-    a_stride: Int, b_stride: Int
-](a_tile: _SharedPtr, b_tile: _SharedPtr, kk: Int) -> _Frags:
-    var ra = kk * a_stride
-    var rb = kk * b_stride
-    return _Frags(
-        _ld4(a_tile, ra).join(_ld4(a_tile, ra + 32)),
-        _ld4(b_tile, rb).join(_ld4(b_tile, rb + 16)).join(
-            _ld4(b_tile, rb + 32).join(_ld4(b_tile, rb + 48))
-        ),
-    )
-
-
-# Output tiles are visited in groups of _GROUP_M tile rows, column by column,
-# so concurrently resident blocks share A row panels and B column panels in L2
-# (worth ~2% once operands outgrow the L2).
-comptime _GROUP_M = 16
+def _load_frags[edge: Int](
+    a: _SharedPtr, b: _SharedPtr, offset: Int,
+) -> Tuple[SIMD[.float32, edge], SIMD[.float32, edge]]:
+    """One K step of a lane's operands."""
+    var left, right = SIMD[.float32, edge](0), SIMD[.float32, edge](0)
+    comptime for i in range(edge // 4):
+        left = left.insert[offset=i * 4](_load[4, True](a.unsafe_offset(offset), i, 32, 0))
+        right = right.insert[offset=i * 4](_load[4, True](b.unsafe_offset(offset), i, 16, 0))
+    return left, right
 
 
 @always_inline
 def _tile_coords(tile: Int, tiles_m: Int, tiles_n: Int) -> Tuple[Int, Int, Int]:
-    """Map a linear tile index to (batch, tile row, tile column)."""
-    var per_batch = tiles_m * tiles_n
-    var batch = tile // per_batch
-    var t = tile - batch * per_batch
-    var group_size = _GROUP_M * tiles_n
-    var first = (t // group_size) * _GROUP_M
-    var height = min(tiles_m - first, _GROUP_M)
-    var within = t % group_size
+    """Visit columns within a strip of tile rows to share A and B panels in L2."""
+    comptime strip = 16
+    var batch, t = divmod(tile, tiles_m * tiles_n)
+    var group, within = divmod(t, strip * tiles_n)
+    var first = group * strip
+    var height = min(tiles_m - first, strip)
     return (batch, first + within % height, within // height)
 
 
-# `maxntid` lets ptxas use up to 255 registers per thread: two 128-thread
-# blocks or one 256-thread block still fit an SM's register file.
-@__llvm_metadata(
-    `nvvm.maxntid`=StaticTuple[Int32, 1](Int32(_threads[bm, bn]()))
-)
-def _gemm_kernel[
-    transpose_a: Bool,
-    transpose_b: Bool,
-    vec: Bool,
-    bm: Int,
-    bn: Int,
-    stages: Int,
-](
-    a: ImmPointer[Float32, ImmUntrackedOrigin],
-    b: ImmPointer[Float32, ImmUntrackedOrigin],
-    c: MutPointer[Float32, MutUntrackedOrigin],
-    partial: MutPointer[Float32, MutUntrackedOrigin],
-    m: Int64,
-    n: Int64,
-    k: Int64,
-    alpha: Float32,
-    beta: Float32,
-    dp_tiles: Int64,
-    tail_tiles: Int64,
-    k_chunk: Int64,
+@always_inline
+def _store4[vec: Bool](c: _Write, index: Int, col: Int, remaining: Int, var value: _Vec, beta: Float32, prior: _Write):
+    """The vector variant has four valid columns. Mask the last scalar group."""
+    var dst = c.unsafe_offset(index)
+    if prior != c:
+        value += _load[4, vec](prior.unsafe_offset(col), 0, remaining, 0)
+    elif beta != 0:
+        value += beta * _load[4, vec](dst, 0, remaining, 0)
+    comptime if vec:
+        dst.unsafe_store[alignment=16](value)
+    else:
+        _store[4](dst, 0, remaining, 0, value)
+
+
+@__llvm_metadata(MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(_threads[size, vec, transpose_a])))
+def _gemm_kernel[transpose_a: Bool, transpose_b: Bool, vec: Bool, size: Int](
+    a: _Read, b: _Read, c: _Write, partial: _Write,
+    m: Int64, n: Int64, k: Int64, alpha: Float32, beta: Float32, prior: _Write,
+    dp_tiles: Int64, tail_tiles: Int64, k_chunk: Int64,
 ):
     """One block per output tile, or per (tail tile, k split).
 
     Blocks below `dp_tiles` compute whole tiles and write `c`. The rest split
     the last `tail_tiles` tiles along k into `k_chunk`-deep pieces and write
-    dense bm x bn partials, which `_tail_sum_kernel` reduces in split order.
+    dense size x size partials, reduced in a fixed order on the same stream.
     """
-    comptime threads = _threads[bm, bn]()
-    comptime LoadA = _Loader[not transpose_a, vec, bm, threads]
-    comptime LoadB = _Loader[transpose_b, vec, bn, threads]
-    var rows = Int(m)
-    var cols = Int(n)
-    var depth = Int(k)
-    var block = block_idx.x
-    var tile = block
-    var k_start = 0
-    var k_stop = depth
-    var tail = block >= Int(dp_tiles)
-    var piece = 0
-    if tail:
-        var u = block - Int(dp_tiles)
-        var slot = u % Int(tail_tiles)
-        var split = u // Int(tail_tiles)
+    var rows, cols, depth = Int(m), Int(n), Int(k)
+    var tile = block_idx.x
+    var k_start, k_stop = 0, depth
+    var piece = tile - Int(dp_tiles)
+    if piece >= 0:
+        var split, slot = divmod(piece, Int(tail_tiles))
         tile = Int(dp_tiles) + slot
-        piece = split * Int(tail_tiles) + slot
         k_start = split * Int(k_chunk)
         k_stop = min(depth, k_start + Int(k_chunk))
-    var coords = _tile_coords(tile, ceildiv(rows, bm), ceildiv(cols, bn))
-    var batch = coords[0]
-    var a_base = batch * rows * depth
-    var b_base = batch * depth * cols
-    var c_base = batch * rows * cols
-    var row0 = coords[1] * bm
-    var col0 = coords[2] * bn
-    var tid = thread_idx.x
-    var warp = tid // 32
-    var lane = tid % 32
-    # Lane bits b4..b0 pick its rows from (b0, b1, b4) and columns from
-    # (b2, b3). Each quarter-warp then reads 4 A runs and 2 B runs, shared
-    # pairwise with another quarter-warp, which merges their wavefronts.
-    var lane_r = (lane & 3) | ((lane >> 2) & 4)
-    var lane_c = (lane >> 2) & 3
-    var a_off = (warp // (bn // _WARP_N)) * _WARP_M + lane_r * 4
-    var b_off = (warp % (bn // _WARP_N)) * _WARP_N + lane_c * 4
+    var batch, tile_m, tile_n = _tile_coords(tile, ceildiv(rows, size), ceildiv(cols, size))
+    var a_base, b_base, c_base = batch * rows * depth, batch * depth * cols, batch * rows * cols
+    var row0, col0 = tile_m * size, tile_n * size
+    _multiply_tile[transpose_a, transpose_b, vec, size](
+        a, b, c, partial, a_base, b_base, c_base, rows, cols, depth, row0, col0, k_start, k_stop, piece, alpha, beta, prior,
+    )
 
-    # Dynamic shared memory: the large tile's four stages exceed the 48 KiB
-    # static limit. B's stages follow A's.
-    var As = external_memory[
-        Float32,
-        address_space=AddressSpace.SHARED,
-        alignment=16,
-        name="micromojo_gemm_smem",
-    ]()
-    var Bs = As.unsafe_offset(stages * LoadA.SLICE)
 
-    var tiles = ceildiv(k_stop - k_start, BK)
-    # Whole output tile inside C: only the k extent needs bounds checks.
-    var interior = row0 + bm <= rows and col0 + bn <= cols
-    var load_a = LoadA.make(a, a_base, row0, rows, depth, k_start, tid)
-    var load_b = LoadB.make(b, b_base, col0, cols, depth, k_start, tid)
+@always_inline
+def _multiply_tile[transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size: Int = _TILE](
+    a: _Read, b: _Read, c: _Write, partial: _Write, a_base: Int, b_base: Int, c_base: Int,
+    rows: Int, cols: Int, depth: Int, row0: Int, col0: Int, var k_start: Int, k_stop: Int,
+    piece: Int, alpha: Float32, beta: Float32, prior: _Write,
+):
+    # Teams share small tiles, splitting K and merging within the block.
+    comptime small = size <= _TILE
+    comptime edge = 4 if small else 8
+    comptime pipelined = _has_sm_8x_or_newer()
+    comptime threads = (size // edge) ** 2
+    comptime groups = _threads[size, vec, transpose_a] // threads
+    comptime stages = (4 if pipelined else 1) if size == _TILE else (2 if size == 128 else 3)
+    var part, tid = divmod(thread_idx.x, threads)
+    var tiles = ceildiv(k_stop - k_start, BK * groups)
+    k_start += part * tiles * BK
+    var warp, lane = divmod(tid, 32)
+    # Lanes in each pair share B. Adjacent pairs share A.
+    var lane_r, lane_c = lane % 2 + lane // 8 * 2, lane // 2 % 4
+    var a_off = tid // (size // 4) * 4 if small else warp // (size // 32) * 64 + lane_r * 4
+    var b_off = tid % (size // 4) * 4 if small else warp % (size // 32) * 32 + lane_c * 4
+
+    comptime pitch = size + 8
+    comptime slice_size = BK * pitch
+    comptime plane = stages * slice_size
+    var shared = stack_allocation[2 * groups * plane, Float32, address_space=.SHARED, alignment=16]()
+    var As, Bs = shared.unsafe_offset(part * plane), shared.unsafe_offset((part + groups) * plane)
+    var x0 = a.unsafe_offset(a_base + (k_start * rows + row0 if transpose_a else row0 * depth + k_start))
+    var y0 = b.unsafe_offset(b_base + (col0 * depth + k_start if transpose_b else k_start * cols + col0))
+
+    def issue[left: Bool](tile: Int, stage: Int) {mut x0, mut y0, imm}:
+        # Both inputs land in K-major shared slices. Transpose scalar copies
+        # when K is contiguous. Otherwise a lane can load four neighbors.
+        comptime along_k = not transpose_a if left else transpose_b
+        comptime width = 4 if vec and not along_k else 1
+        comptime lanes = size // width
+        var start, extent = (row0, rows) if left else (col0, cols)
+        var row_step, k_step = (depth, 1) if along_k else (1, extent)
+        var src = (x0 if left else y0).unsafe_address_space_cast[AddressSpace.GLOBAL]()
+        var dst = (As if left else Bs).unsafe_offset(stage)
+        comptime if left:
+            x0 = x0.unsafe_offset(BK * k_step)
+        else:
+            y0 = y0.unsafe_offset(BK * k_step)
+        comptime for i in range(lanes * BK // threads):
+            var index = tid + i * threads
+            var outer = index // BK if along_k else index % lanes * width
+            var inner = index % BK if along_k else index // lanes
+            var x = src.unsafe_offset(outer * row_step + inner * k_step)
+            var y = dst.unsafe_offset(inner * pitch + outer)
+            var fits = start + outer < extent
+            var valid = (along_k or fits) if vec else (fits and k_start + tile * BK + inner < k_stop)
+            comptime if pipelined:
+                async_copy[4 * width, fill=Float32(0)](x, y, src_size=Int32(4 * width) if valid else Int32(0))
+            else:
+                y[] = x[] if valid else Float32(0)
 
     # Prologue: put stages - 1 slices in flight. Every step commits a group,
     # even an empty one, so `wait_group` counts stay uniform.
     comptime for s in range(stages - 1):
         if s < tiles:
-            var k_left = k_stop - k_start - s * BK
-            load_a.issue(As.unsafe_offset(s * LoadA.SLICE), k_left)
-            load_b.issue(Bs.unsafe_offset(s * LoadB.SLICE), k_left)
+            issue[True](s, s * slice_size)
+            issue[False](s, s * slice_size)
         async_copy_commit_group()
 
-    # Scalar accumulators: a 128-wide vector made ptxas permute registers
-    # with ~100 MOVs at every loop back-edge.
-    var acc = StaticTuple[Float32, TM * TN](fill=0)
+    # Independent scalars keep the compiler from permuting a wide vector on each step.
+    var acc = StaticTuple[Float32, edge * edge](fill=0)
+    var read, write = 0, plane - slice_size
     for t in range(tiles):
-        async_copy_wait_group(Int32(stages - 2))
-        # Slice t is visible to every thread, and every thread is done with
-        # slice t - 1, whose stage the next issue reuses.
+        comptime if pipelined:
+            async_copy_wait_group(Int32(stages - 2))
+        else:
+            issue[True](t, 0)
+            issue[False](t, 0)
         barrier()
         var ahead = t + stages - 1
-        var stage = ahead % stages
-        var k_left = k_stop - k_start - ahead * BK
-        var fast = interior and k_left >= BK
-        var a_tile = As.unsafe_offset((t % stages) * LoadA.SLICE + a_off)
-        var b_tile = Bs.unsafe_offset((t % stages) * LoadB.SLICE + b_off)
-        # Fragments are double-buffered in registers. The next slice's copies
-        # are issued after the first fragment loads and split across two k
-        # steps, so they don't queue ahead of the loads the FMAs wait on.
-        var frag = _load_frags[LoadA.STRIDE, LoadB.STRIDE](a_tile, b_tile, 0)
+        var a_tile = As.unsafe_offset(read + a_off)
+        var b_tile = Bs.unsafe_offset(read + b_off)
+        # Double-buffer the fragments. Start both copies after the first
+        # K step so they don't queue ahead of its shared memory reads.
+        var frag = _load_frags[edge](a_tile, b_tile, 0)
         comptime for kk in range(BK):
             var next = frag
             comptime if kk + 1 < BK:
-                next = _load_frags[LoadA.STRIDE, LoadB.STRIDE](
-                    a_tile, b_tile, kk + 1
-                )
-            comptime if kk == 0:
+                next = _load_frags[edge](a_tile, b_tile, (kk + 1) * pitch)
+            comptime if pipelined and kk == 1:
                 if ahead < tiles:
-                    var dst = As.unsafe_offset(stage * LoadA.SLICE)
-                    if fast:
-                        load_a.issue[False](dst, k_left)
-                    else:
-                        load_a.issue(dst, k_left)
-            comptime if kk == 1:
-                if ahead < tiles:
-                    var dst = Bs.unsafe_offset(stage * LoadB.SLICE)
-                    if fast:
-                        load_b.issue[False](dst, k_left)
-                    else:
-                        load_b.issue(dst, k_left)
+                    issue[True](ahead, write)
+                    issue[False](ahead, write)
                 async_copy_commit_group()
-            comptime for i in range(TM):
-                var av = frag.a[i]
-                comptime for j in range(TN):
-                    acc[i * TN + j] = av.fma(frag.b[j], acc[i * TN + j])
+            comptime for i in range(edge):
+                var av = frag[0][i]
+                comptime for j in range(edge):
+                    acc[i * edge + j] = av.fma(frag[1][j], acc[i * edge + j])
             frag = next
+        # Refill the slice this step just consumed.
+        write, read = read, read + slice_size if read + slice_size < plane else 0
+        comptime if not pipelined:
+            barrier()
 
-    if tail:
-        # Dense partial tile; out-of-range entries are zero and ignored.
-        var out = partial.unsafe_offset(piece * bm * bn)
-        comptime for i in range(TM):
-            var r = a_off + (i % 4) + (i // 4) * 32
-            comptime for g in range(TN // 4):
-                out.unsafe_offset(r * bn + b_off + g * 16).unsafe_store[
-                    alignment=16
-                ](
-                    SIMD[DType.float32, 4](
-                        acc[i * TN + g * 4],
-                        acc[i * TN + g * 4 + 1],
-                        acc[i * TN + g * 4 + 2],
-                        acc[i * TN + g * 4 + 3],
-                    )
-                )
-        return
-
-    comptime for i in range(TM):
-        var r = row0 + a_off + (i % 4) + (i // 4) * 32
-        if r < rows:
-            comptime for g in range(TN // 4):
-                var col = col0 + b_off + g * 16
-                var index = c_base + r * cols + col
-                var value = SIMD[DType.float32, 4](
-                    acc[i * TN + g * 4],
-                    acc[i * TN + g * 4 + 1],
-                    acc[i * TN + g * 4 + 2],
-                    acc[i * TN + g * 4 + 3],
-                ) * alpha
-                comptime if vec:
-                    if col < cols:
-                        if beta != 0:
-                            value += beta * c.unsafe_offset(index).unsafe_load[
-                                width=4, alignment=16
-                            ]()
-                        c.unsafe_offset(index).unsafe_store[alignment=16](value)
-                else:
-                    comptime for q in range(4):
-                        if col + q < cols:
-                            var v = value[q]
-                            if beta != 0:
-                                v += beta * c[unsafe_offset=index + q]
-                            c[unsafe_offset=index + q] = v
+    # The tail writes dense zero-padded partials. Other blocks apply
+    # alpha and beta directly to the valid region of their output tile.
+    comptime for i in range(edge):
+        var r = a_off + i % 4 + (i // 4) * 32
+        comptime for g in range(edge // 4):
+            var col = b_off + g * 16
+            comptime p = i * edge + g * 4
+            var value = _Vec(acc[p], acc[p + 1], acc[p + 2], acc[p + 3])
+            comptime if groups > 1:
+                value = _merge[groups, threads, 4](value)
+            if not part and piece >= 0:
+                var index = (piece * size + r) * size + col
+                partial.unsafe_offset(index).unsafe_store[alignment=16](value)
+            elif not part and row0 + r < rows and col0 + col < cols:
+                var index = c_base + (row0 + r) * cols + col0 + col
+                _store4[vec](c, index, col0 + col, cols - col0 - col, value * alpha, beta, prior)
 
 
-# A k split is at least this deep, so its pipeline amortizes its prologue.
-comptime _MIN_SPLIT_DEPTH = 256
-
-
-def _tail_sum_kernel[
-    bm: Int, bn: Int, vec: Bool
-](
-    partial: ImmPointer[Float32, ImmUntrackedOrigin],
-    c: MutPointer[Float32, MutUntrackedOrigin],
-    m: Int64,
-    n: Int64,
-    dp_tiles: Int64,
-    tail_tiles: Int64,
-    splits: Int64,
-    alpha: Float32,
-    beta: Float32,
-):
-    """Sum the k-split partials of the tail tiles into `c`, in split order.
-
-    Each thread owns 4 consecutive columns of a tile row; with `vec` (n a
-    multiple of 4) they are read and written as float4."""
-    var e = global_idx.x * 4
-    if e >= Int(tail_tiles) * bm * bn:
-        return
-    var rows = Int(m)
-    var cols = Int(n)
-    var slot = e // (bm * bn)
-    var local = e % (bm * bn)
-    var coords = _tile_coords(
-        Int(dp_tiles) + slot, ceildiv(rows, bm), ceildiv(cols, bn)
-    )
-    var r = coords[1] * bm + local // bn
-    var col = coords[2] * bn + local % bn
-    if r >= rows or col >= cols:
-        return
-    var total = SIMD[DType.float32, 4](0)
-    for s in range(Int(splits)):
-        total += partial.unsafe_offset(
-            (s * Int(tail_tiles) + slot) * bm * bn + local
-        ).unsafe_load[width=4, alignment=16]()
-    var index = coords[0] * rows * cols + r * cols + col
-    var value = alpha * total
-    comptime if vec:
-        if beta != 0:
-            value += beta * c.unsafe_offset(index).unsafe_load[
-                width=4, alignment=16
-            ]()
-        c.unsafe_offset(index).unsafe_store[alignment=16](value)
-    else:
-        comptime for q in range(4):
-            if col + q < cols:
-                var v = value[q]
-                if beta != 0:
-                    v += beta * c[unsafe_offset=index + q]
-                c[unsafe_offset=index + q] = v
-
-
-def _tail_splits(tiles: Int, slots: Int, k: Int) -> Int:
-    """Pick how many k splits the last partial wave of tiles gets.
-
-    Whole waves run unsplit. The `tail` tiles left over would otherwise leave
-    most slots idle in the final wave, so they are cut into `s` k pieces,
-    minimizing the waves they take (in units of a full-depth wave) plus a
-    small charge for writing and re-reading the partials.
-    """
+def _tail_splits(tiles: Int, slots: Int, k: Int, grain: Int) -> Int:
+    """Split only the final wave. Charge each split for reading and writing its partials."""
     var tail = tiles % slots
     if tail == 0:
         return 1
-    var best = 1
-    var best_cost = 1.0
-    for s in range(2, max(1, k // _MIN_SPLIT_DEPTH) + 1):
+    var best, best_cost = 1, 1.0
+    for s in range(2, min(slots, k // grain) + 1):
         var waves = ceildiv(tail * s, slots)
         var cost = Float64(waves) / Float64(s) + 0.05 * Float64(waves)
         if cost < best_cost:
-            best = s
-            best_cost = cost
+            best, best_cost = s, cost
     return best
-
-
-# Large tiles once they fill this many waves; below that the small tile's
-# finer granularity loses less to partially filled waves.
-comptime _LARGE_MIN_WAVES = 2
-
-
-# One 4x4 register tile per thread, with a single static shared slice.
-# No warp-size assumptions, asynchronous copies or dynamic shared memory.
-comptime _TILE = 32
-comptime _SIDE = _TILE // 4
-
-
-def _tiled_gemm[transpose_a: Bool, transpose_b: Bool](
-    a: ImmPointer[Float32, ImmUntrackedOrigin],
-    b: ImmPointer[Float32, ImmUntrackedOrigin],
-    c: MutPointer[Float32, MutUntrackedOrigin],
-    m: Int64,
-    n: Int64,
-    k: Int64,
-    alpha: Float32,
-    beta: Float32,
-):
-    var batch, tile_m, tile_n = _tile_coords(
-        block_idx.x, ceildiv(Int(m), _TILE), ceildiv(Int(n), _TILE)
-    )
-    _multiply_tile[transpose_a, transpose_b](
-        a, b, c, batch * Int(m * k), batch * Int(k * n), batch * Int(m * n),
-        Int(m), Int(n), Int(k), tile_m, tile_n, alpha, beta,
-    )
-
-
-@always_inline
-def _multiply_tile[transpose_a: Bool, transpose_b: Bool](
-    a: ImmPointer[Float32, ImmUntrackedOrigin],
-    b: ImmPointer[Float32, ImmUntrackedOrigin],
-    c: MutPointer[Float32, _],
-    base_a: Int, base_b: Int, base_c: Int,
-    rows: Int, cols: Int, depth: Int, tile_m: Int, tile_n: Int,
-    alpha: Float32, beta: Float32,
-):
-    comptime threads = _SIDE * _SIDE
-    comptime LoadA = _Loader[not transpose_a, False, _TILE, threads]
-    comptime LoadB = _Loader[transpose_b, False, _TILE, threads]
-    var tid = thread_idx.x
-    var row = tile_m * _TILE
-    var col = tile_n * _TILE
-    var load_a = LoadA.make(a, base_a, row, rows, depth, 0, tid)
-    var load_b = LoadB.make(b, base_b, col, cols, depth, 0, tid)
-    var sa = stack_allocation[
-        LoadA.SLICE, Float32, address_space=AddressSpace.SHARED, alignment=16
-    ]()
-    var sb = stack_allocation[
-        LoadB.SLICE, Float32, address_space=AddressSpace.SHARED, alignment=16
-    ]()
-    var local_row = tid // _SIDE * 4
-    var local_col = tid % _SIDE * 4
-    comptime Vec = SIMD[.float32, 4]
-    var acc = StaticTuple[Vec, 4](fill=Vec(0))
-    for start in range(0, depth, BK):
-        load_a.issue[pipelined=False](sa, depth - start)
-        load_b.issue[pipelined=False](sb, depth - start)
-        barrier()
-        comptime for kk in range(BK):
-            var av = _ld4(sa, kk * LoadA.STRIDE + local_row)
-            var bv = _ld4(sb, kk * LoadB.STRIDE + local_col)
-            comptime for i in range(4):
-                acc[i] = Vec(av[i]).fma(bv, acc[i])
-        barrier()
-
-    comptime for i in range(4):
-        var y = row + local_row + i
-        comptime for j in range(4):
-            var x = col + local_col + j
-            if y < rows and x < cols:
-                var index = base_c + y * cols + x
-                var value = alpha * acc[i][j]
-                if beta != 0:
-                    value += beta * c[unsafe_offset=index]
-                c[unsafe_offset=index] = value
 
 
 @always_inline
@@ -581,8 +242,7 @@ def _group[weight_grad: Bool](
 ) -> Tuple[Int, Int, Int, Int, Int]:
     """A/B/C bases, M and K. The packed axis becomes K for Xᵀ @ dY."""
     # SAFETY: the schedule visits one range per adjacent pair of offsets.
-    var start = Int(offsets[unsafe_offset=e])
-    var end = Int(offsets[unsafe_offset=e + 1])
+    var start, end = Int(offsets[unsafe_offset=e]), Int(offsets[unsafe_offset=e + 1])
     if start < 0 or end > total or end <= start:
         return 0, 0, 0, 0, 0
     comptime if weight_grad:
@@ -592,9 +252,7 @@ def _group[weight_grad: Bool](
 
 
 def _grouped_kernel[ta: Bool, tb: Bool](
-    a: ImmPointer[Float32, ImmUntrackedOrigin],
-    b: ImmPointer[Float32, ImmUntrackedOrigin],
-    c: MutPointer[Float32, MutUntrackedOrigin],
+    a: _Read, b: _Read, c: _Write,
     offsets: ImmPointer[Int32, ImmUntrackedOrigin],
     total: Int64, width: Int64, n: Int64, row_tiles: Int64,
 ):
@@ -605,12 +263,15 @@ def _grouped_kernel[ta: Bool, tb: Bool](
     var x, y, z, m, k = _group[ta](offsets, e, Int(width), cols, Int(total))
     # Each expert gets its share of blocks. Busy experts loop over extra tiles.
     for tile in range(strip % Int(row_tiles), ceildiv(m, _TILE), Int(row_tiles)):
-        _multiply_tile[ta, tb](a, b, c, x, y, z, m, cols, k, tile, block_idx.x % tiles_n, 1, 0)
+        _multiply_tile[ta, tb](
+            a, b, c, c, x, y, z, m, cols, k, tile * _TILE, (block_idx.x % tiles_n) * _TILE,
+            0, k, -1, 1, 0, c,
+        )
+        barrier()  # Finish every shared read before a busy expert reuses the tile.
 
 
 def grouped_gemm[ta: Bool, tb: Bool](
-    device: Device, a: DeviceBuffer[.float32], b: DeviceBuffer[.float32],
-    c: DeviceBuffer[.float32], offsets: DeviceBuffer[.int32],
+    device: Device, a: _Buffer, b: _Buffer, c: _Buffer, offsets: DeviceBuffer[.int32],
     groups: Int, total: Int, width: Int, n: Int,
 ) raises:
     """Multiply packed ranges. For dW the caller zeroes C for empty groups."""
@@ -622,11 +283,10 @@ def grouped_gemm[ta: Bool, tb: Bool](
             var tiles = ceildiv(rows, _TILE)
             device.ctx[].enqueue_function[_grouped_kernel[ta, tb]](
                 a, b, c, offsets, Int64(total), Int64(width), Int64(n), Int64(tiles),
-                grid_dim=groups * tiles * ceildiv(n, _TILE), block_dim=_SIDE * _SIDE,
+                grid_dim=groups * tiles * ceildiv(n, _TILE), block_dim=_threads[_TILE, False, ta],
             )
-        else:
-            raise Error("grouped GEMM requires an accelerator")
-        return
+            return
+        raise Error("grouped GEMM requires an accelerator")
     for e in range(groups):
         var x, y, z, m, k = _group[ta](ptr(offsets), e, width, n, total)
         if m:
@@ -636,124 +296,115 @@ def grouped_gemm[ta: Bool, tb: Bool](
             )
 
 
-def gpu_gemm[
-    transpose_a: Bool, transpose_b: Bool
-](
-    ctx: DeviceContext,
-    a: DeviceBuffer[DType.float32],
-    b: DeviceBuffer[DType.float32],
-    c: DeviceBuffer[DType.float32],
-    m: Int,
-    n: Int,
-    k: Int,
-    batches: Int = 1,
-    alpha: Float32 = 1,
-    beta: Float32 = 0,
-) raises:
-    """Enqueue `c = alpha * op(a) @ op(b) + beta * c` on `ctx`'s stream.
+def gpu_gemm[ta: Bool, tb: Bool](
+    device: Device, a: _Buffer, b: _Buffer, c: _Buffer,
+    m: Int, n: Int, k: Int, batches: Int = 1, alpha: Float32 = 1, beta: Float32 = 0,
+    bias: Optional[ArcPointer[_Buffer]] = None,
+) raises -> Bool:
+    """Return whether the kernel included the requested column bias."""
+    ref ctx = device.ctx[]
+    comptime if not tb:
+        # MAX gives adjacent lanes adjacent outputs, with no tail masks.
+        comptime lanes = DeviceContext.default_device_info.warp_size
+        if (m == batches == 1 and alpha == 1 and beta == 0 and min(n, k) >= 128
+            and n % lanes == k % lanes == 0 and n * k <= Int(Int32.MAX)
+            and ctx.get_attribute(DeviceAttribute.MAX_THREADS_PER_BLOCK) >= 1024):
+            comptime kernel = gevm_kernel[.float32, .float32, .float32, tile_size=1024]
+            ctx.enqueue_function[kernel](c, a, b, Int32(1), Int32(n), Int32(k), grid_dim=n // lanes, block_dim=1024)
+            return False
+    # An optional column bias replaces the beta * C term.
+    var prior = ptr(bias.value()) if bias else ptr(c)
+    # A full output tile wastes most lanes on vector and very small products.
+    if m * n * batches <= 4096 and k <= 2048 and (k >= 32 or min(m, n) < 16):
+        var pa, pb, pc = ptr(a), ptr(b), ptr(c)
 
-    The portable schedule uses one block per tile. The NVIDIA pipeline can
-    split a partial final wave across blocks and sum in a fixed order.
-    """
-    # Keep the NVVM kernel and its dynamic shared-memory opt-in out of
-    # other targets at compile time.
-    comptime if not default_accelerator().is_nvidia_gpu():
-        ctx.enqueue_function[_tiled_gemm[transpose_a, transpose_b]](
-            a, b, c, Int64(m), Int64(n), Int64(k), alpha, beta,
-            grid_dim=ceildiv(m, _TILE) * ceildiv(n, _TILE) * batches,
-            block_dim=_SIDE * _SIDE,
+        def dot[lanes: Int](index: Int, lane: Int) {var}:
+            var batch, rc = divmod(index, m * n)
+            var row, col = divmod(rc, n)
+            var total = Float32(0)
+            for t in range(lane, k, lanes):
+                var x = pa[unsafe_offset=batch * m * k + (t * m + row if ta else row * k + t)]
+                var y = pb[unsafe_offset=batch * k * n + (col * k + t if tb else t * n + col)]
+                total += x * y
+            comptime if lanes > 1:
+                total = warp.sum(total)
+            if lane == 0:
+                var add = beta * pc[unsafe_offset=index] if beta != 0 else Float32(0)
+                if prior != pc:
+                    add = prior[unsafe_offset=col]
+                pc[unsafe_offset=index] = alpha * total + add
+
+        device.rows(m * n * batches, k, dot)
+        return Bool(bias)
+    var sms = max(ctx.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT), 1)
+    var tiles = ceildiv(m, _TILE) * ceildiv(n, _TILE) * batches
+
+    def launch[vec: Bool, size: Int]() raises {imm} -> Bool:
+        comptime kernel = _gemm_kernel[ta, tb, vec, size]
+        var blocks = ceildiv(m, size) * ceildiv(n, size) * batches
+        # Split the last partial wave. Larger blocks use more registers per SM.
+        comptime span = max(size, _threads[size, vec, ta] // 2)
+        var slots = sms if size == 128 else (256 // span) * sms
+        var splits = 1 if size <= _TILE and vec else _tail_splits(blocks, slots, k, 3 * span // 2)
+        var k_chunk = max(BK, ceildiv(ceildiv(k, splits), BK) * BK)
+        splits = ceildiv(k, k_chunk)
+        var tail_tiles = blocks % slots if splits > 1 else 0
+        var dp_tiles = blocks - tail_tiles
+        var scratch = device._storage[.float32](splits * tail_tiles * size * size) if tail_tiles else ArcPointer(c.copy())
+        ref partial = scratch[]
+        device.ctx[].enqueue_function[kernel](
+            a, b, c, partial, Int64(m), Int64(n), Int64(k), alpha, beta, prior,
+            Int64(dp_tiles), Int64(max(1, tail_tiles)), Int64(k_chunk),
+            grid_dim=dp_tiles + tail_tiles * splits,
+            block_dim=_threads[size, vec, ta],
         )
-    else:
-        var sms = ctx.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
-        var large = ceildiv(m, 256) * ceildiv(n, 128) * batches >= (
-            _LARGE_MIN_WAVES * sms
-        )
-        if m % 4 == 0 and n % 4 == 0 and k % 4 == 0:
-            if large:
-                _launch[transpose_a, transpose_b, True, 256, 128, 4, 1](
-                    ctx, a, b, c, m, n, k, batches, alpha, beta, sms
-                )
+        if tail_tiles > 0:
+            var groups = tail_tiles * size * size // 4
+            var src, dst = ptr(partial), ptr(c)
+
+            def reduce[lanes: Int](i: Int, lane: Int) {var}:
+                var slot, local = divmod(i * 4, size * size)
+                var batch, tile_m, tile_n = _tile_coords(dp_tiles + slot, ceildiv(m, size), ceildiv(n, size))
+                var r, col = tile_m * size + local // size, tile_n * size + local % size
+                if r >= m or col >= n:
+                    return
+                var total = _Vec(0)
+                for s in range(lane, splits, lanes):
+                    total += src.unsafe_offset((s * groups + i) * 4).unsafe_load[width=4, alignment=16]()
+                comptime if lanes > 1:
+                    comptime for j in range(4):
+                        total[j] = warp.sum(total[j])
+                if lane == 0:
+                    _store4[vec](dst, (batch * m + r) * n + col, col, n - col, total * alpha, beta, prior)
+
+            # Share long reductions across a warp when the tail leaves most SMs idle.
+            if splits >= 16 and groups <= sms * 16:
+                device.rows(groups, splits, reduce)
             else:
-                _launch[transpose_a, transpose_b, True, 128, 128, 4, 2](
-                    ctx, a, b, c, m, n, k, batches, alpha, beta, sms
-                )
-        else:
-            _launch[transpose_a, transpose_b, False, 128, 128, 4, 2](
-                ctx, a, b, c, m, n, k, batches, alpha, beta, sms
-            )
+                def single[w: Int, al: Int = 1](start: Coord) {var}:
+                    comptime for j in range(w):
+                        reduce[1](Int(start[0]) + j, 0)
+                device.launch(groups, single)
+        _ = scratch^
+        return Bool(bias)
 
+    comptime if _has_sm_8x_or_newer():
+        def aligned(size: Int) {imm} -> Bool:
+            return k % BK == m % (4 if ta else size) == n % (size if tb else 4) == 0
 
-def _launch[
-    transpose_a: Bool,
-    transpose_b: Bool,
-    vec: Bool,
-    bm: Int,
-    bn: Int,
-    stages: Int,
-    blocks_per_sm: Int,
-](
-    ctx: DeviceContext,
-    a: DeviceBuffer[DType.float32],
-    b: DeviceBuffer[DType.float32],
-    c: DeviceBuffer[DType.float32],
-    m: Int,
-    n: Int,
-    k: Int,
-    batches: Int,
-    alpha: Float32,
-    beta: Float32,
-    sms: Int,
-) raises:
-    comptime kernel = _gemm_kernel[
-        transpose_a, transpose_b, vec, bm, bn, stages
-    ]
-    comptime smem = stages * BK * ((bm + 4) + (bn + 4)) * 4
-    var tiles = ceildiv(m, bm) * ceildiv(n, bn) * batches
-    var slots = blocks_per_sm * sms
-    var splits = _tail_splits(tiles, slots, k)
-    var k_chunk = ceildiv(ceildiv(k, splits), BK) * BK
-    splits = ceildiv(k, k_chunk)
-    var tail_tiles = tiles % slots if splits > 1 else 0
-    var dp_tiles = tiles - tail_tiles
-    var partial = ctx.enqueue_create_buffer[DType.float32](
-        max(1, splits * tail_tiles * bm * bn)
-    )
-    ctx.enqueue_function[kernel](
-        a,
-        b,
-        c,
-        partial,
-        Int64(m),
-        Int64(n),
-        Int64(k),
-        alpha,
-        beta,
-        Int64(dp_tiles),
-        Int64(max(1, tail_tiles)),
-        Int64(k_chunk),
-        grid_dim=dp_tiles + tail_tiles * splits,
-        block_dim=_threads[bm, bn](),
-        shared_mem_bytes=smem,
-        func_attribute=FuncAttribute.MAX_DYNAMIC_SHARED_SIZE_BYTES(
-            UInt32(smem)
-        ),
-    )
-    if tail_tiles > 0:
-        var size = tail_tiles * bm * bn // 4
-        ctx.enqueue_function[_tail_sum_kernel[bm, bn, vec]](
-            partial,
-            c,
-            Int64(m),
-            Int64(n),
-            Int64(dp_tiles),
-            Int64(tail_tiles),
-            Int64(splits),
-            alpha,
-            beta,
-            grid_dim=ceildiv(size, 256),
-            block_dim=256,
-        )
-    _ = partial^
+        if k and (tiles > 4 * sms or (k > 1024 and tiles > sms)):
+            if aligned(128):
+                return launch[True, 128]()
+            return launch[False, 128]()
+        # Reuse operands across a wider tile once there is enough work per SM.
+        if aligned(64) and tiles * k >= 768 * sms:
+            return launch[True, 64]()
+        # A short reduction with few outputs can spread over more blocks.
+        if 64 <= k <= 256 and k % 64 == m % 16 == n % 16 == 0 and 4 * tiles <= sms:
+            return launch[True, 16]()
+        if 32 <= k <= 256 and m % _TILE == n % _TILE == k % _TILE == 0:
+            return launch[True, _TILE]()
+    return launch[False, _TILE]()
 
 
 def _transpose_into(
@@ -908,23 +559,15 @@ def cpu_gemm[transpose_a: Bool, transpose_b: Bool](
     _ = scratch^
 
 
-def gemm[
-    transpose_a: Bool, transpose_b: Bool
-](
-    device: Device,
-    a: DeviceBuffer[DType.float32],
-    b: DeviceBuffer[DType.float32],
-    c: DeviceBuffer[DType.float32],
-    m: Int,
-    n: Int,
-    k: Int,
-    batches: Int = 1,
-) raises:
-    """`c = op(a) @ op(b)` on `device`: our SGEMM on GPU, MAX's matmul on CPU."""
-    if m * n * batches == 0:
-        return
-    if device.is_gpu:
-        comptime if has_accelerator():
-            gpu_gemm[transpose_a, transpose_b](device.ctx[], a, b, c, m, n, k, batches)
-        return
-    cpu_gemm[transpose_a, transpose_b](device, ptr(a), ptr(b), ptr(c), m, n, k, batches)
+def gemm[transpose_a: Bool, transpose_b: Bool](
+    device: Device, a: _Buffer, b: _Buffer, c: _Buffer,
+    m: Int, n: Int, k: Int, batches: Int = 1, bias: Optional[ArcPointer[_Buffer]] = None,
+) raises -> Bool:
+    """Compute a row-major batch. Return whether the column bias was applied."""
+    if m * n * batches:
+        if device.is_gpu:
+            comptime if has_accelerator():
+                return gpu_gemm[transpose_a, transpose_b](device, a, b, c, m, n, k, batches, bias=bias)
+        else:
+            cpu_gemm[transpose_a, transpose_b](device, ptr(a), ptr(b), ptr(c), m, n, k, batches)
+    return False
