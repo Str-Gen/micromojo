@@ -370,6 +370,33 @@ def check_dropout(device: Device) raises:
     with assert_raises():
         _ = dropout(x, 1, training=True, seed=19)
 
+    # A zero output cannot tell us whether dropout kept a zero input.
+    # Check replay with a nonuniform seed gradient and all 64 bits of RNG state.
+    var seed = UInt64(0xDB2BE2D0129BB4A7)
+    var values = [Float32(i % 5 - 2) for i in range(129)]
+    var incoming = [Float32(i % 13 + 1) / 8 for i in range(129)]
+    var z = F32(values, [3, 43], device, requires_grad=True)
+    var outp = dropout(z, 0.125, training=True, seed=seed)
+    assert_equal(len(outp.node[].parents), 1 if device.is_gpu else 2)
+    var dy = F32(incoming, z.shape(), device)
+    outp.backward(dy)
+    for i in range(129):
+        var scale = Float32(8.0 / 7.0) if RNG.at(seed, i) >> 61 else Float32(0)
+        values[i] *= scale
+        incoming[i] *= scale
+    assert_equal(outp.values(), values)
+    assert_equal(z.grad().values(), incoming)
+    if not device.is_gpu:
+        # Also exercise regeneration above the small CPU mask threshold.
+        var n = (1 << 18) + 1
+        var expanded = F32.full([n], 1, device, requires_grad=True)
+        var big = dropout(expanded, 0.125, training=True, seed=seed)
+        assert_equal(len(big.node[].parents), 1)
+        big.sum().backward()
+        var got = expanded.grad().values()
+        for i in range(n):
+            assert_equal(got[i], Float32(8.0 / 7.0) if RNG.at(seed, i) >> 61 else Float32(0))
+
 
 def inference(device: Device) raises:
     var rng = RNG(157)

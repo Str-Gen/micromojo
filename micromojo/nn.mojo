@@ -445,19 +445,26 @@ def dropout(x: F32, p: Float64, *, training: Bool, seed: UInt64) raises -> F32:
         raise Error("dropout probability must be in [0, 1)")
     if not training or p == 0:
         return x.copy()
-    var mask = F32.unsafe_empty(x.device(), x.shape())
-    var values = mask.unsafe_ptr()
-    var threshold = UInt64(ceil(p * Float64(1 << 53)))
-    var scale = Float32(1 / (1 - p))
+    var outp = F32.unsafe_empty(x.device(), x.shape())
+    var src, dst = x.unsafe_ptr(), outp.unsafe_ptr()
+    var threshold, scale = UInt64(ceil(p * Float64(1 << 53))), Float32(1 / (1 - p))
+    var save = not x.node[].device.is_gpu and x.requires_grad() and not x.node[].device._state[].no_grad and x.numel() <= 1 << 18
 
     def body[w: Int, al: Int = 1](c: Coord) {var}:
-        comptime for lane in range(w):
-            var i = Int(c[0]) + lane
-            var keep = (RNG.at(seed, i) >> 11) >= threshold
-            values[unsafe_offset=i] = scale if keep else Float32(0)
+        var i = Int(c[0])
+        var keep = (RNG.at[w](seed, i) >> 11).ge(SIMD[DType.uint64, w](threshold))
+        var mask = keep.select(SIMD[DType.float32, w](scale), SIMD[DType.float32, w](0))
+        dst.unsafe_offset(i).unsafe_store(mask if save else src.unsafe_offset(i).unsafe_load[width=w]() * mask)
 
-    x.node[].device.launch(x.numel(), body)
-    return x * mask
+    x.node[].device.launch[gpu_width=2, cpu_vectors=4](x.numel(), body, 1 if save else 4)
+    if save:
+        return x * outp
+    return x._result(outp^, CUSTOM, [x.copy()], [Int(seed)], scale=p, vjp=_dropout_back)
+
+
+def _dropout_back(y: F32, dy: F32, inputs: List[F32]) raises -> List[Optional[F32]]:
+    # Regenerate the same decisions on the untracked seed gradient.
+    return [dropout(dy, y.node[].scale, training=True, seed=UInt64(y.node[].args[0]))]
 
 
 def _squared_error[dt: DType, w: Int](a: Dual[dt, w], b: Dual[dt, w]) -> Dual[dt, w]:

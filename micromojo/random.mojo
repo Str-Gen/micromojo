@@ -1,5 +1,6 @@
 """SplitMix64 for host draws and indexed device sampling."""
 
+from std.math import iota
 from .device import Device
 from .tensor import Tensor
 
@@ -15,9 +16,9 @@ struct RNG(Movable):
         self.state = UInt64(seed)
 
     @staticmethod
-    def at(seed: UInt64, index: Int) -> UInt64:
-        """Zero-based draw independent of lane width and launch order."""
-        var z = seed + (UInt64(index) + 1) * Self.STEP
+    def at[w: Int = 1](seed: UInt64, index: Int) -> SIMD[DType.uint64, w]:
+        """Consecutive draws independent of lane width and launch order."""
+        var z = iota[DType.uint64, w](UInt64(index) + 1) * Self.STEP + seed
         z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
         z = (z ^ (z >> 27)) * 0x94D049BB133111EB
         return z ^ (z >> 31)
@@ -34,12 +35,8 @@ struct RNG(Movable):
     def uniform(
         mut self, var shape: List[Int], low: Float64, high: Float64, device: Device, *, requires_grad: Bool = True
     ) raises -> Tensor[DType.float32]:
-        var n = 1
-        for d in shape:
-            n *= d
-        var values = List[Float32](capacity=n)
-        for _ in range(n):
-            values.append(Float32(low + (high - low) * self.random()))
+        var n = Tensor[.float32]._checked_size(shape)
+        var values = [Float32(low + (high - low) * self.random()) for _ in range(n)]
         return Tensor[DType.float32](values, shape^, device, requires_grad=requires_grad)
 
     def permutation(mut self, n: Int) -> List[Int]:
