@@ -6,22 +6,12 @@ As upstream, SGD and Muon are configurations of LARS, and Adam and AdamW of LAMB
 from std.collections import Set
 from std.math import ceildiv, isfinite, sqrt
 from layout import Coord
+from .device import Ptr, ptr
+from std.utils import StaticTuple
+from std.sys import simd_width_of
 from .tensor import NORM, Tensor, _row_fold
 
 comptime F32 = Tensor[DType.float32]
-
-
-def _both_positive(a: Float32, b: Float32) -> Float32:
-    return 1 if a > 0 and b > 0 else 0
-
-
-def _pick(ok: Float32, value: Float32) -> Float32:
-    return value if ok > 0 else 1
-
-
-def _trust(r1: F32, numerator: F32, denominator: F32, r2: F32) raises -> F32:
-    """`numerator / denominator` where both norms are positive, else 1."""
-    return r1.map[_both_positive](r2).map[_pick](numerator / denominator)
 
 
 def newton_schulz(g: F32, steps: Int, coefficients: List[Float64], eps: Float64 = 1e-7) raises -> F32:
@@ -191,6 +181,15 @@ struct LARS(Movable, Optimizer):
                      self.classic, self.nesterov, self.pre_wd, self.ns_steps, self.ns_coefficients)
 
 
+@fieldwise_init
+struct _Segment(TrivialRegisterPassable):
+    var weights: Ptr[.float32]
+    var grads: Ptr[.float32]
+    var first: Ptr[.float32]
+    var second: Ptr[.float32]
+    var size: Int
+
+
 struct LAMB(Movable, Optimizer):
     var params: List[F32]
     var lr: Float64
@@ -205,26 +204,16 @@ struct LAMB(Movable, Optimizer):
     var v: List[F32]
 
     def __init__(
-        out self,
-        params: List[F32],
-        lr: Float64 = 0.001,
-        b1: Float64 = 0.9,
-        b2: Float64 = 0.999,
-        eps: Float64 = 1e-6,
-        weight_decay: Float64 = 0.0,
-        adam: Bool = False,
+        out self, params: List[F32], lr: Float64 = 0.001,
+        b1: Float64 = 0.9, b2: Float64 = 0.999, eps: Float64 = 1e-6,
+        weight_decay: Float64 = 0.0, adam: Bool = False,
     ) raises:
         if lr < 0 or weight_decay < 0:
             raise Error("learning rate and weight decay must be nonnegative")
         self.params = _params(params)
-        self.lr = lr
-        self.b1 = b1
-        self.b2 = b2
-        self.eps = eps
-        self.weight_decay = weight_decay
-        self.adam = adam
-        self.b1_t = 1
-        self.b2_t = 1
+        self.lr, self.weight_decay, self.adam = lr, weight_decay, adam
+        self.b1, self.b2, self.eps = b1, b2, eps
+        self.b1_t, self.b2_t = 1, 1
         self.m = _zeros_like(self.params)
         self.v = _zeros_like(self.params)
 
@@ -232,26 +221,70 @@ struct LAMB(Movable, Optimizer):
         for p in self.params:
             p.zero_grad()
 
+    def _moments[limit: Int](self, i: Int, out_step: F32) raises -> Int:
+        """Group adjacent Adam parameters on one stream. LAMB needs a direction per parameter."""
+        ref p = self.params[i]
+        ref dev = p.node[].device
+
+        def part(j: Int) raises {imm} -> _Segment:
+            ref node = self.params[j].node[]
+            return _Segment(ptr(node.buf), ptr(node.grad.value()[].buf), ptr(self.m[j].node[].buf),
+                    ptr(self.v[j].node[].buf), self.params[j].numel())
+
+        var parts = StaticTuple[_Segment, limit](fill=part(i))
+        var total, stop = parts[0].size, i + 1
+        var width = 4 if dev.is_gpu else simd_width_of[DType.float32]()
+        var aligned = True
+        while stop < min(i + limit, len(self.params)):
+            if dev != self.params[stop].node[].device or (not dev.is_gpu and total % width):
+                break
+            aligned = aligned and total % width == 0
+            parts[stop - i] = part(stop)
+            total += parts[stop - i].size
+            stop += 1
+        var output = out_step.unsafe_ptr()
+        var adam = self.adam
+        var b1, b2 = Float32(self.b1), Float32(self.b2)
+        var alpha, beta = Float32(1 - self.b1), Float32(1 - self.b2)
+        var inv_m, inv_v = Float32(1 / (1 - self.b1_t)), Float32(1 / (1 - self.b2_t))
+        var eps, wd, lr = Float32(self.eps), Float32(self.weight_decay), Float32(self.lr)
+
+        def update[w: Int, al: Int = 1](c: Coord) {var}:
+            var j, segment = Int(c[0]), parts[0]
+            comptime for t in range(1, limit):
+                if j >= segment.size:
+                    j -= segment.size
+                    segment = parts[t]
+            var dst = segment.weights if adam else output
+            var x = segment.weights.unsafe_offset(j).unsafe_load[width=w]()
+            var g = segment.grads.unsafe_offset(j).unsafe_load[width=w]()
+            var m = segment.first.unsafe_offset(j).unsafe_load[width=w]() * b1 + g * alpha
+            var v = segment.second.unsafe_offset(j).unsafe_load[width=w]() * b2 + (g * g) * beta
+            segment.first.unsafe_offset(j).unsafe_store(m)
+            segment.second.unsafe_offset(j).unsafe_store(v)
+            var step = (m * inv_m) / (sqrt(v * inv_v) + eps) + x * wd
+            dst.unsafe_offset(j).unsafe_store(x - step * lr if adam else step)
+
+        # A scalar GPU lane cannot cross a boundary between ragged parameters.
+        if aligned:
+            dev.launch[gpu_width=4](total, update)
+        else:
+            dev.launch(total, update)
+        return stop
+
     def step(mut self) raises:
         _validate[True](self.params, self.m, self.v)
         self.b1_t *= self.b1
         self.b2_t *= self.b2
-        var updates = List[F32]()
-        for i in range(len(self.params)):
-            var t = self.params[i].detach()
-            var g = self.params[i].grad()
-            self.m[i].assign(self.m[i] * self.b1 + g * (1 - self.b1))
-            self.v[i].assign(self.v[i] * self.b2 + (g * g) * (1 - self.b2))
-            var m_hat = self.m[i] / (1 - self.b1_t)
-            var v_hat = self.v[i] / (1 - self.b2_t)
-            var up = m_hat / (v_hat.sqrt() + self.eps) + t * self.weight_decay
-            if not self.adam:
-                var r1 = t.square().sum().sqrt()
-                var r2 = up.square().sum().sqrt()
-                up = up * _trust(r1, r1, r2, r2)
-            updates.append(up * self.lr)
-        for i in range(len(self.params)):
-            self.params[i].assign(self.params[i].detach() - updates[i])
+        var i = 0
+        while i < len(self.params):
+            ref p = self.params[i]
+            if self.adam:
+                i = self._moments[4](i, p) if i + 1 < len(self.params) else self._moments[1](i, p)
+            else:
+                var up = F32.unsafe_empty(p.device(), p.shape())
+                i = self._moments[1](i, up)
+                _descent(p, up^, p, self.lr, 1)
 
 
 def SGD(
@@ -276,12 +309,8 @@ def Adam(
 
 
 def AdamW(
-    params: List[F32],
-    lr: Float64 = 0.001,
-    b1: Float64 = 0.9,
-    b2: Float64 = 0.999,
-    eps: Float64 = 1e-8,
-    weight_decay: Float64 = 0.01,
+    params: List[F32], lr: Float64 = 0.001, b1: Float64 = 0.9, b2: Float64 = 0.999,
+    eps: Float64 = 1e-8, weight_decay: Float64 = 0.01,
 ) raises -> LAMB:
     return LAMB(params, lr, b1, b2, eps, weight_decay, True)
 

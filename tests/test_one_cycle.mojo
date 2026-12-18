@@ -3,7 +3,7 @@
 from std.math import sqrt
 from std.sys import has_accelerator
 from std.testing import assert_equal, assert_true, assert_raises
-from micromojo import AdamW, Device, LARS, Muon, OneCycle, SGD, Tensor, clip_grad_norm
+from micromojo import AdamW, Device, LAMB, LARS, Muon, OneCycle, SGD, Tensor, clip_grad_norm
 
 comptime F32 = Tensor[DType.float32]
 
@@ -175,6 +175,29 @@ def test_descent(device: Device) raises:
     print("PASS SGD, LARS and Muon", device.name())
 
 
+def test_trust(device: Device) raises:
+    # A nonunit trust ratio and a zero norm exercise both LAMB branches.
+    var p = F32([Float32(3), 4], [2], device, requires_grad=True)
+    var q = F32.full([2], 0, device, requires_grad=True)
+    var g = F32([Float32(2), -1], [2], device)
+    var opt = LAMB([p.copy(), q.copy()], lr=0.1, weight_decay=0.25, eps=0.5)
+    p.backward(g)
+    with assert_raises():
+        opt.step()
+    assert_equal(p.values(), [Float32(3), 4])
+    assert_equal(opt.b1_t, Float64(1))
+    q.backward(g)
+    opt.step()
+    var x = 2.0 / 2.5 + 0.75
+    var y = -1.0 / 1.5 + 1
+    var scale = 0.5 / sqrt(x * x + y * y)
+    close(Float64(p.values()[0]), 3 - scale * x, 2e-6)
+    close(Float64(p.values()[1]), 4 - scale * y, 2e-6)
+    close(Float64(q.values()[0]), -0.08, 2e-6)
+    close(Float64(q.values()[1]), 0.1 / 1.5, 2e-6)
+    print("PASS LAMB trust ratio", device.name())
+
+
 def test_invalid_state(device: Device) raises:
     # A bad second parameter must leave the first weight and all state untouched.
     var p = F32.full([1], 5, device, requires_grad=True)
@@ -202,6 +225,31 @@ def test_invalid_state(device: Device) raises:
     assert_equal(adam.m[0].item(), Float32(0))
     assert_equal(p.item(), Float32(5))
     assert_equal(q.values(), [Float32(2), 2, 2])
+
+
+def test_groups(device: Device) raises:
+    # Cross the group limit, skip empty segments and end on partial vectors.
+    var counts = [32, 0, 4096, 48, 16, 512, 16, 32, 16, 7, 31, 1, 0, 257]
+    var params = [F32.full([n], 0.125, device, requires_grad=True) for n in counts]
+    var opt = AdamW(params, lr=0.01, weight_decay=0.025)
+    for step in range(2):
+        opt.zero_grad()
+        for i in range(len(params)):
+            params[i].backward(F32.full([counts[i]], Float64(i + step + 1) / 8, device))
+        opt.step()
+    for i in range(len(params)):
+        var a = Float64(i + 1) / 8
+        var b = a + 0.125
+        var m = (0.9 * a + b) * 0.1
+        var v = (0.999 * a * a + b * b) * 0.001
+        var w = 0.125 * (1 - 0.01 * 0.025) - 0.01 * a / (a + 1e-8)
+        w = w * (1 - 0.01 * 0.025) - 0.01 * (m / 0.19) / (sqrt(v / 0.001999) + 1e-8)
+        for pair in [(params[i].copy(), w), (opt.m[i].copy(), m), (opt.v[i].copy(), v)]:
+            var actual = pair[0].values()
+            assert_equal(len(actual), counts[i])
+            for value in actual:
+                close(Float64(value), pair[1], 2e-6)
+    print("PASS grouped AdamW", device.name())
 
 
 def test_clipping(device: Device) raises:
@@ -259,10 +307,14 @@ def main() raises:
     test_clipping(device)
     test_updates(device)
     test_descent(device)
+    test_trust(device)
     test_invalid_state(device)
+    test_groups(device)
     comptime if has_accelerator():
         var gpu = Device.gpu()
         test_clipping(gpu)
         test_updates(gpu)
         test_descent(gpu)
+        test_trust(gpu)
         test_invalid_state(gpu)
+        test_groups(gpu)
