@@ -1,0 +1,224 @@
+"""Shared GPU operand packing and BF16 Tensor Core products with FP32 accumulation."""
+
+from .device import Device, _load, _merge, _store
+from max.gpu.compute.mma import mma
+from std.memory import ArcPointer
+from std.math import align_up, ceildiv
+from std.utils import StaticTuple
+from max.gpu import MAX_THREADS_PER_BLOCK_METADATA, WARP_SIZE, block_idx, grid_dim, lane_id, thread_idx
+from max.gpu.host import DeviceAttribute, DeviceBuffer, DeviceContext
+from max.gpu.memory import external_memory
+from max.gpu.sync import barrier
+from layout import Coord, Idx, row_major, stack_allocation
+from layout.tile_iterator import TileTensorIter
+from layout.tile_layout import Layout as TileLayout
+from linalg.matmul.gpu._multistage_gemm_gpu import multistage_mma
+
+comptime _BF = DType.bfloat16
+comptime _BLOCK, _PACK = 64, 32
+comptime _K, _STAGES, _THREADS = 64, 3, 128
+
+comptime _Input = ImmPointer[Float32, ImmUntrackedOrigin]
+comptime _Packed = ArcPointer[DeviceBuffer[.float32]]
+
+
+@always_inline
+def _pack[dt: DType](
+    src: _Input, dst: MutPointer[Scalar[dt], MutUntrackedOrigin],
+    r: Int, k: Int, stride: Int, i: Int, transpose: Bool, padded: Int,
+):
+    """Round, optionally transpose, and zero-pad one operand in a single pass."""
+    var j = block_idx.x * _PACK
+    var x, y = thread_idx.x, thread_idx.y
+    var base = block_idx.z * r * k
+    # Extra column keeps transposed reads in distinct shared memory banks.
+    var tile = stack_allocation[dtype=.float32, address_space=.SHARED](row_major[_PACK, _PACK + 1]())
+    if transpose:
+        comptime for t in range(0, _PACK, 8):
+            var value: Float32 = 0
+            if i + x < r and j + y + t < k:
+                # SAFETY: transposed storage is [batch, depth, rows].
+                value = src.unsafe_offset(base + (j + y + t) * r + i + x)[]
+            tile[y + t, x] = value
+        barrier()
+    var start = block_idx.z * padded + i + y
+    comptime for t in range(0, _PACK, 8):
+        var value: Float32 = 0
+        if transpose:
+            value = tile[x, y + t]
+        elif i + y + t < r and j + x < k:
+            # SAFETY: contiguous storage is [batch, rows, depth].
+            value = src.unsafe_offset(base + (i + y + t) * k + j + x)[]
+        dst.unsafe_offset((start + t) * stride + j + x)[] = value.cast[dt]()
+
+
+@__llvm_metadata(MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](256))
+def _operands[dt: DType](
+    a: _Input, b: _Input, scratch: MutPointer[Float32, MutUntrackedOrigin],
+    m: Int64, n: Int64, k: Int64, stride: Int64, ta: Int32, tb: Int32, padded: Int64,
+):
+    # All threads in a block prepare the same operand, including at the boundary.
+    var i, split = block_idx.y * _PACK, Int(padded)
+    # SAFETY: both padded spans fit in the shared FP32 allocation.
+    var x = scratch.unsafe_bitcast[Scalar[dt]]()
+    if i < split:
+        _pack(a, x, Int(m), Int(k), Int(stride), i, Bool(ta), split)
+    else:
+        var y = x.unsafe_offset(grid_dim.z * split * Int(stride))
+        _pack(b, y, Int(n), Int(k), Int(stride), i - split, not Bool(tb), grid_dim.y * _PACK - split)
+
+
+@__llvm_metadata(MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(_THREADS)))
+def _mma[bm: Int, bk: Int, stages: Int](
+    scratch: _Input, bias: _Input, add_bias: Int32,
+    c: MutPointer[Float32, MutUntrackedOrigin],
+    rows: Int64, cols: Int64, depth: Int64,
+):
+    var m, n, k = Int(rows), Int(cols), Int(depth)
+    var a = scratch.unsafe_bitcast[Scalar[_BF]]()
+    var rm, rn = grid_dim.y * bm, grid_dim.x * bm
+    var b = a.unsafe_offset(grid_dim.z * rm * k)
+    var row, col = block_idx.y * bm, block_idx.x * bm
+    var layout = TileLayout(Coord(Idx[bm], Idx[bk]), Coord(k, Idx[1]))
+    comptime Global = TileTensorIter[_BF, type_of(layout), ImmUntrackedOrigin]
+    # SAFETY: both operands have whole tiles and K is contiguous in both.
+    var left = Global(a.unsafe_offset((block_idx.z * rm + row) * k),
+                      layout, bound=bm * k, stride=bk)
+    var right = Global(b.unsafe_offset((block_idx.z * rn + col) * k),
+                       layout, bound=bm * k, stride=bk)
+    comptime stage = row_major[bm, bk]()
+    comptime size = bm * bk * stages
+    var sm = external_memory[Scalar[_BF], address_space=.SHARED, alignment=16]()
+    comptime Shared = TileTensorIter[_BF, type_of(stage), MutUntrackedOrigin, address_space=.SHARED, circular=True]
+    var xs, ys = Shared(sm, stage, bound=size), Shared(sm.unsafe_offset(size), stage, bound=size)
+    comptime side = bm // 2
+    comptime assert _THREADS == 4 * WARP_SIZE
+    var acc = stack_allocation[dtype=.float32, address_space=.LOCAL](
+        row_major[(side // 16) * (side // 8), 4]()).fill(0)
+    multistage_mma[bm, bm, bk, side, side, _THREADS, stages, True](
+        acc, left, right, xs, ys, k // bk)
+
+    # m16n8k16 fragments are column-major in the warp tile. Each lane
+    # holds two adjacent columns on two rows separated by eight.
+    var warp = thread_idx.x // WARP_SIZE
+    row += warp // 2 * side + lane_id() // 4
+    col += warp % 2 * side + lane_id() % 4 * 2
+    comptime for i in range(side // 8):
+        comptime for j in range(side // 8):
+            var r, s = row + i * 8, col + j * 8
+            if r < m and s < n:
+                comptime frag = j * (side // 16) + i // 2
+                var pair = acc.load[width=2]((frag, (i % 2) * 2))
+                if add_bias:
+                    pair += _load[2, False](bias, 0, n, s)
+                # SAFETY: handle a single trailing column without overstore.
+                var out = c.unsafe_offset((block_idx.z * m + r) * n + s)
+                if n % 2 == 0:
+                    out.unsafe_store[alignment=8](pair)
+                else:
+                    _store[2](out, 0, n - s, 0, pair)
+
+
+def _direct[ta: Bool, tb: Bool](
+    a: _Input, b: _Input, bias: _Input, c: MutPointer[Float32, MutUntrackedOrigin],
+    rows: Int64, cols: Int64, depth: Int64, use_bias: Int32,
+):
+    """Load FP32 into m16n8k16 fragments and divide the dot product across warps."""
+    var m, n, k = Int(rows), Int(cols), Int(depth)
+    var group, member = divmod(lane_id(), 4)
+    var row, col = block_idx.y * 16, block_idx.x * 16
+    var acc = StaticTuple[SIMD[.float32, 4], 2](fill=0)
+    for j in range(16 * (thread_idx.x // WARP_SIZE) + member * 2, k, 8 * 16):
+        def pair(x: _Input, r: Int, size: Int, offset: Int, along: Bool) {imm} -> SIMD[_BF, 2]:
+            var p = x.unsafe_offset(block_idx.z * size * k)
+            var outer, inner = r + group, j + offset
+            if along:
+                return p.unsafe_offset(outer * k + inner).unsafe_load[width=2, alignment=8]().cast[_BF]()
+            var ptr = p.unsafe_offset(inner * size + outer)
+            return SIMD[.float32, 2](ptr[], ptr[unsafe_offset=size]).cast[_BF]()
+
+        var lhs = SIMD[_BF, 8](0)
+        comptime for i in range(4):
+            lhs = lhs.insert[offset=i * 2](pair(a, row + i % 2 * 8, m, i // 2 * 8, not ta))
+        comptime for i in range(2):
+            var s = col + i * 8
+            var rhs = pair(b, s, n, 0, tb).join(pair(b, s, n, 8, tb))
+            var prev = acc[i]
+            mma(acc[i], lhs, rhs, prev)
+    var result = _merge[8, WARP_SIZE, 8](acc[0].join(acc[1]))
+    if thread_idx.x < WARP_SIZE:
+        comptime for i in range(4):
+            var r, s = row + group + i % 2 * 8, col + member * 2 + i // 2 * 8
+            var y = result.slice[2, offset=i * 2]()
+            if use_bias:
+                y += bias.unsafe_offset(s).unsafe_load[width=2, alignment=8]()
+            c.unsafe_offset((block_idx.z * m + r) * n + s).unsafe_store[alignment=8](y)
+
+
+def _tile(m: Int, n: Int, batches: Int) -> Int:
+    """Compare the work per SM including the last, possibly incomplete wave."""
+    comptime sms = DeviceContext.default_device_info.sm_count
+    var tiles = ceildiv(m, 64) * ceildiv(n, 64) * batches
+    if 2 * tiles <= sms:
+        return 32
+    var wide = ceildiv(m, 96) * ceildiv(n, 96) * batches
+    return 96 if 9 * ceildiv(wide, sms) <= 4 * ceildiv(tiles, sms) else 64
+
+
+def _pack_pair[dt: DType = _BF](
+    d: Device, a: DeviceBuffer[.float32], b: DeviceBuffer[.float32],
+    ta: Bool, tb: Bool, m: Int, n: Int, k: Int, depth: Int, batches: Int, tile: Int = _BLOCK,
+) raises -> _Packed:
+    var rows, cols = ceildiv(m, tile) * tile, ceildiv(n, tile) * tile
+    comptime assert dt == _BF or dt == .float32
+    comptime slots = 2 if dt == _BF else 1
+    var pair = d._storage[.float32](batches * (rows + cols) * depth // slots)
+    d.ctx[].enqueue_function[_operands[dt]](
+        a, b, pair[], Int64(m), Int64(n), Int64(k), Int64(depth), Int32(ta), Int32(tb), Int64(rows),
+        grid_dim=(depth // _PACK, (rows + cols) // _PACK, batches), block_dim=(_PACK, 8),
+    )
+    return pair^
+
+
+def _product(
+    ctx: DeviceContext, pair: _Packed, c: DeviceBuffer[.float32],
+    m: Int, n: Int, depth: Int, batches: Int, tile: Int, bias: Optional[_Packed] = None,
+) raises:
+    var extra = bias.value().copy() if bias else pair.copy()
+
+    # Keep the largest stage ring within 48 KiB of shared memory.
+    comptime for side in range(32, 97, 32):
+        if tile == side:
+            comptime chunk, stages = (32, 4) if side == 96 else (_K, _STAGES)
+            ctx.enqueue_function[_mma[side, chunk, stages]](
+                pair[], extra[], Int32(Bool(bias)), c, Int64(m), Int64(n), Int64(depth),
+                grid_dim=(ceildiv(n, side), ceildiv(m, side), batches), block_dim=_THREADS,
+                shared_mem_bytes=4 * side * chunk * stages,
+            )
+
+
+def bf16_gemm[ta: Bool, tb: Bool](
+    d: Device, a: DeviceBuffer[.float32], b: DeviceBuffer[.float32], c: DeviceBuffer[.float32],
+    m: Int, n: Int, k: Int, batches: Int, bias: Optional[_Packed] = None,
+) raises -> Bool:
+    """Return False if padding or the launch grid makes this schedule unsuitable."""
+    var tile, depth = _tile(m, n, batches), max((_STAGES - 1) * _K, align_up(k, _K))
+    var rows = (ceildiv(m, tile) + ceildiv(n, tile)) * tile
+    if batches * depth * rows > max(1 << 20, 4 * batches * k * (m + n)):
+        return False
+    ref ctx = d.ctx[]
+    if batches > ctx.get_attribute(DeviceAttribute.MAX_GRID_DIM_Z) or (
+        rows // _PACK > ctx.get_attribute(DeviceAttribute.MAX_GRID_DIM_Y)
+    ):
+        return False
+    # Up to two waves of 16x16 blocks. Avoid the packing launch for short products.
+    var small = m * n * batches <= 2 * 16 * 16 * DeviceContext.default_device_info.sm_count
+    if small and k <= 256 and m % 16 == n % 16 == k % 16 == 0:
+        ctx.enqueue_function[_direct[ta, tb]](
+            a, b, bias.value()[] if bias else b, c, Int64(m), Int64(n), Int64(k), Int32(Bool(bias)),
+            grid_dim=(n // 16, m // 16, batches), block_dim=8 * WARP_SIZE,
+        )
+        return True
+    var pair = _pack_pair(d, a, b, ta, tb, m, n, k, depth, batches, tile)
+    _product(ctx, pair, c, m, n, depth, batches, tile, bias)
+    return True

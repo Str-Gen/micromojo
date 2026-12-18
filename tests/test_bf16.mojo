@@ -46,6 +46,45 @@ def broadcast[compute: DType](device: Device) raises:
     close(bias.grad(), dy.reshape([-1, 7]).sum(0), 2e-5)
 
 
+def products(device: Device, m: Int, n: Int, k: Int) raises:
+    """Compare every stored element, including transpose, batch and tile boundaries."""
+    var rng = RNG(7)
+    var x = rng.uniform([2, m, k], -0.5, 0.5, device)
+    var w = rng.uniform([2, k, n], -0.5, 0.5, device)
+    var dy = rng.uniform([2, m, n], -0.5, 0.5, device, requires_grad=False)
+    var output = rounded(x) @ rounded(w)
+    var dx = rounded(dy).matmul(rounded(w), transpose_b=True)
+    var dw = rounded(x).matmul(rounded(dy), transpose_a=True)
+    var bias = rng.uniform([n], -0.5, 0.5, device)
+    var db = dy.reshape([-1, n]).sum(0)
+    for ta in [False, True]:
+        for tb in [False, True]:
+            x.zero_grad()
+            w.zero_grad()
+            var left = x.transpose() if ta else x.copy()
+            var right = w.transpose() if tb else w.copy()
+            # The FP32 epilogue may run in the final split-K reduction.
+            # Add the bias once per output even for partial rows and columns.
+            with device.no_grad():
+                var plain = left.matmul(right, transpose_a=ta, transpose_b=tb)
+                var biased = left.matmul(right, transpose_a=ta, transpose_b=tb, bias=bias.copy())
+                close(biased, plain + bias)
+            var result = left.matmul[.bfloat16](right, transpose_a=ta, transpose_b=tb)
+            close(result, output, 2e-5)
+            result.backward(dy)
+            close(x.grad(), dx, 2e-5)
+            close(w.grad(), dw, 2e-5)
+            x.zero_grad()
+            w.zero_grad()
+            bias.zero_grad()
+            var shifted = left.matmul[.bfloat16](right, transpose_a=ta, transpose_b=tb, bias=bias.copy())
+            close(shifted, output + bias.detach(), 2e-5)
+            shifted.backward(dy)
+            close(x.grad(), dx, 2e-5)
+            close(w.grad(), dw, 2e-5)
+            close(bias.grad(), db, 2e-5)
+
+
 def bias_only(device: Device) raises:
     var b = F32([0.123456, -0.456789, 0.0], [3], device, requires_grad=True)
     for k in [0, 7, 64]:
@@ -120,6 +159,19 @@ def check(device: Device) raises:
 
     broadcast[.float32](device)
     broadcast[.bfloat16](device)
+    # Short aligned products leave some warps idle in the final K iteration.
+    products(device, 1, 13, 65)
+    products(device, 16, 32, 16)
+    products(device, 32, 144, 48)
+    products(device, 64, 48, 128)
+    products(device, 96, 112, 144)
+    products(device, 128, 128, 128)
+    products(device, 67, 65, 101)
+    products(device, 64, 128, 256)
+    products(device, 73, 99, 193)
+    products(device, 421, 387, 193)
+    # Independently padded batch strides on the wider Tensor Core tiles.
+    products(device, 767, 959, 17)
     bias_only(device)
     var tiny = rng.uniform([129, 1, 1], -1, 1, device, requires_grad=False)
     close(tiny.matmul[.bfloat16](tiny), rounded(tiny).square())

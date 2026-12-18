@@ -9,13 +9,14 @@ from std.collections import Set
 from std.math import ceildiv, exp, expm1, log, log1p, sqrt, tanh
 from std.memory import ArcPointer, unsafe_memcpy
 from std.sys import simd_width_of, size_of
-from std.sys.info import is_gpu
+from std.sys.info import _has_sm_8x_or_newer, is_gpu
 from max.gpu.host import DeviceBuffer
 from max.gpu import WARP_SIZE
 from max.gpu.primitives import block, warp
 from layout import Coord
 from .device import _load, _merge, _store, Device, Dims, MAX_RANK, Ptr, dims, offset, ptr, strides_for
 from ._gemm import gemm, grouped_gemm
+from ._mma import bf16_gemm
 
 # Pointwise opcodes. The reverse rules reuse the same pointwise kernels.
 comptime ADD, SUB, MUL, DIV = 1, 2, 3, 4
@@ -1182,6 +1183,9 @@ def _matmul[compute: DType](
         comptime left, right = (i & 2) != 0, (i & 1) != 0
         if ta == left and tb == right:
             comptime if compute == .bfloat16:
+                comptime if _has_sm_8x_or_newer():
+                    if d.is_gpu and bf16_gemm[left, right](d, x, y, z, m, n, k, batches, bias):
+                        return True
                 # Preserve input rounding when native execution is unavailable.
                 var rounded: List[Tensor[.float32]] = [a._unary[ROUND_BF16](), inputs[1]._unary[ROUND_BF16]()]
                 return _matmul[.float32](rounded, res, ta, tb, m, n, k)
