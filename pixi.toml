@@ -37,6 +37,9 @@ test-sequence = "mojo run -I . -I examples tests/test_sequence.mojo"
 test-movement = "mojo run -I . tests/test_movement.mojo"
 test-one-cycle = "mkdir -p build && mojo build -O3 -I . tests/test_one_cycle.mojo -o build/test-one-cycle && build/test-one-cycle"
 
+bench-steps = "mkdir -p build && mojo build -O3 -I . benchmarks/steps.mojo -o build/steps && build/steps"
+bench-replay = "mkdir -p build && mojo build -O3 -I . benchmarks/replay.mojo -o build/replay && build/replay"
+
 # Opt-in environment for kernel micro-benchmarks. cuBLAS is only a reference
 # ceiling for `bench-sgemm`; micromojo itself never links a vendor BLAS.
 [feature.bench]
