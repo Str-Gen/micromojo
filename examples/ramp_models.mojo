@@ -44,7 +44,7 @@ struct Residual(Model):
         return h.add_relu(x)
 
     def __call__(self, x: F32) raises -> F32:
-        return self.head(self.block(x).mean(-1).mean(-1))
+        return self.head(self.block(x).flatten(2).mean(-1))
 
     def parameters(self) -> List[F32]:
         var p = self.c1.parameters()

@@ -52,7 +52,7 @@ def run(device: Device, replay: Bool, repeats: Int, probability: Float64 = 0) ra
             h.node[].tracked = True
         if i == 0:
             print("replay", replay, "retained bytes", retained(h, seen))
-        var loss = cross_entropy(model.head(h.mean(-1).mean(-1)), labels)
+        var loss = cross_entropy(model.head(h.flatten(2).mean(-1)), labels)
         loss.backward()
         if replay:
             # Seed just this block with the gradient from the head.

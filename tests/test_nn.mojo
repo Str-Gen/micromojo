@@ -112,6 +112,18 @@ def activations(device: Device) raises:
 
 
 def channel_sums(device: Device) raises:
+    # Check both sides of a partial column strip and the last row group.
+    for rows in [16, 127, 128, 129, 255, 256, 257, 1024, 4097]:
+        for cols in [2, 7, 8, 9, 17]:
+            var data = [Int32((i * 3 + i // 7) % 31 - 14) for i in range(rows * cols)]
+            var sums = List[Int32](length=cols, fill=0)
+            for i in range(len(data)):
+                sums[i % cols] += data[i]
+            var x = Tensor[.int32](data, [rows, cols], device)
+            assert_equal(x.sum(0).values(), sums)
+            var f = x.cast[.float32]()
+            close(f.mean(0), [Float32(v) / Float32(rows) for v in sums])
+
     # Non-square planes and a split reduction with a short last chunk.
     # The 17 channels exercise both full CPU SIMD groups and a tail.
     for shape in [[3, 17, 2, 7], [37, 17, 11, 13], [1, 3, 1, 19], [7, 1, 4, 1]]:

@@ -8,10 +8,12 @@ from std.atomic import Atomic, Ordering
 from std.collections import Set
 from std.math import ceildiv, exp, expm1, log, log1p, sqrt, tanh
 from std.memory import ArcPointer, unsafe_memcpy
-from std.sys import size_of
+from std.sys import simd_width_of, size_of
 from max.gpu.host import DeviceBuffer
+from max.gpu import WARP_SIZE
+from max.gpu.primitives import block, warp
 from layout import Coord
-from .device import Device, Dims, MAX_RANK, Ptr, dims, offset, ptr, strides_for
+from .device import _load, _merge, _store, Device, Dims, MAX_RANK, Ptr, dims, offset, ptr, strides_for
 from ._gemm import gemm, grouped_gemm
 
 # Pointwise opcodes. The reverse rules reuse the same pointwise kernels.
@@ -24,8 +26,11 @@ comptime SOFTPLUS, SOFTPLUS_BACK = 19, 20
 comptime TANH, TANH_BACK, SQUARE, SQUARE_BACK = 21, 22, 23, 24
 comptime SILU = 25
 
+comptime _Pair[dt: DType] = def[w: SIMDLength](SIMD[dt, w], SIMD[dt, w]) thin -> SIMD[dt, w]
+
 # Graph-only opcodes.
-comptime LEAF, SUM, MAX, MATMUL = 100, 101, 102, 106
+comptime LEAF, SUM, MAX, NORM = 100, 101, 102, 106
+comptime MATMUL = 115
 comptime RESHAPE, PERMUTE, EXPAND = 103, 104, 105
 comptime IM2COL, NARROW, CAT = 107, 108, 109
 comptime GATHER, SCATTER, GROUPED, CUSTOM = 110, 111, 112, 114
@@ -149,77 +154,124 @@ def _axis(axis: Int, rank: Int) raises -> Int:
 # ---------------------------------------------------------------- kernels
 
 
-def _channel_sum[dt: DType](
-    device: Device, res: DeviceBuffer[dt], a: DeviceBuffer[dt],
-    channels: Int, spatial: Int, n_red: Int, parts: Int,
+@always_inline
+def _reduce_row[op: Int, lanes: Int, dt: DType, *, magnitude: Bool = False, combine: _Pair[dt] = SIMD[dt, ...].__mul__](
+    x: Ptr[dt], start: Int, n: Int, lane: Int, other: Ptr[dt], shift: Scalar[dt] = 0,
+) -> Scalar[dt]:
+    """Reduce a row. MUL sums a pairwise expression, by default a dot product."""
+    var init = x[unsafe_offset=start] if op == MAX and not magnitude else Scalar[dt](0)
+    var result = init
+    # Stride by a whole group of vectors. Lanes then share the scalar tail.
+    comptime width = simd_width_of[dt]() if lanes == 1 else 4
+    comptime for part in range(2):
+        comptime w = 1 if part else width
+        var i = start + lane * w + (n // width * width if part else 0)
+        var acc = SIMD[dt, w](init)
+        while i + w <= start + n:
+            var a = x.unsafe_offset(i).unsafe_load[width=w]()
+            comptime if op == MAX:
+                acc = max(acc, abs(a) if magnitude else a)
+            elif op == NORM:
+                var scaled = a / shift
+                acc += scaled * scaled
+            elif op == EXP:
+                comptime assert dt.is_floating_point()
+                acc += exp(a - shift)
+            elif op == SQUARE:
+                acc += (a - shift) * (a - shift)
+            elif op == MUL:
+                acc += combine[w](a, other.unsafe_offset(i).unsafe_load[width=w]())
+            else:
+                acc += a
+            i += w * lanes
+        comptime if op == MAX:
+            result = max(result, acc.reduce_max())
+        else:
+            result += acc.reduce_add()
+    comptime if lanes > 1 and lanes > WARP_SIZE:
+        return block.max[block_size=lanes](result) if op == MAX else block.sum[block_size=lanes](result)
+    elif lanes > 1:
+        return warp.max(result) if op == MAX else warp.sum(result)
+    return result
+
+
+def _row_fold[op: Int, dt: DType, *, combine: _Pair[dt] = SIMD[dt, ...].__mul__](
+    device: Device, res: DeviceBuffer[dt], a: DeviceBuffer[dt], b: DeviceBuffer[dt],
+    rows: Int, cols: Int, parts: Int, repeat: Int = 1, scale: Scalar[dt] = 1, offset: Int = 0,
 ) raises:
-    """Sum [batch, channels, spatial...] over batch and spatial axes.
+    """Reduce contiguous rows. In a dot product each vector can span several rows."""
+    var src, other, dst = ptr(a), ptr(b), ptr(res)
+    var chunk = ceildiv(cols, parts)
 
-    Keep the generic reduction's partitioning and addition order. Decode
-    each chunk's first index once, then skip the other channels at each
-    plane boundary, including when a chunk starts partway through a plane.
-    """
-    var po = ptr(res)
-    var pa = ptr(a)
-    var chunk = ceildiv(n_red, parts)
-    var skip = (channels - 1) * spatial
+    def body[lanes: Int](index: Int, lane: Int) {var}:
+        var row, part = divmod(index, parts)
+        var first = part * chunk
+        var count = min(chunk, cols - first)
+        var x, y = src.unsafe_offset(row * cols), other.unsafe_offset((row // repeat) * cols)
+        var value: Scalar[dt]
+        comptime if op == NORM:
+            # One scale per chunk prevents overflow in the sum of squares.
+            var peak = _reduce_row[MAX, lanes, magnitude=True](x, first, count, lane, x)
+            value = peak * sqrt(_reduce_row[NORM, lanes](x, first, count, lane, x, peak)) if peak != 0 else Scalar[dt](0)
+        else:
+            value = _reduce_row[op, lanes, combine=combine](x, first, count, lane, y)
+        if lane == 0:
+            dst.unsafe_offset(offset + index)[] = value * scale if op == SUM else value
 
-    def body[w: Int, al: Int = 1](c: Coord) {var}:
-        comptime for lane in range(w):
-            var i = Int(c[0]) + lane
-            var channel, part = divmod(i, parts)
-            var lo = part * chunk
-            var batch, pos = divmod(lo, spatial)
-            var idx = (batch * channels + channel) * spatial + pos
-            var acc = pa[unsafe_offset=idx]
-            for _ in range(lo + 1, min(lo + chunk, n_red)):
-                pos += 1
-                idx += 1
-                if pos == spatial:
-                    pos = 0
-                    idx += skip
-                acc += pa[unsafe_offset=idx]
-            po[unsafe_offset=i] = acc
+    device.rows[dt](rows * parts, chunk, body)
 
-    device.launch(channels * parts, body, chunk)
+
+def _column_sum[dt: DType](
+    device: Device, res: DeviceBuffer[dt], a: DeviceBuffer[dt], rows: Int, cols: Int, span: Int,
+    scale: Scalar[dt],
+) raises:
+    """Each CPU worker or GPU block owns a strip of eight adjacent columns."""
+    var src, dst = ptr(a), ptr(res)
+    var tiles = ceildiv(cols, 8)
+
+    def visit[lanes: Int](index: Int, lane: Int) {var}:
+        comptime team = min(lanes, 8)
+        comptime w = 8 // team
+        var part, j = divmod(index, tiles)
+        var col = j * 8 + lane % team
+        var start = part * span
+        var total = SIMD[dt, w](0)
+        comptime if lanes > 1:
+            comptime groups = lanes // team
+            comptime for u in range(0, lanes * 2, groups):
+                var r = start + lane // team + u
+                if r < rows and col < cols:
+                    total[0] += src[unsafe_offset=r * cols + col]
+            total = _merge[groups, team](total)
+        else:
+            for r in range(start, min(start + span, rows)):
+                total += _load[w, False](src, r, cols, col)
+        if lane < team:
+            _store(dst, part, cols, col, total * scale)
+
+    device.rows[dt, block_threshold=2048, wide=True](ceildiv(rows, span) * tiles, span * 8, visit)
 
 
 def _reduce[op: Int, dt: DType](
-    device: Device,
-    res: DeviceBuffer[dt],
-    a: DeviceBuffer[dt],
-    n_out: Int,
-    out_shape: Dims,
-    keep: Dims,
-    red_shape: Dims,
-    red: Dims,
-    n_red: Int,
-    parts: Int,
+    device: Device, res: DeviceBuffer[dt], a: DeviceBuffer[dt],
+    n_out: Int, out_shape: Dims, red_shape: Dims, strides: Dims, n_red: Int, parts: Int, scale: Scalar[dt],
 ) raises:
-    """`res[o, p] = fold(a[base(o) + offset(j)])` over chunk `p` of `j < n_red`.
-
-    `op` is SUM or MAX. Chunks keep the GPU busy when outputs are few; the
-    caller folds the `parts` axis again, so the order is fixed.
-    """
-    var po = ptr(res)
-    var pa = ptr(a)
-    var chunk = (n_red + parts - 1) // parts
+    """Fold strided chunks per output. The caller combines partials in order."""
+    var po, pa = ptr(res), ptr(a)
+    var chunk = ceildiv(n_red, parts)
 
     def body[w: Int, al: Int = 1](c: Coord) {var}:
         var i0 = Int(c[0])
         comptime for l in range(w):
-            var base = offset((i0 + l) // parts, out_shape, keep)
+            var base = offset((i0 + l) // parts, out_shape, strides)
             var lo = ((i0 + l) % parts) * chunk
-            var acc = pa[unsafe_offset=base + offset(lo, red_shape, red)]
+            var acc = pa[unsafe_offset=base + offset(lo, red_shape, strides)]
             for j in range(lo + 1, min(lo + chunk, n_red)):
-                var v = pa[unsafe_offset=base + offset(j, red_shape, red)]
-                comptime if op == SUM:
-                    acc += v
-                else:
-                    acc = max(acc, v)
-            po[unsafe_offset=i0 + l] = acc
+                var v = pa[unsafe_offset=base + offset(j, red_shape, strides)]
+                acc = acc + v if op == SUM else max(acc, v)
+            po[unsafe_offset=i0 + l] = acc * scale if op == SUM else acc
 
-    device.launch(n_out * parts, body, chunk)
+    device.launch[dt](n_out * parts, body, chunk)
 
 
 def _im2col[dt: DType](device: Device, res: DeviceBuffer[dt], x: DeviceBuffer[dt], g: List[Int]) raises:
@@ -614,73 +666,85 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
 
     # ------------------------------------------------------------ reductions
 
-    def _fold[op: Int](self, axes: List[Int]) raises -> Self:
-        """Untracked keepdim reduction over `axes`."""
+    def _fold[op: Int](self, axes: List[Int], scale: Float64 = 1) raises -> Self:
+        """Untracked keepdim reduction. Apply a mean's scale only to the final sums."""
         ref shape = self.node[].shape
         var out_shape = shape.copy()
         var red_shape = List[Int](length=len(shape), fill=1)
         for a in axes:
             out_shape[a] = 1
             red_shape[a] = shape[a]
-        var n_red = _size(red_shape)
-        var n_out = _size(out_shape)
+        var n_red, n_out = _size(red_shape), _size(out_shape)
         if n_red == 0:
             raise Error("reduction over an empty axis")
+
+        def extent[reverse: Bool]() {imm} -> Int:
+            var count = 1
+            for i in range(len(shape)):
+                var j = len(shape) - i - 1 if reverse else i
+                if out_shape[j] != 1:
+                    break
+                count *= shape[j]
+            return count
+
+        if op == SUM and n_out > 1:
+            if extent[False]() == n_red:
+                var span = (1024 if 256 < n_red <= 1024 else 256) if self.node[].device.is_gpu else min(n_red, 128)
+                var chunks = ceildiv(n_red, span)
+                var sums = Self.unsafe_empty(self.device(), [chunks, n_out])
+                var factor = scale.cast[Self.dtype]() if chunks == 1 else Self.S(1)
+                _column_sum(self.node[].device, sums.node[].buf[], self.node[].buf[], n_red, n_out, span, factor)
+                if chunks > 1:
+                    sums = sums._fold[SUM]([0], scale)
+                return sums.reshape(out_shape^)
+            if len(shape) >= 3 and out_shape[1] == n_out and red_shape[0] > 1:
+                # A channel sum is a row reduction over each spatial plane
+                # followed by a column reduction over the batch.
+                var planes = self.reshape([shape[0], n_out, -1])._fold[SUM]([2])
+                return planes._fold[SUM]([0], scale).reshape(out_shape^)
         var parts = 1
         if n_red >= 4096:
             parts = max(1, min(n_red // 1024, (1 << 14) // max(n_out, 1)))
-            parts = (n_red + (n_red + parts - 1) // parts - 1) // ((n_red + parts - 1) // parts)
+            parts = ceildiv(n_red, ceildiv(n_red, parts))
         var res = Self.unsafe_empty(self.device(), [n_out, parts])
-        # Singleton axes may be kept or reduced without changing the layout.
-        if op == SUM and len(shape) >= 3 and n_out > 0 and out_shape[1] == n_out and shape[1] == n_out:
-            _channel_sum(
-                self.node[].device, res.node[].buf[], self.node[].buf[],
-                n_out, n_red // shape[0], n_red, parts,
-            )
+        var factor = scale.cast[Self.dtype]() if parts == 1 else Self.S(1)
+        if Self.dtype == .float32 and extent[True]() == n_red:
+            ref a = self.node[].buf[]
+            _row_fold[op](self.node[].device, res.node[].buf[], a, a, n_out, n_red, parts, scale=factor)
         else:
-            var st = strides_for(shape)
             _reduce[op](
                 self.node[].device, res.node[].buf[], self.node[].buf[], n_out,
-                dims(out_shape), st, dims(red_shape), st, n_red, parts,
+                dims(out_shape), dims(red_shape), strides_for(shape), n_red, parts, factor,
             )
         if parts > 1:
-            res = res._fold[op]([1])
-        return res.reshape(out_shape^).detach()
+            res = res._fold[op]([1], scale)
+        return res.reshape(out_shape^)
 
     def _axes(self, axis: Optional[Int]) raises -> List[Int]:
-        if case .Some(a) = axis:
-            return [_axis(a, self.ndim())]
-        return [i for i in range(self.ndim())]
+        return [_axis(axis.value(), self.ndim())] if axis else List[Int](range(self.ndim()))
 
-    def _reduced(self, var res: Self, axes: List[Int], keepdim: Bool) raises -> Self:
+    def _reduced[op: Int](self, axes: List[Int], keepdim: Bool, scale: Float64 = 1) raises -> Self:
+        var res = self._result(self._fold[op](axes, scale), op, [self.copy()], scale=scale)
         if keepdim:
             return res^
-        var shape = List[Int]()
-        for i in range(self.ndim()):
-            if i not in axes:
-                shape.append(self.node[].shape[i])
+        var shape = [self.node[].shape[i] for i in range(self.ndim()) if i not in axes]
         return res.reshape(shape^)
 
     def _sum(self, axes: List[Int], keepdim: Bool) raises -> Self:
-        var res = self._result(self._fold[SUM](axes), SUM, [self.copy()])
-        return self._reduced(res^, axes, keepdim)
+        return self._reduced[SUM](axes, keepdim)
 
     def sum(self, axis: Optional[Int] = None, *, keepdim: Bool = False) raises -> Self:
         return self._sum(self._axes(axis), keepdim)
 
     def max(self, axis: Optional[Int] = None, *, keepdim: Bool = False) raises -> Self:
-        var axes = self._axes(axis)
-        var res = self._result(self._fold[MAX](axes), MAX, [self.copy()])
-        return self._reduced(res^, axes, keepdim)
+        return self._reduced[MAX](self._axes(axis), keepdim)
 
     def mean(self, axis: Optional[Int] = None, *, keepdim: Bool = False) raises -> Self:
         return self._mean(self._axes(axis), keepdim)
 
     def _mean(self, axes: List[Int], keepdim: Bool = True) raises -> Self:
-        var count = 1
-        for a in axes:
-            count *= self.node[].shape[a]
-        return self._sum(axes, keepdim) / Float64(count)
+        var count = _size([self.node[].shape[a] for a in axes])
+        return self._reduced[SUM](axes, keepdim, 1 / Float64(count))
 
     # ------------------------------------------------------------ movement
 
@@ -1176,13 +1240,16 @@ def _adjoint[dt: DType](
         if op == rules[i][0]:
             return [res._map[rules[i][1]](g)]
     if op == SUM:
-        return [g.reshape(res.shape()).detach().expand(a.shape()).detach()]
+        var dx = Tensor[dt].unsafe_empty(a.device(), a.shape())
+        var strides = strides_for(res.node[].shape, a.node[].shape)
+        g._move[False](dx, strides, scale=res.node[].scale.cast[dt]())
+        return [dx^]
     if op == MAX:
         var hit = a._map[EQ](res)
         var count = hit._fold[SUM](_folded_axes(a.node[].shape, res.node[].shape))
-        return [hit._map[MUL](g.reshape(res.shape()).detach()._map[DIV](count))]
+        return [hit._map[MUL](g._map[DIV](count))]
     if op == RESHAPE:
-        return [g.reshape(a.shape()).detach()]
+        return [g.reshape(a.shape())]
     if case .Some(saved) = res.node[].indices:
         var ids = Tensor[.int32](saved.copy())
         comptime if dt == .float32:
