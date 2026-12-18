@@ -3,7 +3,7 @@ from std.testing import assert_equal, assert_true, assert_raises
 from micromojo import BatchNorm, Conv2d, Device, LayerNorm, Linear, RMSNorm, RNG, Tensor
 from micromojo.nn import (
     ExpertRoutes, batch_norm, bce_with_logits, dropout, elu, gelu, l1_loss, l2_norm, layer_norm, leaky_relu,
-    log_softmax, mish, mse_loss, poisson_nll, prelu, scaled_dot_product_attention,
+    log_softmax, max_pool2d, mish, mse_loss, poisson_nll, prelu, scaled_dot_product_attention,
     selu, sigmoid, silu, softplus, softsign, tanh,
 )
 
@@ -78,6 +78,43 @@ def pointwise_conv(device: Device) raises:
     close(x.grad(), [0, 0, 0, 5, 5, 5])
     close(w.grad(), [6, 15, 6, 15, 6, 15])
     close(b.grad(), [3, 3, 3])
+    for p in [x.copy(), w.copy(), b.copy()]:
+        p.zero_grad()
+    var h = conv[combine=F32.add_relu](x)
+    close(h, y.detach().relu().values())
+    h.sum().backward()
+    close(b.grad(), [3, 1, 3])
+    close(w.grad(), [6, 15, 1, 4, 6, 15])
+    close(x.grad(), [0, 1, 1, 5, 5, 5])
+    var rng = RNG(42)
+    var layer = Linear(2, 3, device, rng)
+    var rows = x.reshape([2, 3]).transpose(0, 1)
+    close(layer[combine=F32.add_relu](rows), layer(rows).relu().values())
+
+
+def pooling(device: Device) raises:
+    for height in [4, 5]:
+        for stride in [1, 2]:
+            var data = [Float32((i * 13 + i // 7) % 4) for i in range(2 * 3 * height * 6)]
+            var x = F32(data, [2, 3, height, 6], device, requires_grad=True)
+            var actual = max_pool2d(x, 2, stride)
+            var windows = x.reshape([6, 1, height, 6]).im2col((2, 2), stride)
+            var expected = windows.max(1).reshape(actual.shape())
+            close(actual, expected.values())
+            var seed = F32([Float32(i % 9 - 4) for i in range(actual.numel())], actual.shape(), device)
+            expected.backward(seed)
+            var grad = x.grad()
+            x.zero_grad()
+            actual.backward(seed)
+            close(x.grad(), grad.values())
+            x.zero_grad()
+            var packed = max_pool2d[nhwc_input=True](x.permute([0, 2, 3, 1]), 2, stride)
+            assert_equal(packed.shape(), actual.shape())
+            close(packed, expected.values())
+            packed.backward(seed)
+            close(x.grad(), grad.values())
+    with assert_raises():
+        _ = max_pool2d(F32.full([1, 3], 0, device))
 
 
 def activations(device: Device) raises:
@@ -430,6 +467,7 @@ def check(device: Device) raises:
     maximum(device)
     pointwise(device)
     pointwise_conv(device)
+    pooling(device)
     check_dropout(device)
     expert_routes(device)
     activations(device)

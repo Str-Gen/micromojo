@@ -3,7 +3,7 @@
 from std.memory import bitcast
 from std.sys import has_accelerator
 from std.testing import assert_equal, assert_raises, assert_true
-from micromojo import AdamW, Device, Linear, RNG, Tensor, cross_entropy
+from micromojo import AdamW, Conv2d, Device, Linear, RNG, Tensor, cross_entropy
 from micromojo.nn import log_softmax
 
 comptime F32 = Tensor[.float32]
@@ -107,6 +107,27 @@ def bias_only(device: Device) raises:
                 _ = x.matmul(w, bias=F32.full([3], 0, Device()))
 
 
+def convolution(device: Device, batch: Int, size: Int) raises:
+    var rng = RNG(83)
+    var x = rng.uniform([batch, 3, 5, 6], -1, 1, device)
+    var layer = Conv2d(3, 7, size, device, rng, padding=size // 2)
+    var y = layer[.bfloat16](x)
+    var seed = rng.uniform(y.shape(), -1, 1, device, requires_grad=False)
+    y.backward(seed)
+    var dx = x.grad()
+    x.zero_grad()
+    var columns = x.im2col((size, size), padding=size // 2)
+    var a = rounded(columns)
+    var w = rounded(layer.weight.reshape([7, -1]))
+    var g = seed.permute([0, 2, 3, 1]).reshape([-1, 7])
+    var output = a.matmul(w, transpose_b=True) + layer.bias.detach()
+    close(y.permute([0, 2, 3, 1]).reshape([-1, 7]), output, 2e-5)
+    close(layer.weight.grad().reshape([7, -1]), rounded(g).matmul(a, transpose_a=True), 2e-5)
+    close(layer.bias.grad(), g.sum(0), 2e-5)
+    columns.backward(rounded(g) @ w)
+    close(x.grad(), dx, 2e-5)
+
+
 def check(device: Device) raises:
     var ties = F32([1.00390625, 1.01171875, -1.00390625, -1.01171875], [2, 2], device)
     close(ties.cast[.bfloat16]().cast[.float32](), rounded(ties))
@@ -173,6 +194,8 @@ def check(device: Device) raises:
     # Independently padded batch strides on the wider Tensor Core tiles.
     products(device, 767, 959, 17)
     bias_only(device)
+    convolution(device, 1, 1)
+    convolution(device, 2, 3)
     var tiny = rng.uniform([129, 1, 1], -1, 1, device, requires_grad=False)
     close(tiny.matmul[.bfloat16](tiny), rounded(tiny).square())
     var empty = F32.full([3, 0], 0, device)

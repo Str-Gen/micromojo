@@ -8,7 +8,7 @@ from ._rows import L2, LAYER, LOG_PROBS, PROBS, RMS, nll, normalize
 from .device import Device
 from .random import RNG
 from .fusion import Binary, Dual, fused
-from .tensor import Tensor, _broadcast
+from .tensor import CUSTOM, Tensor, _broadcast, _split_index
 
 comptime F32 = Tensor[DType.float32]
 comptime _Bias = def(F32, F32) thin raises -> F32
@@ -127,48 +127,86 @@ struct Conv2d(Copyable):
     var dilation: Int
 
     def __init__(
-        out self,
-        in_channels: Int,
-        out_channels: Int,
-        kernel_size: Int,
-        device: Device,
-        mut rng: RNG,
-        *,
-        stride: Int = 1,
-        padding: Int = 0,
-        dilation: Int = 1,
+        out self, in_channels: Int, out_channels: Int, kernel_size: Int,
+        device: Device, mut rng: RNG, *, stride: Int = 1, padding: Int = 0, dilation: Int = 1,
     ) raises:
         var bound = 1 / sqrt(Float64(in_channels * kernel_size * kernel_size))
         self.weight = rng.uniform([out_channels, in_channels, kernel_size, kernel_size], -bound, bound, device)
         self.bias = rng.uniform([out_channels], -bound, bound, device)
-        self.stride = stride
-        self.padding = padding
-        self.dilation = dilation
+        self.stride, self.padding, self.dilation = stride, padding, dilation
 
-    def __call__(self, x: F32) raises -> F32:
-        var s = x.shape()
-        var w = self.weight.shape()
+    def __call__[compute: DType = .float32, *, combine: _Bias = F32.__add__, nhwc_output: Bool = False](self, x: F32) raises -> F32:
+        ref s = x.node[].shape
+        ref w = self.weight.node[].shape
+        if len(s) != 4 or len(w) != 4 or s[1] != w[1] or self.stride < 1 or self.dilation < 1 or self.padding < 0:
+            raise Error("Conv2d needs compatible NCHW inputs, positive stride and dilation and nonnegative padding")
         # For a single image, pointwise convolution is already a matrix
         # product in NCHW order. No patch extraction or output transpose.
-        if s[0] == 1 and w[2] == 1 and w[3] == 1 and self.stride == 1 and self.padding == 0:
-            var y = self.weight.reshape([w[0], w[1]]) @ x.reshape([s[1], s[2] * s[3]])
-            return y.reshape([1, w[0], s[2], s[3]]) + self.bias.reshape([1, w[0], 1, 1])
+        if not nhwc_output and s[0] == w[2] == w[3] == 1 and self.stride == 1 and self.padding == 0:
+            var y = self.weight.reshape([w[0], w[1]]).matmul[compute](x.reshape([s[1], s[2] * s[3]]))
+            return combine(y.reshape([1, w[0], s[2], s[3]]), self.bias.reshape([1, w[0], 1, 1]))
         var oh = (s[2] + 2 * self.padding - self.dilation * (w[2] - 1) - 1) // self.stride + 1
         var ow = (s[3] + 2 * self.padding - self.dilation * (w[3] - 1) - 1) // self.stride + 1
         var cols = x.im2col((w[2], w[3]), self.stride, self.padding, self.dilation)
-        var y = cols.matmul(self.weight.reshape([w[0], -1]), transpose_b=True)
-        return y.reshape([s[0], oh, ow, w[0]]).permute([0, 3, 1, 2]) + self.bias.reshape([1, w[0], 1, 1])
+        var y = cols.matmul[compute](self.weight.reshape([w[0], -1]), transpose_b=True)
+        var result = combine(y, self.bias).reshape([s[0], oh, ow, w[0]])
+        return result^ if nhwc_output else result.permute([0, 3, 1, 2])
 
     def parameters(self) -> List[F32]:
         return [self.weight.copy(), self.bias.copy()]
 
 
-def max_pool2d[dt: DType](x: Tensor[dt], kernel: Int = 2, stride: Int = 0) raises -> Tensor[dt]:
+def _pool[reverse: Bool, nhwc: Bool](x: F32, y: F32, dy: F32, dx: F32) raises:
+    """A disjoint 2x2 window owns its four gradient destinations. Split ties as in max."""
+    var width, depth = y.node[].shape[3] * 2, y.node[].shape[1] if nhwc else 1
+    var plane = y.node[].shape[2] * y.node[].shape[3]
+    var src, outp = x.unsafe_ptr(), y.unsafe_ptr()
+    var seed, grad = dy.unsafe_ptr(), dx.unsafe_ptr()
+
+    def body[w: Int, al: Int = 1](c: Coord) {var}:
+        comptime for lane in range(w):
+            var pos, ch = _split_index(Int(c[0]) + lane, depth)
+            var flat = (2 * pos + (2 * pos // width) * width) * depth + ch
+            var i = pos
+            comptime if nhwc:
+                var image, pixel = _split_index(pos, plane)
+                i = (image * depth + ch) * plane + pixel
+            var values = SIMD[.float32, 4](0)
+            comptime for j in range(4):
+                values[j] = src[unsafe_offset=flat + (j // 2 * width + j % 2) * depth]
+            comptime if reverse:
+                var mask = values.eq(SIMD[.float32, 4](outp[unsafe_offset=i])).cast[.float32]()
+                var g = seed[unsafe_offset=i] / mask.reduce_add()
+                comptime for j in range(4):
+                    grad[unsafe_offset=flat + (j // 2 * width + j % 2) * depth] = mask[j] * g
+            else:
+                outp[unsafe_offset=i] = values.reduce_max()
+
+    x.node[].device.launch(y.numel(), body, 4)
+
+
+def _pool_back[nhwc: Bool](y: F32, dy: F32, parents: List[F32]) raises -> List[Optional[F32]]:
+    var dx = F32.unsafe_empty(y.device(), parents[0].shape())
+    _pool[True, nhwc](parents[0], y, dy, dx)
+    return [dx^]
+
+
+def max_pool2d[dt: DType, *, nhwc_input: Bool = False](x: Tensor[dt], kernel: Int = 2, stride: Int = 0) raises -> Tensor[dt]:
     var s = x.shape()
-    var step = stride if stride > 0 else kernel
-    var oh = (s[2] - kernel) // step + 1
-    var ow = (s[3] - kernel) // step + 1
-    var windows = x.reshape([s[0] * s[1], 1, s[2], s[3]]).im2col((kernel, kernel), step)
+    if nhwc_input and len(s) == 4:
+        s = [s[0], s[3], s[1], s[2]]
+    if len(s) != 4 or kernel < 1 or stride < 0 or min(s[2], s[3]) < kernel:
+        raise Error("max_pool2d needs a rank-four input and a valid kernel and stride")
+    var step = stride if stride else kernel
+    var oh, ow = (s[2] - kernel) // step + 1, (s[3] - kernel) // step + 1
+    comptime if dt == .float32:
+        if kernel == 2 and step == 2 and s[2] % 2 == 0 and s[3] % 2 == 0:
+            var y = F32.unsafe_empty(x.device(), [s[0], s[1], oh, ow])
+            ref a = rebind[F32](x)
+            _pool[False, nhwc_input](a, y, y, a)
+            return rebind[Tensor[dt]](a._result(y^, CUSTOM, [a.copy()], vjp=_pool_back[nhwc_input])).copy()
+    var images = x.permute([0, 3, 1, 2]) if nhwc_input else x.copy()
+    var windows = images.reshape([s[0] * s[1], 1, s[2], s[3]]).im2col((kernel, kernel), step)
     return windows.max(1).reshape([s[0], s[1], oh, ow])
 
 

@@ -1,11 +1,12 @@
+from std.sys import has_accelerator
 from std.testing import assert_equal
 
 from micromojo import Device, Tensor
 from yolov8 import Box, pool, suppress, upsample
 
 
-def main() raises:
-    var x = Tensor[.float32]([-4, -3, -2, -1], [1, 1, 1, 4], Device())
+def check(device: Device) raises:
+    var x = Tensor[.float32]([-4, -3, -2, -1], [1, 1, 1, 4], device)
     var up = upsample(x)
     assert_equal(up.shape(), List[Int]([1, 1, 2, 8]))
     var row: List[Float32] = [-4, -4, -3, -3, -2, -2, -1, -1]
@@ -25,4 +26,10 @@ def main() raises:
     assert_equal(kept[0].score, Float32(0.9))
     assert_equal(kept[1].label, 2)
     assert_equal(len(suppress([])), 0)
-    print("YOLOv8 pooling, upsampling and suppression passed")
+    print("YOLOv8 pooling, upsampling and suppression passed", device.name())
+
+
+def main() raises:
+    check(Device())
+    comptime if has_accelerator():
+        check(Device.gpu())
