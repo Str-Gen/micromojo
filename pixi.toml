@@ -22,6 +22,7 @@ mnist = { cmd = "build/mnist", depends-on = ["build-mnist"] }
 build-ramp = "mkdir -p build && mojo build -O3 -I . examples/architecture_ramp.mojo -o build/architecture-ramp"
 ramp = { cmd = "build/architecture-ramp", depends-on = ["build-ramp"] }
 test-fusion = "mojo run -I . tests/test_fusion.mojo"
+test-rows = "mojo run -I . tests/test_rows.mojo"
 test-yolov8 = "mojo run -I . -I examples tests/test_yolov8.mojo"
 test-resume = "mojo run -I . -I examples tests/test_resume.mojo"
 test-recompute = "mkdir -p build && mojo build -O3 -I . -I examples tests/test_recompute.mojo -o build/test-recompute && build/test-recompute"

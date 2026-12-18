@@ -3,6 +3,7 @@
 from std.atomic import Atomic, Ordering
 from std.math import ceil, sqrt
 from layout import Coord
+from ._rows import L2, LAYER, LOG_PROBS, PROBS, RMS, nll, normalize
 from .device import Device
 from .random import RNG
 from .fusion import Binary, Dual, fused
@@ -105,7 +106,7 @@ struct ExpertRoutes(Movable):
         _ = counts^  # Keep the cursor buffer alive through the launch.
         self.token_ids = tokens^
         self.offsets = offsets^
-        self.weights = log_softmax(pair[1]).exp().reshape([-1]).gather(order)
+        self.weights = softmax(pair[1]).reshape([-1]).gather(order)
 
     def matmul(self, rows: F32, weights: List[F32]) raises -> F32:
         """Apply each expert matrix only to its packed rows."""
@@ -170,9 +171,18 @@ def max_pool2d[dt: DType](x: Tensor[dt], kernel: Int = 2, stride: Int = 0) raise
     return windows.max(1).reshape([s[0], s[1], oh, ow])
 
 
-def log_softmax[dt: DType](x: Tensor[dt], axis: Int = -1) raises -> Tensor[dt]:
+def _probabilities[kind: Int, dt: DType](x: Tensor[dt], axis: Int = -1) raises -> Tensor[dt]:
+    comptime if dt == .float32:
+        if x.ndim() and (axis == -1 or axis == x.ndim() - 1):
+            return rebind[Tensor[dt]](normalize[kind](rebind[F32](x))).copy()
     var shifted = x - x.detach().max(axis, keepdim=True)
-    return shifted - shifted.exp().sum(axis, keepdim=True).log()
+    var weights = shifted.exp()
+    var total = weights.sum(axis, keepdim=True)
+    return shifted - total.log() if kind == LOG_PROBS else weights / total
+
+
+comptime log_softmax = _probabilities[LOG_PROBS, ...]
+comptime softmax = _probabilities[PROBS, ...]
 
 
 def scaled_dot_product_attention(
@@ -200,7 +210,13 @@ def scaled_dot_product_attention(
 
 def cross_entropy[dt: DType](logits: F32, labels: Tensor[dt]) raises -> F32:
     """Mean negative log-likelihood of integer `labels` along the last axis."""
-    var classes = logits.shape()[logits.ndim() - 1]
+    if logits.ndim() == 0:
+        raise Error("cross entropy needs a class axis")
+    var leading = logits.shape()
+    var classes = leading.pop()
+    comptime if dt == .int32:
+        if labels.node[].shape == leading:
+            return nll(logits, rebind[Tensor[.int32]](labels))
     return -(log_softmax(logits) * labels.one_hot(classes)).sum(-1).mean()
 
 
@@ -257,16 +273,21 @@ def softsign(x: Tensor[_]) raises -> type_of(x):
     return x / (1 + x.relu() + (-x).relu())
 
 
-def rms_norm(x: Tensor[_], axis: Int = -1, eps: Float64 = 1e-5) raises -> type_of(x):
-    return x / (x.square().mean(axis, keepdim=True) + eps).sqrt()
+def _norm[kind: Int, dt: DType](
+    x: Tensor[dt], axis: Int = -1, eps: Float64 = 1e-6 if kind == L2 else 1e-5,
+) raises -> Tensor[dt]:
+    comptime if dt == .float32:
+        if x.ndim() and (axis == -1 or axis == x.ndim() - 1):
+            return rebind[Tensor[dt]](normalize[kind](rebind[F32](x), eps)).copy()
+    var centered = x - x.mean(axis, keepdim=True) if kind == LAYER else x.copy()
+    var squares = centered.square()
+    var scale = squares.sum(axis, keepdim=True) if kind == L2 else squares.mean(axis, keepdim=True)
+    return centered / (scale + eps).sqrt()
 
 
-def layer_norm(x: Tensor[_], axis: Int = -1, eps: Float64 = 1e-5) raises -> type_of(x):
-    return rms_norm(x - x.mean(axis, keepdim=True), axis, eps)
-
-
-def l2_norm(x: Tensor[_], axis: Int = -1, eps: Float64 = 1e-6) raises -> type_of(x):
-    return x / (x.square().sum(axis, keepdim=True) + eps).sqrt()
+comptime rms_norm = _norm[RMS, ...]
+comptime layer_norm = _norm[LAYER, ...]
+comptime l2_norm = _norm[L2, ...]
 
 
 struct LayerNorm(Copyable):

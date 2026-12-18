@@ -281,8 +281,11 @@ def check_routing(model: Transformer, device: Device) raises:
     var logits = F32([0, 0, 0, 0, 1, 4, 3, 2, 2, 2, 3, 2], [3, 4], device, requires_grad=True)
     var routed = model.routing(logits)
     var weights = routed.values()
-    assert_equal(weights[0], Float32(0.5))
-    assert_equal(weights[1], Float32(0.5))
+    # The selected IDs are exact. exp(-log(2)) can round below 0.5.
+    var expected_ids: List[Int32] = [0, 1, 1, 2, 2, 0]
+    assert_equal(logits.top_two()[0].values(), expected_ids)
+    assert_true(abs(weights[0] - 0.5) <= 1e-7)
+    assert_equal(weights[0], weights[1])
     assert_equal(weights[2], Float32(0))
     assert_equal(weights[3], Float32(0))
     assert_equal(weights[4], Float32(0))
