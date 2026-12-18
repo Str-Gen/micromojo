@@ -1,21 +1,13 @@
 """FP32 GEMM backends: register-blocked GPU kernels and MAX's CPU matmul.
 
-Every variant computes `C[b] = op(A[b]) @ op(B[b])` for row-major batches where
-`op` is the identity or a transpose, with these storage layouts:
-
-| variant | A storage   | B storage   |
-|---------|-------------|-------------|
-| `MAT`   | `[b, m, k]` | `[b, k, n]` |
-| `MAT_AT`| `[b, k, m]` | `[b, k, n]` |
-| `MAT_BT`| `[b, m, k]` | `[b, n, k]` |
-| both    | `[b, k, m]` | `[b, n, k]` |
-
-No vendor BLAS is involved on either backend.
+Compute C = op(A) @ op(B) for row-major batches. A transposed operand
+has its two stored dimensions exchanged. MAX may select a platform library.
 """
 
-from max.algorithm import sync_parallelize
 from std.math import ceildiv
-from std.sys import has_accelerator, num_logical_cores, simd_width_of
+from std.algorithm import tile
+from std.sys import has_accelerator, simd_width_of
+from std.runtime import parallelism_level
 from std.sys.info import default_accelerator
 from std.memory import stack_allocation
 from std.utils import StaticTuple
@@ -36,7 +28,9 @@ from max.gpu.host import (
 )
 from layout import TileTensor, row_major
 from .device import Device, ptr
-from linalg.matmul import matmul as _cpu_matmul
+from linalg.bmm import batched_matmul
+from linalg.matmul import matmul
+from linalg.transpose import _process_tile
 
 # In the NVIDIA pipeline a block computes a BM x BN output tile from BK-deep slices of A and B, with
 # STAGES slices in flight. Warps tile the block in 64 x 64 pieces and each lane
@@ -638,7 +632,7 @@ def grouped_gemm[ta: Bool, tb: Bool](
         if m:
             # SAFETY: _group bounds the row span, and each weight has width * n elements.
             cpu_gemm[ta, tb](
-                ptr(a).unsafe_offset(x), ptr(b).unsafe_offset(y), ptr(c).unsafe_offset(z), m, n, k
+                device, ptr(a).unsafe_offset(x), ptr(b).unsafe_offset(y), ptr(c).unsafe_offset(z), m, n, k
             )
 
 
@@ -763,142 +757,156 @@ def _launch[
 
 
 def _transpose_into(
-    src: ImmPointer[Float32, _],
-    dst: MutPointer[Float32, _],
-    rows: Int,
-    cols: Int,
-):
-    """Write the `[cols, rows]` transpose of row-major `src[rows, cols]`."""
-    comptime TILE = 32
-    var row_tiles = ceildiv(rows, TILE)
-
-    def tile(t: Int) {imm}:
-        var r0 = t * TILE
-        for c0 in range(0, cols, TILE):
-            for r in range(r0, min(r0 + TILE, rows)):
-                for col in range(c0, min(c0 + TILE, cols)):
-                    dst[unsafe_offset=col * rows + r] = src[
-                        unsafe_offset=r * cols + col
-                    ]
-
-    sync_parallelize(tile, row_tiles)
-
-
-def _cpu_one[
-    transpose_b: Bool
-](
-    a: ImmPointer[Float32, _],
-    b: ImmPointer[Float32, _],
-    c: MutPointer[Float32, _],
-    m: Int,
-    n: Int,
-    k: Int,
+    device: Device, src: ImmPointer[Float32, _], dst: MutPointer[Float32, _], rows: Int, cols: Int,
 ) raises:
-    var a_tile = TileTensor(a, row_major(Int64(m), Int64(k)))
-    var c_tile = TileTensor(c, row_major(Int64(m), Int64(n)))
-    comptime if transpose_b:
-        var b_tile = TileTensor(b, row_major(Int64(n), Int64(k)))
-        _cpu_matmul[target="cpu", transpose_b=True](
-            c_tile, a_tile.as_imm(), b_tile.as_imm(), None
-        )
-    else:
-        var b_tile = TileTensor(b, row_major(Int64(k), Int64(n)))
-        _cpu_matmul[target="cpu"](
-            c_tile, a_tile.as_imm(), b_tile.as_imm(), None
-        )
+    """Use MAX's SIMD transpose tile, with scalar cleanup of either dimension."""
+    comptime w = max(8, simd_width_of[DType.float32]())
+    var span = max(rows, 1) if rows * cols <= 1 << 16 else 64
+
+    def stripe(t: Int) {imm}:
+        def work[x: Int, y: Int](col: Int, row: Int) {imm}:
+            _process_tile[x, y, .float32](col, row, cols, rows, dst, src)
+
+        tile[[w, 1], [w, 1]](0, t * span, cols, min((t + 1) * span, rows), work)
+
+    device._parallel(stripe, ceildiv(rows, span))
 
 
-def cpu_gemm[
-    transpose_a: Bool, transpose_b: Bool
-](
-    a: ImmPointer[Float32, _],
-    b: ImmPointer[Float32, _],
-    c: MutPointer[Float32, _],
-    m: Int,
-    n: Int,
-    k: Int,
-    batches: Int = 1,
+def _max_one[tb: Bool, target: StaticString = "cpu"](
+    a: ImmPointer[Float32, _], b: ImmPointer[Float32, _], c: MutPointer[Float32, _],
+    m: Int, n: Int, k: Int, ctx: Optional[DeviceContext] = None,
 ) raises:
-    """Compute `c = op(a) @ op(b)` with MAX's multithreaded CPU matmul.
+    var x = TileTensor(a, row_major(Int64(m), Int64(k))).as_imm()
+    var y = TileTensor(b, row_major(Int64(n if tb else k), Int64(k if tb else n))).as_imm()
+    var z = TileTensor(c, row_major(Int64(m), Int64(n)))
+    matmul[target=target, transpose_b=tb](z, x, y, ctx)
 
-    MAX supports a transposed right operand natively; a transposed left
-    operand is materialized once per batch into a scratch buffer.
-    """
-    var scratch = List[Float32](length=m * k if transpose_a else 0, fill=0)
+
+def _panels[ta: Bool, tb: Bool, pack_a: Bool = False](
+    device: Device, a: ImmPointer[Float32, _], b: ImmPointer[Float32, _], c: MutPointer[Float32, _],
+    m: Int, n: Int, k: Int,
+) raises:
+    """Reuse 8 KiB of B across rows. For large AᵀB also pack A across columns."""
+    comptime V = SIMD[.float32, 16]
+    comptime unroll = 1 if ta and not pack_a else 4
+    var scale = 2 if min(m, n) >= 1024 else 1
+    var mb, nb = 96 * scale, 128 if pack_a and n >= 1536 else 32 * scale
+    var across = ceildiv(n, nb)
+
+    def task(t: Int) {imm}:
+        var ii, jj = t // across * mb, t % across * nb
+        var tmp = stack_allocation[16 * 128, Float32, alignment=64]()
+        var left = stack_allocation[192 * 128, Float32, alignment=64]()
+        for p in range(0, k, 128):
+            comptime if pack_a:
+                var src = a.unsafe_offset(p * m + ii)
+                for i in range(0, 128, 8):
+                    for j in range(0, min(m - ii, mb), 8):
+                        _process_tile[8, 8, .float32](j, i, m, 128, left, src)
+            for j in range(jj, min(n, jj + nb), 16):
+                comptime if tb:
+                    var src = b.unsafe_offset(j * k + p)
+                    for i in range(0, 128, 8):
+                        comptime for y in range(0, 16, 8):
+                            _process_tile[8, 8, .float32](i, y, k, 16, tmp, src)
+                else:
+                    for i in range(128):
+                        var v = b.unsafe_offset((p + i) * n + j).unsafe_load[width=16]()
+                        tmp.unsafe_offset(i * 16).unsafe_store[alignment=64](v)
+
+                def work[h: Int](r: Int) {imm}:
+                    var acc = StaticTuple[V, h](fill=V(0))
+                    if p:
+                        comptime for u in range(h):
+                            acc[u] = c.unsafe_offset((r + u) * n + j).unsafe_load[width=16]()
+                    for inner in range(0, 128, unroll):
+                        comptime for s in range(unroll):
+                            var i = inner + s
+                            var row = tmp.unsafe_offset(i * 16).unsafe_load[width=16, alignment=64]()
+                            comptime for u in range(h):
+                                var off = (p + i) * m + r + u if ta else (r + u) * k + p + i
+                                var x = left[unsafe_offset=(r + u - ii) * 128 + i] if pack_a else a[unsafe_offset=off]
+                                acc[u] = row.fma(V(x), acc[u])
+                    comptime for u in range(h):
+                        c.unsafe_offset((r + u) * n + j).unsafe_store(acc[u])
+
+                tile[[6, 1]](ii, min(m, ii + mb), work)
+
+    device._parallel(task, ceildiv(m, mb) * across)
+
+
+def _outer[single: Bool](
+    device: Device, a: ImmPointer[Float32, _], b: ImmPointer[Float32, _], c: MutPointer[Float32, _],
+    m: Int, n: Int, k: Int,
+) raises:
+    """AᵀB for tall A. With one output row the left operand is just a vector."""
+    comptime w = simd_width_of[DType.float32]()
+    var stride = 128 if single and n * k >= 1 << 19 else n
+    var rows = 4 if m < 64 else 12
+
+    def stripe(t: Int) {imm}:
+        def work[width: Int, height: Int](col: Int, row: Int) {imm}:
+            comptime Vec = SIMD[.float32, width]
+            var acc = StaticTuple[Vec, height](fill=Vec(0))
+            for p in range(k):
+                var v = b.unsafe_offset(p * n + col).unsafe_load[width=width]()
+                comptime for j in range(height):
+                    acc[j] = v.fma(Vec(a[unsafe_offset=p * m + row + j]), acc[j])
+            comptime for j in range(height):
+                c.unsafe_offset((row + j) * n + col).unsafe_store(acc[j])
+
+        comptime if single:
+            tile[[8 * w, w, 1], [1]](t * stride, 0, min(n, (t + 1) * stride), 1, work)
+        else:
+            tile[[2 * w, w, 2, 1], [6, 4, 1]](0, t * rows, n, min(m, (t + 1) * rows), work)
+
+    device._parallel(stripe, ceildiv(n, stride) if single else ceildiv(m, rows))
+
+
+def cpu_gemm[transpose_a: Bool, transpose_b: Bool](
+    device: Device, a: ImmPointer[Float32, _], b: ImmPointer[Float32, _], c: MutPointer[Float32, _],
+    m: Int, n: Int, k: Int, batches: Int = 1,
+) raises:
+    """Compute `c = op(a) @ op(b)` with MAX's matmul or a direct VJP tile."""
+    comptime if simd_width_of[DType.float32]() < 8:
+        # Keep a single query on the library GEMM path, including a batch of one.
+        if m == 1 and 16384 <= n * k < 1 << 22:
+            var x = TileTensor(a, row_major(batches, 1, k))
+            var y = TileTensor(b, row_major(batches, n if transpose_b else k, k if transpose_b else n))
+            var z = TileTensor(c, row_major(batches, 1, n))
+            batched_matmul[transpose_b=transpose_b](z, x.as_imm(), y.as_imm())
+            return
+    comptime if not transpose_b:
+        if batches == m == 1 and n and k:
+            return _outer[True](device, a, b, c, 1, n, k)
+    comptime if simd_width_of[DType.float32]() == 8:
+        if batches == 1 and min(m, n) >= 64 and k % 128 == 0 and n % 16 == 0 and k:
+            # Large panels need enough workers to reuse the packed tiles.
+            if m * n < 1 << 20 or parallelism_level() >= 8:
+                if transpose_a and m % 8 == 0 and min(m, n) >= 1024:
+                    return _panels[True, transpose_b, True](device, a, b, c, m, n, k)
+                return _panels[transpose_a, transpose_b](device, a, b, c, m, n, k)
+    comptime if transpose_a and not transpose_b:
+        # A long reduction, or small cache-resident work with wide vectors.
+        comptime wide = simd_width_of[DType.float32]() >= 8
+        if batches == 1 and (
+            (k >= 2048 and m * n <= 32768) or (wide and 1 << 18 <= m * n * k <= 1 << 25)
+        ):
+            return _outer[False](device, a, b, c, m, n, k)
+    # MAX accepts a transposed right operand. For a transposed left operand
+    # the tile loop initializes every scratch element before the multiply.
+    var scratch = List[Float32](unsafe_uninit_length=m * k if transpose_a else 0)
     for batch in range(batches):
         var a_ptr = a.unsafe_offset(batch * m * k)
         var b_ptr = b.unsafe_offset(batch * k * n)
         var c_ptr = c.unsafe_offset(batch * m * n)
         comptime if transpose_a:
-            _transpose_into(a_ptr, scratch.unsafe_ptr(), k, m)
-            _cpu_one[transpose_b](scratch.unsafe_ptr(), b_ptr, c_ptr, m, n, k)
+            _transpose_into(device, a_ptr, scratch.unsafe_ptr(), k, m)
+            _max_one[transpose_b](scratch.unsafe_ptr(), b_ptr, c_ptr, m, n, k)
         else:
-            _cpu_one[transpose_b](a_ptr, b_ptr, c_ptr, m, n, k)
+            _max_one[transpose_b](a_ptr, b_ptr, c_ptr, m, n, k)
     _ = scratch^
 
-
-
-# Skinny outputs with a deep reduction (weight gradients over a large batch)
-# leave MAX's output-tiled CPU matmul with only a few tiles to spread across
-# cores. These shapes split the reduction across threads instead.
-comptime _DEEP_MAX_OUTPUT = 1 << 15
-comptime _DEEP_MIN_DEPTH = 1 << 13
-comptime _DEEP_MIN_SPAN = 1 << 10
-
-
-def cpu_deep_gemm_shape(m: Int, n: Int, k: Int, batches: Int) -> Bool:
-    return batches == 1 and m * n <= _DEEP_MAX_OUTPUT and k >= _DEEP_MIN_DEPTH
-
-
-def cpu_deep_gemm_at(
-    a: ImmPointer[Float32, _],
-    b: ImmPointer[Float32, _],
-    c: MutPointer[Float32, _],
-    m: Int,
-    n: Int,
-    k: Int,
-):
-    """`c[m, n] = a[k, m].T @ b[k, n]` as per-thread outer-product partials
-    over slices of `k`, summed in slice order."""
-    comptime W = simd_width_of[DType.float32]()
-    var chunks = max(1, min(num_logical_cores(), k // _DEEP_MIN_SPAN))
-    var span = ceildiv(k, chunks)
-    var size = m * n
-    var partial = List[Float32](length=chunks * size, fill=0)
-    var acc_base = partial.unsafe_ptr()
-
-    def work(t: Int) {imm}:
-        var acc = acc_base.unsafe_offset(t * size)
-        for kk in range(t * span, min(k, (t + 1) * span)):
-            var a_row = a.unsafe_offset(kk * m)
-            var b_row = b.unsafe_offset(kk * n)
-            for i in range(m):
-                var av = a_row[unsafe_offset=i]
-                var c_row = acc.unsafe_offset(i * n)
-                var j = 0
-                while j + W <= n:
-                    var cv = c_row.unsafe_offset(j).unsafe_load[width=W]()
-                    var bv = b_row.unsafe_offset(j).unsafe_load[width=W]()
-                    c_row.unsafe_offset(j).unsafe_store(
-                        bv.fma(SIMD[DType.float32, W](av), cv)
-                    )
-                    j += W
-                while j < n:
-                    c_row[unsafe_offset=j] += av * b_row[unsafe_offset=j]
-                    j += 1
-
-    sync_parallelize(work, chunks)
-    var stride = ceildiv(size, num_logical_cores())
-
-    def reduce(r: Int) {imm}:
-        for e in range(r * stride, min(size, (r + 1) * stride)):
-            var total: Float32 = 0
-            for t in range(chunks):
-                total += acc_base[unsafe_offset=t * size + e]
-            c[unsafe_offset=e] = total
-
-    sync_parallelize(reduce, ceildiv(size, stride))
-    _ = partial^
 
 def gemm[
     transpose_a: Bool, transpose_b: Bool
@@ -919,8 +927,4 @@ def gemm[
         comptime if has_accelerator():
             gpu_gemm[transpose_a, transpose_b](device.ctx[], a, b, c, m, n, k, batches)
         return
-    comptime if transpose_a and not transpose_b:
-        if cpu_deep_gemm_shape(m, n, k, batches):
-            cpu_deep_gemm_at(ptr(a), ptr(b), ptr(c), m, n, k)
-            return
-    cpu_gemm[transpose_a, transpose_b](ptr(a), ptr(b), ptr(c), m, n, k, batches)
+    cpu_gemm[transpose_a, transpose_b](device, ptr(a), ptr(b), ptr(c), m, n, k, batches)
