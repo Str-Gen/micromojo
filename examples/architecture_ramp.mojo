@@ -142,4 +142,10 @@ def run(gpu: Bool) raises:
         sequence_labels,
         3,
     )
+    for kind in range(5, 7):
+        check_attention(device, kind)
+        var model = Attention(device, rng, kind)
+        check_sequence_causality(model, sequence)
+        var name = "attention / tiled causal" if kind == 5 else "attention / causal sliding window"
+        probe(name, model, sequence, sequence_labels, 3)
     device.synchronize()

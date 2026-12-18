@@ -89,7 +89,7 @@ def online_softmax(q: F32, k: F32, v: F32) raises -> F32:
 
 
 struct Attention(Model):
-    """0=SDPA, 1=RoPE SDPA, 2=linear, 3=causal linear, 4=online softmax."""
+    """0=SDPA, 1=RoPE, 2=linear, 3=causal linear, 4=eager online, 5/6=causal/window."""
 
     var query: Linear
     var key: Linear
@@ -122,7 +122,7 @@ struct Attention(Model):
             if self.kind == 1:
                 q = rope(q, self.rotation)
                 k = rope(k, self.rotation)
-            y = scaled_dot_product_attention(q, k, v)
+            y = scaled_dot_product_attention(q, k, v, causal=self.kind >= 5, window=3 if self.kind == 6 else 0)
         return self.head(y.reshape([-1, 4]))
 
     def parameters(self) -> List[F32]:
@@ -322,9 +322,20 @@ def check_attention(device: Device, kind: Int) raises:
     var seed = rng.uniform([BATCH, TOKENS, 4], -1, 1, device, requires_grad=False)
     var reference: F32
     var actual: F32
-    if kind == 4:
-        reference = log_softmax(q.matmul(k, transpose_b=True) * 0.5).exp() @ v
-        actual = online_softmax(q, k, v)
+    if kind >= 4:
+        var scores = q.matmul(k, transpose_b=True) * 0.5
+        if kind == 4:
+            actual = online_softmax(q, k, v)
+        else:
+            var window = 3 if kind == 6 else 0
+            var mask = List[Float32]()
+            for i in range(TOKENS):
+                for j in range(TOKENS):
+                    var keep = j <= i and (not window or j > i - window)
+                    mask.append(Float32(0) if keep else Float32(-1e9))
+            scores = scores + F32(mask, [1, TOKENS, TOKENS], device)
+            actual = scaled_dot_product_attention(q, k, v, causal=True, window=window)
+        reference = log_softmax(scores).exp() @ v
     else:
         var pq = feature_map(q)
         var pk = feature_map(k)

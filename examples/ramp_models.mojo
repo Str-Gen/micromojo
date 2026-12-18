@@ -3,7 +3,7 @@
 from std.math import sin, cos
 from std.testing import assert_true, assert_equal
 from micromojo import BatchNorm, Conv2d, Device, Embedding, LayerNorm, Linear, RMSNorm, RNG, log_softmax, max_pool2d
-from micromojo.nn import ExpertRoutes, scaled_dot_product_attention, sigmoid, silu, tanh
+from micromojo.nn import ExpertRoutes, scaled_dot_product_attention, sigmoid, silu, swiglu, tanh
 from ramp_common import BATCH, TOKENS, WIDTH, VOCAB, F32, I32, Model
 
 
@@ -108,7 +108,6 @@ struct Transformer(Model):
     var layers: List[LayerNorm]
     var rms: List[RMSNorm]
     var head: F32
-    var mask: F32
     var rotations: F32
     var router: F32
     var expert_up: List[F32]
@@ -131,11 +130,8 @@ struct Transformer(Model):
         self.head = rng.uniform([WIDTH, VOCAB], -0.3, 0.3, device)
         self.layers = [LayerNorm(WIDTH, device) for _ in range(0 if modern else 3)]
         self.rms = [RMSNorm(WIDTH, device) for _ in range(3 if modern else 0)]
-        var mask = List[Float32]()
         var rotation = List[Float32](length=TOKENS * 16, fill=0)
         for t in range(TOKENS):
-            for j in range(TOKENS):
-                mask.append(Float32(-1e9) if j > t else Float32(0))
             for pair in range(2):
                 var angle = Float64(t) * (1.0 if pair == 0 else 0.01)
                 var i = t * 16 + pair * 2 * 4 + pair * 2
@@ -143,7 +139,6 @@ struct Transformer(Model):
                 rotation[i + 1] = Float32(sin(angle))
                 rotation[i + 4] = -Float32(sin(angle))
                 rotation[i + 5] = Float32(cos(angle))
-        self.mask = F32(mask, [1, TOKENS, TOKENS], device)
         self.rotations = F32(rotation, [TOKENS, 4, 4], device)
         self.router = rng.uniform([WIDTH, 4], -0.3, 0.3, device, requires_grad=moe)
         self.expert_up = []
@@ -180,23 +175,20 @@ struct Transformer(Model):
             var routes = ExpertRoutes(z @ self.router)
             var rows = z.gather(routes.token_ids)
             var gate = routes.matmul(rows, self.expert_gate)
-            var hidden = routes.matmul(rows, self.expert_up) * silu(gate)
+            var hidden = swiglu(routes.matmul(rows, self.expert_up), gate)
             var result = routes.matmul(hidden, self.expert_down) * routes.weights.reshape([-1, 1])
             return result.scatter_add(routes.token_ids, z.shape()[0])
         var ff = z @ self.up
         if self.modern:
             var gate = z @ self.gate
-            ff = ff * silu(gate)
+            ff = swiglu(ff, gate)
         else:
             ff = ff.relu()
         return ff @ self.down
 
-    def heads(self, x: F32, count: Int) raises -> F32:
-        return x.reshape([BATCH, TOKENS, count, 4]).permute([0, 2, 1, 3])
-
     def rope(self, x: F32, count: Int) raises -> F32:
-        var rows = x.permute([2, 0, 1, 3]).reshape([TOKENS, BATCH * count, 4])
-        return (rows @ self.rotations).reshape([TOKENS, BATCH, count, 4]).permute([1, 2, 0, 3])
+        var rows = x.permute([1, 0, 2]).reshape([TOKENS, BATCH * count, 4])
+        return (rows @ self.rotations).reshape([TOKENS, BATCH, count * 4]).permute([1, 0, 2])
 
     def __call__(self, x: I32) raises -> F32:
         var h = self.embedding(x)
@@ -204,18 +196,13 @@ struct Transformer(Model):
             h = h + self.position
         var z = self.norm(h, 0)
         var kv_heads = 1 if self.modern else 2
-        var q = self.heads(z @ self.q, 2)
-        var k = self.heads(z @ self.k, kv_heads)
-        var v = self.heads(z @ self.v, kv_heads)
+        var q = (z @ self.q).reshape([BATCH, TOKENS, WIDTH])
+        var k = (z @ self.k).reshape([BATCH, TOKENS, kv_heads * 4])
+        var v = (z @ self.v).reshape(k.shape())
         if self.modern:
             q = self.rope(q, 2)
-            k = self.rope(k, 1).expand([BATCH, 2, TOKENS, 4])
-            v = v.expand([BATCH, 2, TOKENS, 4])
-        q = q.reshape([BATCH * 2, TOKENS, 4])
-        k = k.reshape([BATCH * 2, TOKENS, 4])
-        v = v.reshape([BATCH * 2, TOKENS, 4])
-        var context = scaled_dot_product_attention(q, k, v, mask=self.mask.copy())
-        context = context.reshape([BATCH, 2, TOKENS, 4]).permute([0, 2, 1, 3]).reshape([-1, WIDTH])
+            k = self.rope(k, 1)
+        var context = scaled_dot_product_attention(q, k, v, causal=True, heads=2).reshape([-1, WIDTH])
         h = h + (context @ self.output).reshape([BATCH, TOKENS, WIDTH])
         z = self.norm(h, 1)
         h = h + self.feed_forward(z).reshape([BATCH, TOKENS, WIDTH])
