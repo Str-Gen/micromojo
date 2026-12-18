@@ -298,7 +298,20 @@ def close(a: F32, b: F32, tolerance: Float64 = 2e-5) raises:
     finite(a)
     finite(b)
     var error = Float64((a - b).square().max().sqrt().item())
-    assert_true(error < tolerance, "GPU reference mismatch")
+    assert_true(error < tolerance, "reference mismatch")
+
+
+def check_vjp(actual: F32, reference: F32, seed: F32, inputs: List[F32], tolerance: Float64 = 2e-5) raises:
+    """Compare two equivalent programs with shared inputs and a nonuniform seed."""
+    close(actual, reference)
+    reference.backward(seed)
+    var expected = [p.grad() for p in inputs]
+    for p in inputs:
+        p.zero_grad()
+    actual.backward(seed)
+    for i in range(len(inputs)):
+        close(inputs[i].grad(), expected[i], tolerance)
+        inputs[i].zero_grad()
 
 
 def check_attention(device: Device, kind: Int) raises:
@@ -326,17 +339,8 @@ def check_attention(device: Device, kind: Int) raises:
         else:
             actual = linear_attention(pq, pk, v)
         reference = (scores @ v) / (scores.sum(-1, keepdim=True) + 1e-6)
-    close(actual, reference)
-    (reference * seed).sum().backward()
-    var gradients: List[F32] = [q.grad(), k.grad(), v.grad()]
-    q.zero_grad()
-    k.zero_grad()
-    v.zero_grad()
-    (actual * seed).sum().backward()
-    close(q.grad(), gradients[0])
-    close(k.grad(), gradients[1])
-    close(v.grad(), gradients[2])
-    print("  GPU dense reference: forward + dQ/dK/dV PASS")
+    check_vjp(actual, reference, seed, [q.copy(), k.copy(), v.copy()])
+    print("  dense reference: forward + dQ/dK/dV PASS")
 
 
 def check_scan(model: SelectiveSSM, device: Device) raises:
@@ -347,17 +351,8 @@ def check_scan(model: SelectiveSSM, device: Device) raises:
     var seed = rng.uniform(x.shape(), -1, 1, x.device(), requires_grad=False)
     var actual = model(x)
     var reference = model.reference(x)
-    close(actual, reference)
-    (reference * seed).sum().backward()
-    var gradients = List[F32]()
-    for p in params:
-        gradients.append(p.grad())
-        p.zero_grad()
-    (actual * seed).sum().backward()
-    for i in range(len(params)):
-        close(params[i].grad(), gradients[i], 5e-5)
-        params[i].zero_grad()
-    print("  GPU expanded recurrence reference: forward + input and all parameter gradients PASS")
+    check_vjp(actual, reference, seed, params, 5e-5)
+    print("  expanded recurrence reference: forward + input and all parameter gradients PASS")
 
 
 def check_rope(device: Device) raises:

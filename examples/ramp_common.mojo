@@ -1,4 +1,4 @@
-"""Shared GPU-only step checks and differentiable compositions for the ramp."""
+"""Shared step checks and differentiable compositions for the ramp."""
 
 from std.math import sqrt, isfinite
 from std.testing import assert_true, assert_equal
@@ -52,13 +52,12 @@ struct Objective[dt: DType](Movable):
 
 
 def finite(x: F32) raises:
-    assert_true(x.device().is_gpu, "probe tensor left GPU")
     for value in x.values():
         assert_true(isfinite(value), "nonfinite tensor")
 
 
 def check_gradients[M: Model](model: M, x: Tensor[M.dtype], objective: Objective[_], params: List[F32]) raises:
-    """Central directional differences for each parameter tensor, on GPU."""
+    """Central directional differences for each parameter tensor."""
     var rng = RNG(991)
     var max_error: Float64 = 0
     for i in range(len(params)):
@@ -100,7 +99,7 @@ def run_probe[M: Model](name: String, model: M, x: Tensor[M.dtype], objective: O
     var count = 0
     for p in params:
         assert_true(p.requires_grad())
-        assert_true(p.device().is_gpu)
+        assert_true(p.device() == x.device())
         moments.append(F32.full(p.shape(), 0, p.device()))
         variances.append(F32.full(p.shape(), 0, p.device()))
         count += p.numel()
@@ -109,16 +108,19 @@ def run_probe[M: Model](name: String, model: M, x: Tensor[M.dtype], objective: O
     for step in range(2):
         opt.zero_grad()
         var logits = model(x)
+        assert_true(logits.device() == x.device())
         var expected_shape = objective.target.shape()
         if objective.classes:
             expected_shape.append(objective.classes)
         assert_equal(logits.shape(), expected_shape)
         finite(logits)
         var loss = objective(logits, params)
+        assert_true(loss.device() == x.device())
         finite(loss)
         loss.backward()
         var grad_norm: Float64 = 0
         for p in params:
+            assert_true(p.grad().device() == x.device())
             assert_equal(p.grad().shape(), p.shape())
             finite(p.grad())
             grad_norm += Float64(p.grad().square().sum().item())

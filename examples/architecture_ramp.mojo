@@ -1,5 +1,6 @@
-"""GPU-only architecture ramp. Stop at the first missing native execution path."""
+"""Exercise two complete training steps per architecture on the requested device."""
 
+from std.sys import argv
 from micromojo import Device, RNG
 from micromojo.nn import bce_with_logits, mse_loss, poisson_nll
 from ramp_common import BATCH, TOKENS, WIDTH, VOCAB, F32, I32, Objective, probe, run_probe
@@ -17,9 +18,16 @@ from ramp_sequence import (
 
 
 def main() raises:
+    var args = argv()
+    if len(args) > 2 or (len(args) == 2 and args[1] != "cpu" and args[1] != "gpu"):
+        raise Error("usage: architecture-ramp [cpu|gpu]")
+    run(len(args) == 1 or args[1] == "gpu")
+
+
+def run(gpu: Bool) raises:
     comptime mse = mse_loss[.float32]
-    var device = Device.gpu(cache_bytes=16 << 20)
-    print("Architecture ramp on", device.name(), "(FP32, GPU only)")
+    var device = Device(gpu=gpu, cache_bytes=16 << 20)
+    print("Architecture ramp on", device.name(), "(FP32)")
     var rng = RNG(42)
     var x = rng.uniform([BATCH, WIDTH], -1, 1, device, requires_grad=False)
     var y = F32([0.3, -0.7], [BATCH, 1], device)
@@ -128,14 +136,10 @@ def main() raises:
 
     check_attention(device, 4)
     probe(
-        "attention / online-softmax reference (NOT FlashAttention)",
+        "attention / eager online-softmax reference",
         Attention(device, rng, 4),
         sequence,
         sequence_labels,
         3,
     )
     device.synchronize()
-    print("STOP FlashAttention: no tiled fused forward/recomputing backward integration in micromojo.")
-    print(
-        "Online-softmax equations passed; this eager autograd graph does not provide FlashAttention memory/IO behavior."
-    )
