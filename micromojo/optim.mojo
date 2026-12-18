@@ -3,8 +3,10 @@
 As upstream, SGD and Muon are configurations of LARS, and Adam and AdamW of LAMB.
 """
 
-from std.math import isfinite
-from .tensor import Tensor
+from std.collections import Set
+from std.math import ceildiv, isfinite, sqrt
+from layout import Coord
+from .tensor import NORM, Tensor, _row_fold
 
 comptime F32 = Tensor[DType.float32]
 
@@ -40,53 +42,62 @@ def newton_schulz(g: F32, steps: Int, coefficients: List[Float64], eps: Float64 
 
 
 def _params(params: List[F32]) raises -> List[F32]:
+    var seen = Set[Int]()
     var out = List[F32]()
     for p in params:
-        if not p.requires_grad():
-            continue
-        var seen = False
-        for q in out:
-            seen = seen or q.is_same(p)
-        if not seen:
+        if p.requires_grad() and not seen.insert(Int(Pointer(to=p.node[]))):
             out.append(p.copy())
     if not out:
         raise Error("optimizer needs at least one parameter")
     return out^
 
 
+def _norm(inputs: List[F32]) raises -> F32:
+    var device = inputs[0].device()
+    var total, start = 0, 0
+    for x in inputs:
+        if x.device() != device:
+            raise Error("joint norm needs one device")
+        total += max(1, ceildiv(x.numel(), 1024))
+    var chunks = F32.unsafe_empty(device, [total])
+    for x in inputs:
+        ref buf = x.node[].buf[]
+        var parts = max(1, ceildiv(x.numel(), 1024))
+        _row_fold[NORM](device, chunks.node[].buf[], buf, buf, 1, x.numel(), parts, offset=start)
+        start += parts
+    return chunks._fold[NORM]([0]).reshape([]) if total > 1 else chunks.reshape([])
+
+
 def clip_grad_norm(params: List[F32], max_norm: Float32) raises -> F32:
     """Clip the joint L2 norm in place and return its original value on device."""
     if not isfinite(max_norm) or max_norm <= 0:
         raise Error("max_norm must be finite and positive")
-    var unique = _params(params)
-    var device = unique[0].device()
-    var peak = F32.full([], 0, device)
-    for p in unique:
-        var g = p.grad()
-        if g.numel():
-            peak = peak.maximum(g.maximum(-g).max())
-
-    # Scale before squaring so large finite gradients do not overflow the sum.
-    var divisor = peak.map[_pick](peak)
-    var total = F32.full([], 0, device)
-    for p in unique:
-        if p.numel():
-            total = total + (p.grad() / divisor).square().sum()
-    var norm = divisor * total.sqrt()
-    var limit = F32.full([], Float64(max_norm), device)
-    var factor = limit / norm.maximum(limit)
-    # Distinct parameters can share a gradient buffer after an addition.
-    var clipped = [p.grad() * factor for p in unique]
-    for i in range(len(unique)):
-        unique[i].grad().assign(clipped[i])
+    var grads = [p.grad() for p in _params(params)]
+    var norm = _norm(grads)
+    var length = norm.unsafe_ptr()
+    for g in grads:
+        var p = g.unsafe_ptr()
+        def apply[w: Int, al: Int = 1](c: Coord) {var}:
+            var dst = p.unsafe_offset(Int(c[0]))
+            dst.unsafe_store(dst.unsafe_load[width=w]() * (max_norm / max(max_norm, length[])))
+        g.node[].device.launch[gpu_width=4](g.numel(), apply)
     return norm^
 
 
+def _validate[adam: Bool = False](params: List[F32], *states: List[F32]) raises:
+    for s in states:
+        if len(s) != len(params):
+            raise Error("optimizer needs one state tensor per parameter")
+    for i in range(len(params)):
+        ref p = params[i]
+        if not p.node[].grad:
+            raise Error("no gradient; call backward first")
+        for state in states:
+            p._check_match(state[i])
+
+
 def _zeros_like(params: List[F32]) raises -> List[F32]:
-    var out = List[F32]()
-    for p in params:
-        out.append(F32.full(p.shape(), 0, p.device()))
-    return out^
+    return [F32.full(p.shape(), 0, p.device()) for p in params]
 
 
 trait Optimizer:
@@ -142,6 +153,10 @@ struct LARS(Movable, Optimizer):
             p.zero_grad()
 
     def step(mut self) raises:
+        if self.momentum:
+            _validate(self.params, self.b)
+        else:
+            _validate(self.params)
         var updates = List[F32]()
         var wd = self.weight_decay
         for i in range(len(self.params)):
@@ -213,6 +228,7 @@ struct LAMB(Movable, Optimizer):
             p.zero_grad()
 
     def step(mut self) raises:
+        _validate[True](self.params, self.m, self.v)
         self.b1_t *= self.b1
         self.b2_t *= self.b2
         var updates = List[F32]()
@@ -291,15 +307,9 @@ struct OneCycle(Copyable):
     var min_momentum: Float64
 
     def __init__(
-        out self,
-        total_steps: Int,
-        max_lr: Float64,
-        *,
-        div: Float64 = 10,
-        final_div: Float64 = 100,
-        anneal_pct: Float64 = 0.1,
-        max_momentum: Float64 = 0.95,
-        min_momentum: Float64 = 0.85,
+        out self, total_steps: Int, max_lr: Float64, *,
+        div: Float64 = 10, final_div: Float64 = 100, anneal_pct: Float64 = 0.1,
+        max_momentum: Float64 = 0.95, min_momentum: Float64 = 0.85,
     ) raises:
         if total_steps < 4 or not isfinite(max_lr) or not max_lr > 0:
             raise Error("OneCycle needs at least four updates and a finite positive max_lr")
@@ -314,11 +324,9 @@ struct OneCycle(Copyable):
         self.peak_step = self.anneal_step // 2
         if self.peak_step < 1:
             raise Error("OneCycle leaves too few updates before the final anneal")
-        self.max_lr = max_lr
-        self.initial_lr = max_lr / div
+        self.max_lr, self.initial_lr = max_lr, max_lr / div
         self.final_lr = self.initial_lr / final_div
-        self.max_momentum = max_momentum
-        self.min_momentum = min_momentum
+        self.max_momentum, self.min_momentum = max_momentum, min_momentum
 
     def __call__(self, step: Int) raises -> Tuple[Float64, Float64]:
         """Return (learning rate, momentum); steps outside the cycle are errors."""
