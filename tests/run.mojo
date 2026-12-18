@@ -1,0 +1,39 @@
+"""Compile once and exercise the complete library and architecture ramp."""
+
+from std.sys import has_accelerator
+import architecture_ramp
+import test_attention
+import test_bf16
+import test_capture
+import test_fusion
+import test_gemm
+import test_moe
+import test_movement
+import test_nn
+import test_one_cycle
+import test_recompute
+import test_resume
+import test_rows
+import test_sequence
+import test_yolov8
+
+
+def main() raises:
+    test_gemm.main()
+    test_movement.main()
+    test_rows.main()
+    test_fusion.main()
+    test_nn.main()
+    test_attention.main()
+    test_bf16.main()
+    test_capture.main()
+    test_one_cycle.main()
+    test_recompute.main()
+    test_resume.main()
+    test_moe.main()
+    test_sequence.main()
+    test_yolov8.main()
+    architecture_ramp.run(False)
+    comptime if has_accelerator():
+        architecture_ramp.run(True)
+    print("All checks passed")
