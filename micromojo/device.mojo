@@ -14,13 +14,14 @@ from std.utils import IndexList
 from std.math import ceildiv
 from max.gpu import WARP_SIZE, barrier, block_idx, global_idx, thread_idx
 from max.gpu.primitives import warp
-from max.gpu.host import DeviceBuffer, DeviceContext
+from max.gpu.host import DeviceBuffer, DeviceContext, DeviceGraph, DeviceGraphBuilder
 from layout import Coord
 
 comptime MAX_RANK = 6
 comptime _GRAIN = 1 << (13 if simd_width_of[DType.float32]() >= 8 else 16)
 comptime Dims = IndexList[MAX_RANK]
 comptime Ptr[dt: DType] = MutPointer[Scalar[dt], MutUntrackedOrigin]
+comptime _Saved = ArcPointer[List[DeviceBuffer[.uint8]]]
 comptime Kernel = (def[width: Int, alignment: Int = 1](Coord[...]) -> None)
 comptime RowKernel = def[lanes: Int](Int, Int) -> None
 
@@ -33,6 +34,18 @@ def _gpu_supports[dt: DType]() -> Bool:
 
 
 @fieldwise_init
+struct Recording[Body: def() raises](Movable):
+    """Fixed addresses and shapes. Keep captured arguments and scratch alive."""
+
+    var _graph: DeviceGraph
+    var _buffers: _Saved
+    var _keep: Self.Body
+
+    def replay(self) raises:
+        self._graph.replay()
+
+
+@fieldwise_init
 struct _StreamState(Movable):
     """Graph mode and reusable FP32 buffers belonging to one stream."""
 
@@ -40,11 +53,12 @@ struct _StreamState(Movable):
     var capacity: Int
     var remaining: Int
     var busy: Atomic[Int32]
+    var recording: Optional[_Saved]
     var no_grad: Int
 
     def __init__(out self, budget: Int):
         var capacity = budget // size_of[Float32]()
-        self = Self([], capacity, capacity, busy=Atomic[Int32](0), no_grad=0)
+        self = Self([], capacity, capacity, busy=Atomic[Int32](0), recording=None, no_grad=0)
 
     def acquire(mut self, ctx: DeviceContext, n: Int) raises -> ArcPointer[DeviceBuffer[.float32]]:
         for buf in self.buffers:
@@ -103,11 +117,35 @@ struct Device(Copyable, Equatable):
         return self.ctx[].name() if self.is_gpu else "cpu"
 
     def synchronize(self) raises:
+        self._check_host_access()
         self.ctx[].synchronize()
+
+    def _check_host_access(self) raises:
+        if self._state[].recording:
+            raise Error("host transfers and synchronization are forbidden during capture")
 
     def no_grad(self) -> _NoGrad:
         """Suspend graph construction on this stream, including copies of the device."""
         return _NoGrad(self.copy())
+
+    def capture[Body: def() raises](self, var body: Body) raises -> Recording[Body]:
+        """Record device work once on an exclusive stream. Host state is fixed."""
+        if not self.is_gpu or self._state[].recording:
+            raise Error("capture needs an idle GPU stream")
+        var stream = self.ctx[]
+        var saved = _Saved([])
+
+        def build[o: ImmOrigin](mut builder: DeviceGraphBuilder[o]) raises {imm}:
+            self.ctx[] = builder.recording_context()
+            self._state[].recording = saved.copy()
+            try:
+                body()
+            finally:
+                self._state[].recording = None
+                self.ctx[] = stream
+
+        var graph = DeviceGraph.create(stream, build)
+        return Recording[Body](graph, saved^, body^)
 
     def supports[dt: DType](self) -> Bool:
         """Check the device precision limit before requesting FP64 work."""
@@ -117,13 +155,17 @@ struct Device(Copyable, Equatable):
         if not self.supports[dt]():
             raise Error("unsupported dtype on this accelerator")
         var buf = self.ctx[].enqueue_create_buffer[dt](max(n, 1))
+        if case .Some(saved) = self._state[].recording:
+            # Buffer views retain their parent. Recordings must never borrow
+            # scratch from the eager stream's reusable buffer cache.
+            saved[].append(buf.create_sub_buffer[.uint8](0, len(buf) * size_of[Scalar[dt]]()))
         return buf^
 
     def _storage[dt: DType](self, n: Int) raises -> ArcPointer[DeviceBuffer[dt]]:
         comptime if dt == .float32:
             ref cache = self._state[]
             var expected = Int32(0)
-            if 0 < n <= cache.capacity and cache.busy.compare_exchange(expected, 1):
+            if not cache.recording and 0 < n <= cache.capacity and cache.busy.compare_exchange(expected, 1):
                 try:
                     return rebind[ArcPointer[DeviceBuffer[dt]]](cache.acquire(self.ctx[], n))
                 finally:
@@ -131,6 +173,7 @@ struct Device(Copyable, Equatable):
         return ArcPointer(self.alloc[dt](n))
 
     def upload[dt: DType](self, data: List[Scalar[dt]]) raises -> DeviceBuffer[dt]:
+        self._check_host_access()
         var buf = self.alloc[dt](len(data))
         if data:
             self.ctx[].enqueue_copy(buf, data.unsafe_ptr())
@@ -141,6 +184,7 @@ struct Device(Copyable, Equatable):
         return buf^
 
     def download[dt: DType](self, buf: DeviceBuffer[dt], n: Int) raises -> List[Scalar[dt]]:
+        self._check_host_access()
         if n < 0 or (n and n != len(buf)):
             raise Error("the requested element count must match the buffer")
         var res = List[Scalar[dt]](length=n, fill=Scalar[dt](0))

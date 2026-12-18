@@ -121,6 +121,8 @@ def _validate[adam: Bool = False](params: List[F32], *states: List[F32]) raises:
         ref p = params[i]
         if not p.node[].grad:
             raise Error("no gradient; call backward first")
+        if adam and p.node[].device._state[].recording:
+            raise Error("step after replay so Adam bias correction advances")
         for state in states:
             p._check_match(state[i])
 
