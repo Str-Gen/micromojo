@@ -23,9 +23,9 @@ def token(x: F32, selection: F32) raises -> F32:
     return (x * selection).sum(1)
 
 
-def rotations(device: Device) raises -> F32:
-    var values = List[Float32](length=TOKENS * 16, fill=0)
-    for t in range(TOKENS):
+def rotations(device: Device, length: Int = TOKENS) raises -> F32:
+    var values = List[Float32](length=length * 16, fill=0)
+    for t in range(length):
         for pair in range(2):
             var angle = Float64(t) * (1.0 if pair == 0 else 0.01)
             var i = t * 16 + pair * 10
@@ -33,7 +33,7 @@ def rotations(device: Device) raises -> F32:
             values[i + 1] = Float32(sin(angle))
             values[i + 4] = -Float32(sin(angle))
             values[i + 5] = Float32(cos(angle))
-    return F32(values, [TOKENS, 4, 4], device)
+    return F32(values, [length, 4, 4], device)
 
 
 def rope(x: F32, rotation: F32) raises -> F32:

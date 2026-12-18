@@ -4,6 +4,8 @@ from std.sys import argv
 from micromojo import Device, RNG
 from micromojo.nn import bce_with_logits, mse_loss, poisson_nll
 from ramp_common import BATCH, TOKENS, WIDTH, VOCAB, F32, I32, Objective, probe, run_probe
+from ramp_compressed import CompressedAttention, check_compressed
+from ramp_latent import LatentAttention, check_latent
 from ramp_models import CNN, Residual, LSTM, Transformer, check_causality, check_routing
 from ramp_learning import Regression, DNN, Autoencoder, TokenClassifier, Siamese, DiffusionMLP, DiffusionCNN, diffusion_batch
 from ramp_sequence import (
@@ -148,4 +150,12 @@ def run(gpu: Bool) raises:
         check_sequence_causality(model, sequence)
         var name = "attention / tiled causal" if kind == 5 else "attention / causal sliding window"
         probe(name, model, sequence, sequence_labels, 3)
+    var latent = LatentAttention(device, rng)
+    check_latent(latent, device)
+    check_sequence_causality(latent, sequence)
+    probe("attention / shared latent KV + decoupled RoPE", latent, sequence, sequence_labels, 3)
+    var compressed = CompressedAttention(device, rng)
+    check_compressed(compressed, device)
+    check_sequence_causality(compressed, sequence)
+    probe("attention / sliding window + learned block summaries", compressed, sequence, sequence_labels, 3)
     device.synchronize()
