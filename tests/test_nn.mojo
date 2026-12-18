@@ -83,6 +83,10 @@ def activations(device: Device) raises:
     var edge = F32([-0.001, 0, 0.001], [3], device, requires_grad=True)
     check_function(edge, leaky_relu(edge, 0.1), [-0.0001, 0, 0.001], [0.1, 0, 1])
     check_function(edge, elu(edge), [-0.0009995, 0, 0.001], [0.9990005, 1, 1])
+    if not device.supports[.float64]():
+        with assert_raises():
+            _ = Tensor[.float64].full([], 1e-10, device)
+        return
     var tiny = Tensor[.float64].full([], 1e-10, device, requires_grad=True)
     var result = tanh(tiny)
     result.backward()

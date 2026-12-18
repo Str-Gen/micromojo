@@ -1,31 +1,40 @@
-"""One device abstraction for CPU and GPU.
+"""CPU and GPU streams with device-owned storage.
 
-A `Device` wraps a MAX `DeviceContext`: `DeviceContext(api="cpu")` for the
-host, a GPU ordinal otherwise. Buffers are `DeviceBuffer`s on both, and every
-kernel body is one closure that `launch` hands to MAX's `elementwise`. Kernel
-closures capture by value (`{var}`): a GPU may read host memory, so a
-by-reference capture would read the launcher's stack after it returned.
+Kernel closures capture by value before an asynchronous launch. Capturing
+references could leave the device reading a returned stack frame.
 """
 
+from std.algorithm import tile
 from std.atomic import Atomic
-from std.memory import ArcPointer
+from std.memory import ArcPointer, stack_allocation
+from std.runtime import parallelism_level
 from std.sys import has_accelerator, simd_width_of, size_of
+from std.sys.info import default_accelerator
 from std.utils import IndexList
 from std.math import ceildiv
-from std.sys import num_logical_cores
-from max.algorithm import elementwise, sync_parallelize
+from max.gpu import WARP_SIZE, barrier, block_idx, global_idx, thread_idx
+from max.gpu.primitives import warp
 from max.gpu.host import DeviceBuffer, DeviceContext
 from layout import Coord
 
 comptime MAX_RANK = 6
-comptime _GRAIN = 1 << 14  # work units per CPU task
+comptime _GRAIN = 1 << (13 if simd_width_of[DType.float32]() >= 8 else 16)
 comptime Dims = IndexList[MAX_RANK]
 comptime Ptr[dt: DType] = MutPointer[Scalar[dt], MutUntrackedOrigin]
 comptime Kernel = (def[width: Int, alignment: Int = 1](Coord[...]) -> None)
+comptime RowKernel = def[lanes: Int](Int, Int) -> None
 
 
-struct _BufferCache(Movable):
-    """Exact-size FP32 allocations belonging to one stream."""
+def _gpu_supports[dt: DType]() -> Bool:
+    # Metal cannot lower FP64 arithmetic, even in an unused GPU branch.
+    comptime if has_accelerator():
+        return dt != .float64 or not default_accelerator().is_apple_gpu()
+    return False
+
+
+@fieldwise_init
+struct _StreamState(Movable):
+    """Reusable FP32 buffers belonging to one stream."""
 
     var buffers: List[ArcPointer[DeviceBuffer[.float32]]]
     var capacity: Int
@@ -33,10 +42,8 @@ struct _BufferCache(Movable):
     var busy: Atomic[Int32]
 
     def __init__(out self, budget: Int):
-        self.buffers = []
-        self.capacity = budget // size_of[Float32]()
-        self.remaining = self.capacity
-        self.busy = Atomic[Int32](0)
+        var capacity = budget // size_of[Float32]()
+        self = Self([], capacity, capacity, busy=Atomic[Int32](0))
 
     def acquire(mut self, ctx: DeviceContext, n: Int) raises -> ArcPointer[DeviceBuffer[.float32]]:
         for buf in self.buffers:
@@ -56,28 +63,25 @@ struct _BufferCache(Movable):
 struct Device(Copyable, Equatable):
     """A CPU or GPU stream. Copies share the stream."""
 
-    var ctx: ArcPointer[DeviceContext]
     var is_gpu: Bool
-    var _cache: ArcPointer[_BufferCache]
+    # Mojo drops fields in order. Cached buffers enqueue frees on this context.
+    var _state: ArcPointer[_StreamState]
+    var ctx: ArcPointer[DeviceContext]
 
     def __init__(out self, *, gpu: Bool = False, ordinal: Int = 0, cache_bytes: Int = 0) raises:
-        self._cache = ArcPointer(_BufferCache(cache_bytes))
+        self._state = ArcPointer(_StreamState(cache_bytes))
         self.is_gpu = gpu
-        if gpu:
-            comptime if not has_accelerator():
-                raise Error("Mojo could not detect a GPU")
-            self.ctx = ArcPointer(DeviceContext(ordinal))
-        else:
-            self.ctx = ArcPointer(DeviceContext(api="cpu"))
+        if gpu and not has_accelerator():
+            raise Error("Mojo could not detect a GPU")
+        self.ctx = ArcPointer(DeviceContext(ordinal) if gpu else DeviceContext(api="cpu"))
 
     @staticmethod
     def gpu(ordinal: Int = 0, *, cache_bytes: Int = 0) raises -> Self:
         return Self(gpu=True, ordinal=ordinal, cache_bytes=cache_bytes)
 
     def __eq__(self, other: Self) -> Bool:
-        if self.is_gpu != other.is_gpu:
-            return False
-        return not self.is_gpu or Pointer(to=self.ctx[]) == Pointer(to=other.ctx[])
+        var same_stream = Pointer(to=self.ctx[]) == Pointer(to=other.ctx[])
+        return self.is_gpu == other.is_gpu and (not self.is_gpu or same_stream)
 
     def name(self) -> String:
         return self.ctx[].name() if self.is_gpu else "cpu"
@@ -85,12 +89,19 @@ struct Device(Copyable, Equatable):
     def synchronize(self) raises:
         self.ctx[].synchronize()
 
+    def supports[dt: DType](self) -> Bool:
+        """Check the device precision limit before requesting FP64 work."""
+        return not self.is_gpu or _gpu_supports[dt]()
+
     def alloc[dt: DType](self, n: Int) raises -> DeviceBuffer[dt]:
-        return self.ctx[].enqueue_create_buffer[dt](max(n, 1))
+        if not self.supports[dt]():
+            raise Error("unsupported dtype on this accelerator")
+        var buf = self.ctx[].enqueue_create_buffer[dt](max(n, 1))
+        return buf^
 
     def _storage[dt: DType](self, n: Int) raises -> ArcPointer[DeviceBuffer[dt]]:
         comptime if dt == .float32:
-            ref cache = self._cache[]
+            ref cache = self._state[]
             var expected = Int32(0)
             if 0 < n <= cache.capacity and cache.busy.compare_exchange(expected, 1):
                 try:
@@ -110,48 +121,104 @@ struct Device(Copyable, Equatable):
         return buf^
 
     def download[dt: DType](self, buf: DeviceBuffer[dt], n: Int) raises -> List[Scalar[dt]]:
+        if n < 0 or (n and n != len(buf)):
+            raise Error("the requested element count must match the buffer")
         var res = List[Scalar[dt]](length=n, fill=Scalar[dt](0))
         if n:
             self.ctx[].enqueue_copy(res.unsafe_ptr(), buf)
         self.ctx[].synchronize()
         return res^
 
-    def launch[F: Kernel & RegisterPassable & ImplicitlyCopyable, //](self, n: Int, f: F, cost: Int = 1) raises:
-        """Run `f` over `[0, n)` on this device. The single CPU/GPU branch.
+    def _parallel[F: def(Int) -> None](self, f: F, count: Int) raises:
+        """Run CPU tasks on this stream and join before their captures expire."""
+        if count == 1:
+            f(0)
+        elif count > 1:
+            self.ctx[].enqueue_cpu_range(f, count)
+            self.ctx[].synchronize()
 
-        `cost` estimates work per index. MAX's CPU `elementwise` sizes its
-        thread split for cheap elements, so costly ones get an explicit split.
-        """
+    def _chunks[F: def(Int, Int) -> None](self, n: Int, cost: Int, f: F) raises:
+        """Split nonempty work into contiguous ranges. Keep small kernels local."""
+        var tasks = max(1, min(parallelism_level(), n * cost // _GRAIN, n))
+        var span = ceildiv(n, tasks)
+
+        def task(i: Int) {imm}:
+            f(i * span, min((i + 1) * span, n))
+
+        self._parallel(task, ceildiv(n, span))
+
+    def launch[
+        F: Kernel & RegisterPassable & ImplicitlyCopyable, //, dt: DType = .float32, *,
+        gpu_width: Int = 1, cpu_vectors: Int = 1,
+    ](
+        self, n: Int, f: F, cost: Int = 1
+    ) raises:
+        """Run f over [0, n). CPU chunks use estimated work per element."""
         if n <= 0:
             return
-        comptime W = simd_width_of[DType.float32]()
+        comptime W = cpu_vectors * simd_width_of[dt]()
         if self.is_gpu:
-            comptime if has_accelerator():
-                elementwise[1, target="gpu"](f, Coord(n), self.ctx[])
-        elif cost <= 1:
-            elementwise[W, target="cpu"](f, Coord(n), self.ctx[])
-        else:
-            var tasks = max(1, min(4 * num_logical_cores(), n * cost // _GRAIN, n))
-            var span = ceildiv(n, tasks)
+            comptime if _gpu_supports[dt]():
+                def kernel() {var}:
+                    var i = global_idx.x * gpu_width
+                    if i + gpu_width <= n:
+                        f[gpu_width](Coord(i))
+                    else:
+                        for j in range(i, n):
+                            f[1](Coord(j))
 
-            def task(t: Int) {var}:
-                var i = t * span
-                var stop = min(i + span, n)
-                while i + W <= stop:
-                    f[W](Coord(i))
-                    i += W
-                while i < stop:
-                    f[1](Coord(i))
-                    i += 1
+                self.ctx[].enqueue_function(kernel, grid_dim=ceildiv(n, 256 * gpu_width), block_dim=256)
+            else:
+                raise Error("unsupported dtype on this accelerator")
+            return
 
-            sync_parallelize(task, ceildiv(n, span))
+        def task(first: Int, stop: Int) {var}:
+            def work[w: Int](i: Int) {var}:
+                f[w](Coord(i))
+
+            tile[[W, 1]](first * W, min(stop * W, n), work)
+
+        self._chunks(ceildiv(n, W), cost * W, task)
+
+    def rows[F: RowKernel & RegisterPassable & ImplicitlyCopyable, //, dt: DType = .float32, *, block_threshold: Int = 0, wide: Bool = False](
+        self, count: Int, cost: Int, f: F
+    ) raises:
+        """One CPU worker or cooperative GPU group per independent row."""
+        if count == 0:
+            return
+        if self.is_gpu:
+            comptime if _gpu_supports[dt]():
+                comptime lanes = DeviceContext.default_device_info.warp_size
+                comptime for i in range((2 if wide else 1) if block_threshold else 0):
+                    comptime threads = 512 if wide and not i else 128
+                    if cost >= block_threshold * (threads // 128):
+                        def kernel() {var}:
+                            f[threads](block_idx.x, thread_idx.x)
+
+                        self.ctx[].enqueue_function(kernel, grid_dim=count, block_dim=threads)
+                        return
+
+                def group() {var}:
+                    var row, lane = divmod(global_idx.x, lanes)
+                    if row < count:
+                        f[lanes](row, lane)
+
+                self.ctx[].enqueue_function(group, grid_dim=ceildiv(count * lanes, 256), block_dim=256)
+                return
+
+            raise Error("unsupported dtype on this accelerator")
+
+        def chunk(first: Int, last: Int) {var}:
+            for row in range(first, last):
+                f[1](row, 0)
+
+        self._chunks(count, cost, chunk)
 
 
 @always_inline
 def offset(i: Int, shape: Dims, strides: Dims) -> Int:
     """Storage offset of row-major element `i` of `shape` under `strides`."""
-    var o = 0
-    var r = i
+    var o, r = 0, i
     comptime for d in reversed(range(MAX_RANK)):
         if shape[d] != 1:  # padded axes would cost a division each
             o += (r % shape[d]) * strides[d]
@@ -167,13 +234,12 @@ def dims(shape: List[Int], fill: Int = 1) -> Dims:
     return d
 
 
-def strides_for(shape: List[Int], res: List[Int]) -> Dims:
-    """Contiguous strides of `shape` read as `res`; broadcast axes get 0."""
-    var s = Dims(0)
-    var stride = 1
+def strides_for(shape: List[Int], res: List[Int] = []) -> Dims:
+    """Contiguous strides, with zero strides on axes broadcast to `res`."""
+    var s, stride = Dims(0), 1
     for i in reversed(range(len(shape))):
         var slot = MAX_RANK - len(shape) + i
-        if shape[i] == res[len(res) - len(shape) + i]:
+        if not res or shape[i] == res[len(res) - len(shape) + i]:
             s[slot] = stride
         stride *= shape[i]
     return s
@@ -181,12 +247,55 @@ def strides_for(shape: List[Int], res: List[Int]) -> Dims:
 
 @always_inline
 def ptr[dt: DType](buf: DeviceBuffer[dt]) -> Ptr[dt]:
-    """Raw element pointer. The allocation is refcounted and shared between
-    tensor handles rather than owned by `buf`'s binding, so the origin is
-    untracked: callers keep a handle alive across the launch."""
+    """The caller keeps a handle to the shared allocation alive through launch."""
     return buf.unsafe_ptr().unsafe_mut_cast[True]().unsafe_origin_cast[MutUntrackedOrigin]()
 
 
 @always_inline
 def ptr[dt: DType](buf: ArcPointer[DeviceBuffer[dt]]) -> Ptr[dt]:
     return ptr(buf[])
+
+
+@always_inline
+def _load[w: Int, full: Bool, dt: DType](p: Pointer[Scalar[dt], ...], row: Int, d: Int, col: Int) -> SIMD[dt, w]:
+    # SAFETY: row is in bounds. Missing lanes contribute zero to dot products.
+    comptime if full and w >= 4 and dt == .float32:
+        # A dense row of a multiple of four elements starts on a 16-byte boundary.
+        return p.unsafe_offset(row * d + col).unsafe_load[width=w, alignment=16]()
+    if col + w <= d:
+        return p.unsafe_offset(row * d + col).unsafe_load[width=w]()
+    var v = SIMD[dt, w](0)
+    for j in range(d - col):
+        v[j] = p[unsafe_offset=row * d + col + j]
+    return v
+
+
+@always_inline
+def _store[w: Int, dt: DType](p: Ptr[dt], row: Int, d: Int, col: Int, v: SIMD[dt, w]):
+    if col + w <= d:
+        p.unsafe_offset(row * d + col).unsafe_store(v)
+    else:
+        for j in range(d - col):
+            p[unsafe_offset=row * d + col + j] = v[j]
+
+
+@always_inline
+def _merge[groups: Int, team: Int, w: Int, dt: DType](x: SIMD[dt, w]) -> SIMD[dt, w]:
+    var result = x
+    comptime if team < WARP_SIZE:
+        comptime for j in range(w):
+            result[j] = warp.lane_group_sum[num_lanes=WARP_SIZE // team, stride=team](x[j])
+    comptime if groups * team > WARP_SIZE:
+        # Shuffle within warps first. Team zero keeps its sum in registers.
+        comptime span = max(WARP_SIZE, team)
+        comptime count = groups * team // span - 1
+        var tmp = stack_allocation[count * team * w, Scalar[dt], address_space=.SHARED, alignment=16]()
+        var lane = thread_idx.x
+        if lane >= span and lane % span < team:
+            tmp.unsafe_offset(((lane // span - 1) * team + lane % span) * w).unsafe_store(result)
+        barrier()
+        if lane < team:
+            comptime for i in range(count):
+                result += tmp.unsafe_offset((i * team + lane) * w).unsafe_load[width=w]()
+        barrier()
+    return result
