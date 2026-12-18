@@ -7,11 +7,13 @@ Reads the four IDX files from `$MNIST_DIR` (default ~/.cache/micromojo/mnist).
 
 from std.os import getenv
 from std.sys import argv
+from std.sys.defines import is_defined
 from std.time import perf_counter_ns
 
 from micromojo import AdamW, Conv2d, Device, Linear, RNG, Tensor, clip_grad_norm, cross_entropy, max_pool2d
 
 comptime F32 = Tensor[DType.float32]
+comptime COMPUTE = DType.bfloat16 if is_defined["BF16"]() else DType.float32
 
 
 trait Model:
@@ -29,7 +31,7 @@ struct LinearModel(Model):
         self.fc = Linear(784, 10, device, rng)
 
     def __call__(self, x: F32) raises -> F32:
-        return self.fc(x.flatten())
+        return self.fc[COMPUTE](x.flatten())
 
     def parameters(self) -> List[F32]:
         return self.fc.parameters()
@@ -46,9 +48,10 @@ struct CNN(Model):
         self.fc = Linear(32 * 5 * 5, 10, device, rng)
 
     def __call__(self, x: F32) raises -> F32:
-        var h = max_pool2d(self.c1(x).relu())
-        h = max_pool2d(self.c2(h).relu())
-        return self.fc(h.flatten())
+        var features = self.c1[COMPUTE, combine=F32.add_relu, nhwc_output=True](x)
+        var h = max_pool2d[nhwc_input=True](features)
+        h = max_pool2d(self.c2[COMPUTE, combine=F32.add_relu](h))
+        return self.fc[COMPUTE](h.flatten())
 
     def parameters(self) -> List[F32]:
         var p = self.c1.parameters()
@@ -102,29 +105,36 @@ def train[M: Model](
     var seconds = Float64(perf_counter_ns() - start) / 1e9
     var correct = 0
     comptime N = 2000
-    for s in range(0, N, 500):
-        var xy = batch(test_x, test_y, [i for i in range(s, s + 500)], device)
-        var logits = model(xy[0]).values()
-        for r in range(500):
-            var best = 0
-            for c in range(10):
-                if logits[r * 10 + c] > logits[r * 10 + best]:
-                    best = c
-            correct += Int(best == Int(test_y[s + r]))
+    with device.no_grad():
+        for s in range(0, N, 500):
+            var xy = batch(test_x, test_y, [i for i in range(s, s + 500)], device)
+            var prediction = model(xy[0])
+            if prediction.requires_grad():
+                raise Error("evaluation retained a graph")
+            var logits = prediction.values()
+            for r in range(500):
+                var best = 0
+                for c in range(10):
+                    if logits[r * 10 + c] > logits[r * 10 + best]:
+                        best = c
+                correct += Int(best == Int(test_y[s + r]))
     print("test accuracy", Float64(correct) / N, "train", steps, "steps in", seconds, "s")
 
 
 def main() raises:
     var args = argv()
     var kind = String(args[1]) if len(args) > 1 else "linear"
-    var device = Device.gpu() if len(args) > 2 and args[2] == "gpu" else Device()
+    var backend = String(args[2]) if len(args) > 2 else "cpu"
+    if kind not in ["linear", "cnn"] or backend not in ["cpu", "gpu"] or len(args) > 5:
+        raise Error("usage: mnist [linear|cnn] [cpu|gpu] [steps] [max_norm]")
+    var device = Device(gpu=backend == "gpu", cache_bytes=128 << 20)
     var steps = Int(args[3]) if len(args) > 3 else 300
     var max_norm: Optional[Float32] = None
     if len(args) > 4:
         max_norm = Float32(Float64(args[4]))
     var dir = getenv("MNIST_DIR", getenv("HOME") + "/.cache/micromojo/mnist")
     var rng = RNG(0)
-    print(kind, "on", device.name())
+    print(kind, "on", device.name(), "compute", COMPUTE)
     if kind == "cnn":
         train(CNN(device, rng), device, steps, dir, max_norm)
     else:
