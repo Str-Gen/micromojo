@@ -113,6 +113,11 @@ through submission on the same stream.
 
 ## Devices and execution
 
+[CI](.github/workflows/ci.yml) runs `pixi run --locked test-cpu` and
+`pixi run --locked test-package` on Linux x86-64. The second check runs a
+consumer outside the source tree. The `micromojo-linux-64` artifact includes
+the precompiled module, its SHA256 checksum and the source commit.
+
 `Device()` uses MAX's CPU context. `Device.gpu()` requires an accelerator.
 Use `comptime if gpu_target_available():` before compiling accelerator-only
 work. This tests MAX's target table, including an explicit
