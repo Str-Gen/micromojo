@@ -47,6 +47,11 @@ def run(device: Device) raises:
             check[Bool(ta), Bool(tb)](device, 64, 48, 128, 2, -0.5)
             check[Bool(ta), Bool(tb)](device, 128, 64, 128, 2, 0)
             check[Bool(ta), Bool(tb)](device, 96, 64, 224, 2, 0.25)
+            # Both axes have partial tiles. K fills whole teams, including
+            # the last two slices when it is not divisible by 32.
+            check[Bool(ta), Bool(tb)](device, 68, 68, 144, 2, -0.5)
+            check[Bool(ta), Bool(tb)](device, 76, 84, 128, 1, 0.25)
+            check[Bool(ta), Bool(tb)](device, 73, 92, 48, 1, -0.25)
             # A second K panel, the last column panel and partial six-row tile.
             check[Bool(ta), Bool(tb)](device, 101, 80, 256, 1, -0.5)
             check[Bool(ta), Bool(tb)](device, 1, 5, 1, 1, 0)
@@ -80,6 +85,11 @@ def run(device: Device) raises:
     var bias = F([Float32(i) for i in range(24)], [24], device)
     var biased = left.matmul(right, transpose_a=True, bias=bias.copy())
     assert_equal(biased.values(), [Float32(i % 24) - 128.5 for i in range(2 * 16 * 24)])
+    var u = F.full([2, 69, 144], 1, device)
+    var w = F.full([2, 76, 144], 0.25, device)
+    var offset = F([Float32(i) for i in range(76)], [76], device)
+    var tail = u.matmul(w, transpose_b=True, bias=offset.copy())
+    assert_equal(tail.values(), [Float32(i % 76) + 36 for i in range(2 * 69 * 76)])
     # Two local slices on a partial tile, alone and within a longer split.
     check[True, False](device, 513, 257, 127, 1, -0.5)
     check[True, True](device, 53, 117, 401, 2, 0.25)

@@ -36,7 +36,7 @@ comptime _Vec = SIMD[.float32, 4]
 comptime BK = 8
 comptime _TILE = 32
 comptime _threads[size: Int, vec: Bool, ta: Bool] = (
-    (8 * size if vec else (128 if ta else 64)) if size <= _TILE else (size // 8) ** 2
+    (128 if vec or ta else 64) if size <= _TILE else (size // 8) ** 2
 )
 
 
@@ -180,7 +180,9 @@ def _multiply_tile[transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size
             var x = src.unsafe_offset(outer * row_step + inner * k_step)
             var y = dst.unsafe_offset(inner * pitch + outer)
             var fits = start + outer < extent
-            var valid = (along_k or fits) if vec else (fits and k_start + tile * BK + inner < k_stop)
+            # Small vector tiles can end partway through either outer axis.
+            # K always spans complete groups of slices on the vector paths.
+            var valid = (fits or (along_k and not small)) if vec else (fits and k_start + tile * BK + inner < k_stop)
             comptime if pipelined:
                 async_copy[4 * width, fill=Float32(0)](x, y, src_size=Int32(4 * width) if valid else Int32(0))
             else:
@@ -448,6 +450,10 @@ def gpu_gemm[ta: Bool, tb: Bool](
         def aligned(size: Int) {imm} -> Bool:
             return k % BK == m % (4 if ta else size) == n % (size if tb else 4) == 0
 
+        # A short product benefits from another wave of independent blocks
+        # before switching to the larger register tile.
+        if 4 * sms < tiles <= 8 * sms and 32 <= k <= 256 and aligned(64):
+            return launch[True, 64]()
         if k and (tiles > 4 * sms or (k > 1024 and tiles > sms)):
             if aligned(128):
                 return launch[True, 128]()
@@ -455,10 +461,11 @@ def gpu_gemm[ta: Bool, tb: Bool](
         # Reuse operands across a wider tile once there is enough work per SM.
         if aligned(64) and tiles * k >= 768 * sms:
             return launch[True, 64]()
-        # A short reduction with few outputs can spread over more blocks.
-        if 64 <= k <= 256 and k % 64 == m % 16 == n % 16 == 0 and 4 * tiles <= sms:
-            return launch[True, 16]()
-        if 32 <= k <= 256 and m % _TILE == n % _TILE == k % _TILE == 0:
+        # Only vector loads and stores need four-element alignment. The
+        # two (32²) or eight (16²) teams each consume whole BK slices.
+        if 32 <= k <= 256 and k % (2 * BK) == m % (4 if ta else 1) == n % 4 == 0:
+            if k % (8 * BK) == 0 and 2 * tiles <= sms:
+                return launch[True, 16]()
             return launch[True, _TILE]()
     return launch[False, _TILE]()
 
