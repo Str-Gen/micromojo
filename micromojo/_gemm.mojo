@@ -18,7 +18,7 @@ from max.gpu.sync import barrier
 from max.gpu.primitives import warp
 from max.gpu.host import DeviceAttribute, DeviceBuffer, DeviceContext
 from layout import Coord, TileTensor, row_major
-from .device import Device, _large_ampere, _load, _merge, _store, gpu_target_available, ptr
+from .device import Device, _ada, _large_ampere, _load, _merge, _store, gpu_target_available, ptr
 from ._mma import _BLOCK, _PACK, _pack_pair, _row_kernel
 from linalg.bmm import batched_matmul
 from linalg.gemv import gevm_kernel
@@ -168,7 +168,7 @@ def _multiply_tile[
     # An incomplete row panel can keep the vector loads of B.
     # The 8×16 register tile still requires full rows for contiguous A.
     comptime tail_rows = (
-        (default_accelerator()._is_sm_120x() or _large_ampere())
+        (default_accelerator()._is_sm_120x() or _ada() or _large_ampere())
         and not transpose_a and not wide and (size == 128 or bounded)
     )
     comptime tail_depth = bounded and transpose_a and not transpose_b
@@ -397,13 +397,15 @@ def gpu_gemm[ta: Bool, tb: Bool](
 ) raises -> Bool:
     """Return whether the kernel included the requested addend."""
     var ctx = device.gpu_context()
-    comptime sm120 = default_accelerator()._is_sm_120x()
+    # Ada and SM120 share the small output grids and the packing
+    # threshold. They differ on wide tiles for transposed A below.
+    comptime compact = default_accelerator()._is_sm_120x() or _ada()
     comptime large_ampere = _large_ampere()
-    comptime if not ta and (large_ampere or sm120):
+    comptime if not ta and (large_ampere or compact):
         # Each panel sees the same K-contiguous input many times. Pack it
         # once so both loaders can issue 16-byte copies to shared memory.
         var workspace = k * (m + n if tb else m)
-        if (batches == 1 and workspace <= device._state[].capacity and min(m, n) >= (2048 if sm120 else 1024)
+        if (batches == 1 and workspace <= device._state[].capacity and min(m, n) >= (2048 if compact else 1024)
             and 128 <= k <= min(m, n) and m % 128 == n % 128 == k % _PACK == 0):
             var left = _pack_pair[.float32](device, a, b, True, False, k, 0, m, m, 1, _PACK)
             comptime if tb:
@@ -513,7 +515,7 @@ def gpu_gemm[ta: Bool, tb: Bool](
         # On SM120 the regular tile can keep a ragged reduction local
         # once at least half the SMs have their own output block.
         var short = k <= 256 and default_accelerator()._is_sm_8x_or_newer()
-        var regular = vec or short or (sm120 and k <= 1024 and 2 * blocks > sms)
+        var regular = vec or short or (compact and k <= 1024 and 2 * blocks > sms)
         var local = size == 16 or height != size or (size == _TILE and regular)
         var splits = 1 if local else _tail_splits(blocks, slots, k, 3 * span // 2)
         comptime step = _depth[size, vec]
@@ -588,7 +590,7 @@ def gpu_gemm[ta: Bool, tb: Bool](
             if (sms < tiles <= (12 if small_tiles else 6) * sms and 32 <= k <= (1536 if partial else 1024)
                 and k % _depth[_TILE, True] == m % (4 if ta else 1) == n % 4 == 0):
                 return launch[True, _TILE]()
-        comptime if sm120 and not ta and not tb:
+        comptime if compact and not ta and not tb:
             # Halving the rows fills a wave without a split-K reduction.
             # Keep long products on square tiles if two splits already fit.
             if m >= 64 and k >= 512 and k % _depth[128, True] == n % 128 == 0:
@@ -603,11 +605,11 @@ def gpu_gemm[ta: Bool, tb: Bool](
         # Beyond the first wave a transposed right operand benefits
         # from splitting K on larger tiles sooner.
         var panels = tiles // 2
-        comptime tail_rows = (large_ampere or sm120) and not ta
+        comptime tail_rows = (large_ampere or compact) and not ta
         var aligned = (tail_rows or m % _height[64] == 0) and n % 64 == k % _depth[64, True] == 0
         var short = k <= 256 or (k <= 512 and (not tb or panels > 4 * sms))
         var filled = panels <= 2 * sms or (not tb and 7 * sms <= 2 * panels <= 8 * sms)
-        comptime minimum = 6 if sm120 else 7
+        comptime minimum = 6 if compact else 7
         if aligned and minimum * sms <= 4 * panels <= 24 * sms and 32 <= k <= 1024 and (short or filled):
             # Keep unconditional async copies for complete 32×64 panels.
             comptime if tail_rows:
@@ -619,7 +621,7 @@ def gpu_gemm[ta: Bool, tb: Bool](
             if k % _depth[128, True] == m % row_alignment == n % (128 if tb else 4) == 0:
                 # On SM120, transposed left panels stay faster with
                 # the regular tile, including the freshly packed inputs.
-                comptime if not tb and not (sm120 and ta):
+                comptime if not tb and not (default_accelerator()._is_sm_120x() and ta):
                     # The 8×16 register tile needs two blocks per SM.
                     # Fill at least 7/8 of the last wave, or split a
                     # smaller tail when K can pay for its partials.
@@ -643,7 +645,7 @@ def gpu_gemm[ta: Bool, tb: Bool](
                 return launch[True, _TILE]()
         # A partial wave of ragged products can expose four times as
         # many blocks without a separate split-K reduction.
-        if tiles <= (sms // 2 if sm120 else sms) and 32 <= k <= (1024 if sm120 else 512):
+        if tiles <= (sms // 2 if compact else sms) and 32 <= k <= (1024 if compact else 512):
             return launch[False, 16]()
     return launch[False, _TILE]()
 
