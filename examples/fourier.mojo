@@ -2,7 +2,9 @@
 
 from std.math import cos, sin
 from layout import Coord
-from micromojo import Tensor
+from max.gpu.host import DeviceAttribute, DeviceContext
+from max.gpu.primitives import warp
+from micromojo import Tensor, gpu_target_available
 
 comptime F = Tensor[.float32]
 
@@ -53,22 +55,44 @@ def fourier_mean(data: F, frequencies: F) raises -> F:
     var half = y.numel() // 2
     var scale = Float32(1 / Float64(n))
 
-    def apply[w: Int, al: Int = 1](c: Coord) {var}:
-        # Neighboring workers read consecutive channels at each sample.
-        # Each worker owns one real and one imaginary output.
-        comptime for j in range(w):
-            var worker = Int(c[0]) + j
-            var group, channel = divmod(worker, width)
-            var batch, k = divmod(group, count)
+    # Split long sample axes until there are two 256-thread blocks per SM.
+    # Keep adjacent channels together, even on a narrow grid. A single
+    # channel per warp can turn every load into a separate transaction.
+    var columns, chunks = 1, 1
+    comptime if gpu_target_available():
+        if data.device().is_gpu:
+            columns = DeviceContext[].default_device_info.warp_size
+            var gpu = data.device().gpu_context().device()
+            var target = 512 * gpu.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
+            while columns > 2 and n >= chunks * 128 and half * chunks < target:
+                columns //= 2
+                chunks *= 2
+    var span = (n + chunks - 1) // chunks
+
+    def apply[lanes: Int](row: Int, lane: Int) {var}:
+        var worker = row * columns + (lane & (columns - 1))
+        var start = lane // columns * span
+        var a, b = Float32(0), Float32(0)
+        var group, channel = divmod(worker, width)
+        var batch, k = divmod(group, count)
+        if worker < half:
             var freq = t[unsafe_offset=k]
-            var a, b = Float32(0), Float32(0)
-            for i in range(n):
+            for i in range(start, min(start + span, n)):
                 var angle = x[unsafe_offset=(batch * n + i) * width + channel] * freq
                 a += cos(angle)
                 b += sin(angle)
+        # All lanes participate. Sum adjacent sample ranges first, so
+        # the two halves of an aligned batch only meet in the last add.
+        comptime if lanes > 1:
+            var stride = columns
+            while stride < lanes:
+                a += warp.shuffle_xor(a, UInt32(stride))
+                b += warp.shuffle_xor(b, UInt32(stride))
+                stride *= 2
+        if lane < columns and worker < half:
             var index = (batch * width + channel) * count + k
             out[unsafe_offset=index] = a * scale
             out[unsafe_offset=index + half] = b * scale
 
-    data.device().launch(half, apply, cost=n * 8)
+    data.device().rows((half + columns - 1) // columns, n * 8, apply)
     return y.with_vjp([data.copy(), frequencies.copy()], _backward)

@@ -15,7 +15,10 @@ def check_moments(d: Device) raises:
     var rng = RNG(157)
     var freq = F32([-2.125, -0.5, 0, 0.125, 3], [5], d)
     var t = freq.values()
-    for n, width in [(1, 1), (7, 13), (64, 32), (259, 17), (513, 3)]:
+    for n, width in [
+        (1, 1), (7, 13), (64, 32), (127, 5), (128, 5), (259, 17),
+        (513, 3), (1024, 1), (2049, 7), (4097, 3),
+    ]:
         var data = rng.uniform([2, n, width], -4, 4, d)
         var result = fourier_mean(data, freq)
         var shape: List[Int] = [2, 2, width, len(t)]
@@ -42,6 +45,11 @@ def check_moments(d: Device) raises:
             assert_true(abs(Float64(dx[i]) - grad[i] / Float64(n)) < 3e-6)
         with d.no_grad():
             assert_true(not fourier_mean(data, freq).requires_grad())
+            # The full batch and both shards use 64-sample ranges.
+            if d.is_gpu and n == 1024:
+                var a = fourier_mean(data.narrow(1, 0, n // 2), freq)
+                var b = fourier_mean(data.narrow(1, n // 2, n // 2), freq)
+                assert_equal(((a + b) * 0.5).values(), values)
     with assert_raises():
         _ = fourier_mean(F32.full([2, 0, 3], 0, d), freq)
     with assert_raises():
