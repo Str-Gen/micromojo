@@ -266,10 +266,15 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
     elif default_accelerator()._is_sm_8x_or_newer():
         var t, stride = q.node[].shape[1], k.node[].shape[1]
         var s = prefix if prefix else stride
-        if not q.node[].device.is_gpu or min(t, s) < 128 or 0 < window < d:
+        if not q.node[].device.is_gpu or 0 < window < d:
+            return False
+        comptime sm120 = default_accelerator()._is_sm_120x()
+        var kv = k.node[].shape[2] // d
+        # A short noncausal grid can still fill the device across images
+        # and heads. Require enough rows to reuse a shared panel.
+        if min(t, s) < 128 and not (sm120 and not causal and heads == kv and 24 <= t <= s and s >= 32):
             return False
         var gpu = q.device().gpu_context().device()
-        comptime sm120 = default_accelerator()._is_sm_120x()
         # Bound local tiles, both streamed pairs and the score
         # exchange together, including the 56-row forward tile on SM120.
         comptime if d == 64:
@@ -278,7 +283,6 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
                 return False
         var sms = gpu.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
         var rows = q.numel() // d
-        var kv = k.node[].shape[2] // d
         var min_rows = 8 if d == 64 else 16
         comptime if default_accelerator()._is_sm_9x():
             # Full, unshared heads fill tiles earlier when K is at

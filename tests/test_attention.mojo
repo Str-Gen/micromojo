@@ -187,6 +187,12 @@ def check(device: Device) raises:
     compare(device, 17, 17, 32, True)
     compare(device, 63, 65, 33, True, 7)
     compare(device, 64, 64, 64, False)
+    # Short full and selected-query attention with enough independent
+    # heads for the tiled path, including a partial first panel.
+    compare(device, 24, 32, 64, False, heads=16, kv=16)
+    compare(device, 49, 147, 32, False, heads=16, kv=16)
+    compare(device, 98, 98, 64, False, heads=4, kv=4)
+    compare(device, 98, 196, 64, False, heads=4, kv=4)
     # Packed queries, shared heads and partial last tiles.
     compare(device, 576 if device.is_gpu else 1024, 1024, 64, False, heads=2)
     compare(device, 512, 576, 64, False, heads=2)
