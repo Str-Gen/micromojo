@@ -1437,8 +1437,22 @@ def _matmul_adjoint[compute: DType, dt: DType](
     ref node = res.node[]
     var ta, tb = Bool(node.args[0]), Bool(node.args[1])
     var grads = List[Optional[Tensor[dt]]](length=len(inputs), fill=None)
+
+    def product(i: Int, x: Tensor[dt], w: Tensor[dt], left: Bool, right: Bool) raises {imm} -> Tensor[dt]:
+        # Read any earlier contribution as the FP32 residual. The product
+        # owns fresh storage, so references to the old gradient stay valid.
+        ref p = node.parents[i][]
+        var prior = Optional[Tensor[dt]]()
+        if case .some(old) = p.grad:
+            prior = Tensor[dt](old.copy())
+        var result = x.matmul[compute](w, transpose_a=left, transpose_b=right, bias=prior)
+        # Consume it once, even when both operands are the same node.
+        # The normal backward loop installs the new gradient.
+        p.grad = None
+        return result^
+
     if node.parents[0][].tracked:
-        grads[0] = b.matmul[compute](g, transpose_a=tb, transpose_b=True) if ta else g.matmul[compute](b, transpose_b=not tb)
+        grads[0] = product(0, b, g, tb, True) if ta else product(0, g, b, False, not tb)
     if node.parents[1][].tracked:
         var x, dy = a.copy(), g.copy()
         if a.ndim() > b.ndim():
@@ -1446,7 +1460,7 @@ def _matmul_adjoint[compute: DType, dt: DType](
             var rows = node.args[2]
             x = a.reshape([rows, a.node[].shape[a.ndim() - 1]])
             dy = g.reshape([rows, g.node[].shape[g.ndim() - 1]])
-        grads[1] = dy.matmul[compute](x, transpose_a=True, transpose_b=ta) if tb else x.matmul[compute](dy, transpose_a=not ta)
+        grads[1] = product(1, dy, x, True, ta) if tb else product(1, x, dy, not ta, False)
     if len(inputs) == 3 and node.parents[2][].tracked:
         grads[2] = g._sum_to(inputs[2].node[].shape)
     return grads^

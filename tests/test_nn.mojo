@@ -525,9 +525,41 @@ def projection(device: Device) raises:
     assert_equal(rhs.grad().shape(), rhs.shape())
 
 
+def accumulate[compute: DType](device: Device) raises:
+    # A matrix can be the left operand, right operand and residual.
+    # Save the old gradients to detect an accidental in-place epilogue.
+    var x = F32([Float32(i % 7 - 3) / 8 for i in range(64)], [4, 4, 4], device, requires_grad=True)
+    var g = F32([Float32(i % 11 - 5) / 4 for i in range(64)], x.shape(), device)
+    var prior = F32.full(x.shape(), 0.125, device)
+    x.backward(prior)
+    var y = x.matmul[compute](x, transpose_a=True, transpose_b=True, bias=x.copy())
+    var left = x.detach().matmul(g, transpose_a=True, transpose_b=True)
+    var right = g.matmul(x.detach(), transpose_a=True, transpose_b=True)
+    var update = left + right + g
+    for step in range(2):
+        var old = x.grad()
+        var before = old.values()
+        y.backward(g)
+        assert_equal(old.values(), before)
+        assert_equal(x.grad().values(), (prior + update * Float64(step + 1)).values())
+    # Three projections share an intermediate, as in Q, K and V.
+    x.zero_grad()
+    var h = x * 2
+    var w = F32([Float32(i - 6) / 8 for i in range(16)], [4, 4], device, requires_grad=True)
+    var a = h.matmul[compute](w)
+    var b = h.matmul[compute](w, transpose_b=True)
+    var c = h.matmul[compute](w)
+    (a + b + c).backward(g)
+    var dw = h.detach().reshape([16, 4]).transpose() @ g.reshape([16, 4])
+    assert_equal(w.grad().values(), (dw * 2 + dw.transpose()).values())
+    assert_equal(x.grad().values(), ((g @ w.detach().transpose() * 2 + g @ w.detach()) * 2).values())
+
+
 def check(device: Device) raises:
     inference(device)
     projection(device)
+    accumulate[.float32](device)
+    accumulate[.bfloat16](device)
     maximum(device)
     pointwise(device)
     pointwise_conv(device)
