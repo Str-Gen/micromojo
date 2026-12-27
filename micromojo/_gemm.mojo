@@ -7,7 +7,6 @@ has its two stored dimensions exchanged. MAX may select a platform library.
 from std.math import align_up, ceildiv
 from std.algorithm import tile
 from std.sys import simd_width_of
-from .device import gpu_target_available
 from std.runtime import parallelism_level
 from max.gpu.host.info import default_accelerator
 from std.memory import ArcPointer, stack_allocation
@@ -18,7 +17,7 @@ from max.gpu.sync import barrier
 from max.gpu.primitives import warp
 from max.gpu.host import DeviceAttribute, DeviceBuffer, DeviceContext
 from layout import Coord, TileTensor, row_major
-from .device import Device, _load, _merge, _store, ptr
+from .device import Device, _large_ampere, _load, _merge, _store, gpu_target_available, ptr
 from ._mma import _BLOCK, _PACK, _pack_pair, _row_kernel
 from linalg.bmm import batched_matmul
 from linalg.gemv import gevm_kernel
@@ -394,9 +393,7 @@ def gpu_gemm[ta: Bool, tb: Bool](
     """Return whether the kernel included the requested addend."""
     var ctx = device.gpu_context()
     comptime sm120 = default_accelerator()._is_sm_120x()
-    comptime large_ampere = default_accelerator()._is_sm_8x() and (
-        DeviceContext[].default_device_info.shared_memory_per_multiprocessor >= 128 * 1024
-    )
+    comptime large_ampere = _large_ampere()
     comptime if not ta and (large_ampere or sm120):
         # Each panel sees the same K-contiguous input many times. Pack it
         # once so both loaders can issue 16-byte copies to shared memory.

@@ -33,6 +33,15 @@ def gpu_target_available() -> Bool:
     return try_default_accelerator_succeeds()
 
 
+def _large_ampere() -> Bool:
+    """Ampere targets with at least 128 KiB of shared memory per SM."""
+    comptime if gpu_target_available():
+        return default_accelerator()._is_sm_8x() and (
+            DeviceContext[].default_device_info.shared_memory_per_multiprocessor >= 128 * 1024
+        )
+    return False
+
+
 def _gpu_supports[dt: DType]() -> Bool:
     # Metal cannot lower FP64 arithmetic, even in an unused GPU branch.
     comptime if gpu_target_available():

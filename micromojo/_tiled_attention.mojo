@@ -8,9 +8,9 @@ from max.gpu import barrier, block_idx, grid_dim, thread_idx
 from max.gpu.memory import AddressSpace, async_copy, async_copy_commit_group, async_copy_wait_group, external_memory
 from max.gpu.primitives import warp
 from max.gpu.sync import syncwarp
-from max.gpu.host import DeviceAttribute, DeviceContext
+from max.gpu.host import DeviceAttribute
 from max.gpu.host.info import default_accelerator
-from .device import gpu_target_available
+from .device import _large_ampere, gpu_target_available
 from .tensor import Tensor
 
 comptime F = Tensor[.float32]
@@ -359,9 +359,7 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
                     if ceildiv(tiles(24), 3 * sms) < waves:
                         launch[3]()
                         return True
-        comptime large_ampere = default_accelerator()._is_sm_8x() and (
-            DeviceContext[].default_device_info.shared_memory_per_multiprocessor >= 128 * 1024
-        )
+        comptime large_ampere = _large_ampere()
         comptime if large_ampere or sm120:
             def waves(size: Int) {imm} -> Int:
                 return ceildiv(tiles(size), sms)

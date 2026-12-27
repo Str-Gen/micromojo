@@ -1,6 +1,6 @@
 """GPU operand packing, row products and BF16 Tensor Core products with FP32 accumulation."""
 
-from .device import Device, Ptr, _merge, ptr
+from .device import Device, Ptr, _large_ampere, _merge, ptr
 from max.gpu.compute.mma import mma
 from std.memory import ArcPointer
 from std.math import align_up, ceildiv
@@ -305,7 +305,7 @@ def _product(
             issue[side, False]()
 
     comptime info = DeviceContext[].default_device_info
-    comptime if default_accelerator()._is_sm_8x() and info.shared_memory_per_multiprocessor >= 128 * 1024:
+    comptime if _large_ampere():
         # Two four-stage 128² blocks fit per SM. Only change the tile when
         # neither operand has padding so the packed batch strides agree.
         if m % 128 == n % 128 == m % tile == n % tile == 0:
