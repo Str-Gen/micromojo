@@ -146,6 +146,9 @@ def check(device: Device) raises:
     compare(device, 512, 576, 64, False, heads=2)
     compare(device, 144, 272, 32, False, heads=4, kv=2)
     compare(device, 176, 144, 64, False, heads=4, kv=2)
+    # Multiple panels and multiple query heads add to each KV gradient.
+    compare(device, 272, 528, 32, False, heads=4, kv=1)
+    compare(device, 528, 272, 64, False, only=2, heads=4, kv=2)
     compare(device, 513, 512, 64, False)
     panel_peaks(device)
     if device.is_gpu:

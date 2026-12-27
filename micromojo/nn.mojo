@@ -263,7 +263,7 @@ def scaled_dot_product_attention(
             # transpose that schedule for the key and value gradients.
             if not q.node[].device.is_gpu and not causal and min(t, s) >= 128 and t % 16 == s % 16 == 0:
                 if d == 32:
-                    return online[32, 8, 4, host_panels=True](q, k, v, causal, window, heads, causal_block_size)
+                    return online[32, 8, 8, host_panels=True](q, k, v, causal, window, heads, causal_block_size)
                 if d == 64:
                     return online[64, 8, 8, host_panels=True](q, k, v, causal, window, heads, causal_block_size)
         if d == 64 and not causal and t % 64 == s % 128 == 0 and min(t, s) >= (512 if q.node[].device.is_gpu else 1024):

@@ -97,14 +97,40 @@ def _products[pack: Int, d: Int, tile: Int](
 
 
 @inline(.always)
+def _weighted_sum[d: Int, pack: Int, block: Int, normalize: Bool](
+    weights: MutPointer[Float32, _], values: Ptr[.float32], y: Ptr[.float32],
+    base: Int, first: Int, heads: Int, kv: Int, length: Int, add: Bool, final: Bool,
+    adjust: StaticTuple[Float32, pack], denom: StaticTuple[Float32, pack],
+):
+    comptime stripe, unroll = 32, 2
+    comptime W = SIMD[.float32, stripe]
+    # Keep two vector accumulators per row. Each task owns its
+    # output rows, so it can store partial sums there between panels.
+    comptime for col in range(0, d, stripe):
+        var acc = StaticTuple[W, pack](fill=0)
+        if add:
+            comptime for p in range(pack):
+                acc[p] = y.unsafe_offset((base + p * heads) * d + col).unsafe_load[width=stripe]() * adjust[p]
+        for j in range(0, length, unroll):
+            comptime for u in range(unroll):
+                var row = first + (j + u) * kv
+                var v = values.unsafe_offset(row * d + col).unsafe_load[width=stripe]()
+                comptime for p in range(pack):
+                    acc[p] = v.fma(W(weights[unsafe_offset=p * block + j + u]), acc[p])
+        comptime for p in range(pack):
+            if normalize and final:
+                acc[p] *= 1 / denom[p]
+            y.unsafe_offset((base + p * heads) * d + col).unsafe_store(acc[p])
+
+
+@inline(.always)
 def _host_forward[d: Int, pack: Int](
     q: Ptr[.float32], columns: Ptr[.float32], values: Ptr[.float32], y: Ptr[.float32], stats: Ptr[.float32],
     base: Int, first: Int, heads: Int, kv: Int, s: Int, tracked: Bool,
 ):
     """Normalize one panel at a time, keeping only the running output between panels."""
-    comptime block, stripe, unroll = 512, 32, 2
+    comptime block = 512
     comptime V = SIMD[.float32, 16]
-    comptime W = SIMD[.float32, stripe]
     comptime scale = Float32(1 / sqrt(Float64(d)))
     var weights = stack_allocation[block * pack, Float32, alignment=64]()
     var denom = StaticTuple[Float32, pack](fill=0)
@@ -133,23 +159,10 @@ def _host_forward[d: Int, pack: Int](
                 ptr.unsafe_store[alignment=64](probs)
                 total += probs
             denom[p] = denom[p] * adjust[p] + total.reduce_add()
-        # Keep two vector accumulators per query. Each task owns its
-        # rows of Y, so it can store partial sums there between panels.
-        comptime for col in range(0, d, stripe):
-            var acc = StaticTuple[W, pack](fill=0)
-            if begin:
-                comptime for p in range(pack):
-                    acc[p] = y.unsafe_offset((base + p * heads) * d + col).unsafe_load[width=stripe]() * adjust[p]
-            for j in range(0, length, unroll):
-                comptime for u in range(unroll):
-                    var row = first + (begin + j + u) * kv
-                    var v = values.unsafe_offset(row * d + col).unsafe_load[width=stripe]()
-                    comptime for p in range(pack):
-                        acc[p] = v.fma(W(weights[unsafe_offset=p * block + j + u]), acc[p])
-            comptime for p in range(pack):
-                if begin + length == s:
-                    acc[p] *= 1 / denom[p]
-                y.unsafe_offset((base + p * heads) * d + col).unsafe_store(acc[p])
+        _weighted_sum[d, pack, block, True](
+            weights, values, y, base, first + begin * kv, heads, kv, length,
+            Bool(begin), begin + length == s, adjust, denom,
+        )
     if tracked:
         comptime for p in range(pack):
             var row = base + p * heads
@@ -296,8 +309,58 @@ def _backward[width: Int, pack: Int, host_panels: Bool](y: F, dy: F, inputs: Lis
                     right_panel = _panels(dy) if by_key else _panels(v)
         var a, b = left_panel.unsafe_ptr(), right_panel.unsafe_ptr()
 
+        var left, right = (pq, g) if by_key else (pk, pv)
+
+        def panel_sweep(base: Int, first: Int, delta: SIMD[.float32, pack]) {imm}:
+            # Two 8 KiB panels hold P and dS. Recompute each exactly
+            # once per sweep before streaming dY, Q or K in stripes.
+            comptime chunk = 256
+            comptime T = SIMD[.float32, 16]
+            var probs = stack_allocation[chunk * pack if by_key else 1, Float32, alignment=64]()
+            var coeff = stack_allocation[chunk * pack, Float32, alignment=64]()
+            var unit = StaticTuple[Float32, pack](fill=1)
+            for head in range(copies):
+                for begin in range(0, inner, chunk):
+                    var length = min(chunk, inner - begin)
+                    var off = first + begin * targets + head
+                    for j in range(0, length, 16):
+                        var other = off + j * targets
+                        var scores = _products[pack, width, 16](pk if by_key else pq, a, base, other, sources, targets)
+                        var dp = StaticTuple[T, pack](fill=0)
+                        if not by_key or need_k:
+                            dp = _products[pack, width, 16](pv if by_key else g, b, base, other, sources, targets)
+                        var peak, inv, deltas = T(0), T(0), T(0)
+                        # For dK/dV the 16 lanes refer to different queries.
+                        # For dQ they share the statistics of one query.
+                        comptime if by_key:
+                            comptime for u in range(16):
+                                var offset = (other + u * targets) * 3
+                                peak[u] = ps[unsafe_offset=offset]
+                                inv[u] = ps[unsafe_offset=offset + 1]
+                                if need_k:
+                                    deltas[u] = ps[unsafe_offset=offset + 2]
+                        comptime for p in range(pack):
+                            comptime if not by_key:
+                                var offset = (base + p * sources) * 3
+                                peak, inv, deltas = T(ps[unsafe_offset=offset]), T(ps[unsafe_offset=offset + 1]), T(delta[p])
+                            var weight = exp((scores[p] - peak) * scale) * inv
+                            if by_key and need_v:
+                                probs.unsafe_offset(p * chunk + j).unsafe_store[alignment=64](weight)
+                            if not by_key or need_k:
+                                var factor = weight * (dp[p] - deltas) * scale
+                                coeff.unsafe_offset(p * chunk + j).unsafe_store[alignment=64](factor)
+                    var add = head > 0 or begin > 0
+                    if by_key and need_v:
+                        _weighted_sum[width, pack, chunk, False](
+                            probs, g, gv, base, off, sources, targets, length, add, False, unit, unit,
+                        )
+                    if not by_key or need_k:
+                        _weighted_sum[width, pack, chunk, False](
+                            coeff, left, gk if by_key else gq, base, off, sources, targets, length, add, False, unit, unit,
+                        )
+
         def visit[lanes: Int](row: Int, lane: Int) {var}:
-            comptime depth = (16 if host_panels else 4) if width and lanes == 1 else (2 if width and pack == 1 else 1)
+            comptime depth = 4 if width and lanes == 1 else (2 if width and pack == 1 else 1)
             comptime team = min(lanes, capacity // 8)
             comptime groups = lanes // team
             comptime w = capacity // team
@@ -327,7 +390,8 @@ def _backward[width: Int, pack: Int, host_panels: Bool](y: F, dy: F, inputs: Lis
                 return
             # Evaluate a group of dot products before updating the row gradients.
             comptime Scores = SIMD[.float32, depth]
-            var left, right = (pq, g) if by_key else (pk, pv)
+            comptime if host_panels:
+                return panel_sweep(base, first, delta)
             for head in range(copies):
                 for start in range(lo, hi, groups * depth):
                     var rows = StaticTuple[Int, depth](fill=0)
@@ -337,15 +401,9 @@ def _backward[width: Int, pack: Int, host_panels: Bool](y: F, dy: F, inputs: Lis
 
                     var products = StaticTuple[Scores, pack](fill=0)
                     var weights = StaticTuple[Scores, pack](fill=0)
-                    comptime if host_panels:
-                        products = _products[pack, width, depth](pk if by_key else pq, a, base, rows[0], sources, targets)
-                        if not by_key or need_k:
-                            weights = _products[pack, width, depth](pv if by_key else g, b, base, rows[0], sources, targets)
                     comptime for p in range(pack):
-                        var scores, dp = products[p], weights[p]
-                        comptime if not host_panels:
-                            scores = _dots[width, team](local[p], left, rows, d, col)
-                            dp = _dots[width, team](paired[p], right, rows, d, col)
+                        var scores = _dots[width, team](local[p], left, rows, d, col)
+                        var dp = _dots[width, team](paired[p], right, rows, d, col)
                         var inv, deltas = Scores(0), Scores(delta[p])
                         comptime for u in range(depth):
                             var offset = (rows[u] if by_key else base + p * sources) * 3
