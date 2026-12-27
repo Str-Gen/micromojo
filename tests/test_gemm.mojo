@@ -156,6 +156,9 @@ def run(device: Device) raises:
     check[True, True](device, 64, 68, 640, 1, -0.25)
     check[False, True](device, 65, 131, 581, 12, 0.25)
     if not device.is_gpu:
+        # Single-row stripes split across workers, including scalar tails.
+        check[False, False](device, 1, 1024, 1024, 1, 0)
+        check[True, False](device, 1, 515, 1023, 1, 0)
         # Short projections with a final single vector and partial row groups.
         check[False, False](device, 43, 144, 37, 1, 0)
         check[False, False](device, 133, 16, 97, 1, 0)

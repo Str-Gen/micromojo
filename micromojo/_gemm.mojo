@@ -704,7 +704,11 @@ def _outer[single: Bool, transpose_a: Bool = True](
 ) raises:
     """Reuse each row of B across a small group of output rows."""
     comptime w = simd_width_of[DType.float32]()
-    var stride = 128 if single and n * k >= 1 << 19 else n
+    var stride = n
+    if single and n * k >= 1 << 19:
+        # Give each wide-SIMD worker one contiguous stripe where possible.
+        # Keep at least one full register tile per task.
+        stride = max(128, align_up(ceildiv(n, parallelism_level()), w)) if w == 16 else 128
     var rows = 4 if transpose_a and m < 64 else 12
     comptime if not transpose_a:
         stride = 64 if n >= 128 and m <= 128 else n
@@ -723,7 +727,7 @@ def _outer[single: Bool, transpose_a: Bool = True](
                 c.unsafe_offset((row + j) * n + col).unsafe_store(acc[j])
 
         comptime if single:
-            tile[[8 * w, w, 1], [1]](t * stride, 0, min(n, (t + 1) * stride), 1, work)
+            tile[[8 * w, 4 * w, w, 1], [1]](t * stride, 0, min(n, (t + 1) * stride), 1, work)
         elif not transpose_a:
             var i, j = divmod(t, across)
             tile[[2 * w, w], [12, 6, 1]](
