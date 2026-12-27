@@ -40,20 +40,49 @@ def collect(directory, output):
                 raise ValueError(f"{path} has invalid samples")
             writer.writerow([device, precision, engine, *label, trial or 1,
                              *(series[k] for k in ["warm_ms", *WINDOWS, "loss"])])
+    stream.seek(0)
+    _groups(stream)
     raw = stream.getvalue().encode()
     output.write_bytes(gzip.compress(raw, mtime=0) if output.suffix == ".gz" else raw)
 
 
-def summarize(path):
+def _groups(file):
+    """Reject missing cases or trials before a fast reference can drop out."""
     groups = defaultdict(dict)
-    with (gzip.open if path.suffix == ".gz" else open)(path, "rt") as file:
-        for row in csv.DictReader(file):
-            key = tuple(row[k] for k in HEADER[:6])
-            if row["trial"] in groups[key]:
-                raise ValueError(f"duplicate trial for {key}")
-            groups[key][row["trial"]] = row
+    layouts = defaultdict(dict)
+    reader = csv.DictReader(file)
+    if reader.fieldnames != HEADER:
+        raise ValueError("unexpected step archive header")
+    for row in reader:
+        key = tuple(row[k] for k in HEADER[:6])
+        device, precision, engine, *case = key
+        trial = int(row["trial"])
+        if trial < 1 or trial in groups[key]:
+            raise ValueError(f"duplicate or invalid trial {trial} for {key}")
+        if (not all(math.isfinite(float(row[k])) for k in HEADER[7:])
+                or float(row["warm_ms"]) < 0 or min(float(row[k]) for k in WINDOWS) <= 0):
+            raise ValueError(f"invalid samples for {key} trial {trial}")
+        groups[key][trial] = row
+        # An explicitly disqualified measurement remains visible in the
+        # archive under invalid-<engine>. It never enters the reference set.
+        cases = layouts[device, precision, engine.removeprefix("invalid-")]
+        if cases.setdefault(tuple(case), engine) != engine:
+            raise ValueError(f"conflicting eligibility for {key}")
     if not groups:
         raise ValueError("no measurements under device/precision/engine[.trial].csv")
+    for label, cases in layouts.items():
+        if cases.keys() != CASES:
+            raise ValueError(f"incomplete or unexpected cases for {label}")
+    schedules = {}
+    for key, trials in groups.items():
+        if max(trials) != len(trials) or trials.keys() != schedules.setdefault(key[:2], trials.keys()):
+            raise ValueError(f"unmatched trials for {key}")
+    return groups
+
+
+def summarize(path):
+    with (gzip.open if path.suffix == ".gz" else open)(path, "rt") as file:
+        groups = _groups(file)
     for key, trials in groups.items():
         times = sorted(float(row[k]) for row in trials.values() for k in WINDOWS)
         med = stats.median(times)
