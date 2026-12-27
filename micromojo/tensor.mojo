@@ -11,7 +11,7 @@ from std.memory import ArcPointer, unsafe_memcpy
 from std.sys import simd_width_of, size_of
 from std.sys.info import is_gpu, is_nvidia_gpu
 from max.gpu.host.info import default_accelerator
-from .device import gpu_target_available
+from .device import _apply_spans, _Span, gpu_target_available
 from max.gpu.host import DeviceBuffer
 from max.gpu import WARP_SIZE
 from max.gpu.primitives import block, warp
@@ -19,6 +19,14 @@ from layout import Coord
 from .device import _load, _merge, _store, Device, Dims, MAX_RANK, Ptr, dims, offset, ptr, strides_for
 from ._gemm import gemm, grouped_gemm
 from ._mma import bf16_gemm
+
+
+@fieldwise_init
+struct _Slice(TrivialRegisterPassable):
+    var ptr: Ptr[.float32]
+    var start: Int
+    var width: Int
+
 
 # Pointwise opcodes. The reverse rules reuse the same pointwise kernels.
 comptime ADD, SUB, MUL, DIV = 1, 2, 3, 4
@@ -902,13 +910,46 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
                 raise Error("cat axis too large")
             total += shape[a]
         shape[a] = total
-        var strides = strides_for(shape)
         var res = Self.unsafe_empty(first.device(), shape^)
-        var base = 0
-        for x in parts:
-            res._move[True](x, strides, base)
-            base += x.node[].shape[a] * strides[MAX_RANK - first.ndim() + a]
+        res._concatenate[True](parts, a)
         return first._result(res^, CAT, parts, [a])
+
+    def _concatenate[write: Bool](self, parts: List[Self], axis: Int) raises:
+        """Join disjoint slices or reverse the copy into their separate gradients."""
+        if not self.numel():
+            return
+        var strides = strides_for(self.node[].shape)
+        var inner = strides[MAX_RANK - self.ndim() + axis]
+        var base = 0
+        comptime if Self.dtype == .float32:
+            if self.node[].device.is_gpu and inner % 4 == 0 and len(parts) > 1:
+                # Flatten each input to rows. Four consecutive values
+                # always belong to one row, even across unequal slices.
+                var joined = rebind[Ptr[.float32]](self.unsafe_ptr())
+                var width = self.node[].shape[axis] * inner
+
+                def part(i: Int) raises {mut base, imm} -> _Span[_Slice]:
+                    var n = parts[i].node[].shape[axis] * inner
+                    var chunk = _Slice(rebind[Ptr[.float32]](parts[i].unsafe_ptr()), base, n)
+                    base += n
+                    return _Span[_Slice](chunk, parts[i].numel())
+
+                def transfer[w: Int](chunk: _Slice, i: Int) {var}:
+                    var row, col = divmod(i, chunk.width)
+                    var a = chunk.ptr.unsafe_offset(i)
+                    var b = joined.unsafe_offset(row * width + chunk.start + col)
+                    comptime if write:
+                        b.unsafe_store(a.unsafe_load[width=w]())
+                    else:
+                        a.unsafe_store(b.unsafe_load[width=w]())
+
+                var i = 0
+                while i < len(parts):
+                    i = _apply_spans[4, _Slice](self.node[].device, i, len(parts), part, transfer)
+                return
+        for x in parts:
+            self._move[write](x, strides, base)
+            base += x.node[].shape[axis] * inner
 
     @staticmethod
     def stack(parts: List[Self], axis: Int = 0) raises -> Self:
@@ -1329,13 +1370,9 @@ def _adjoint[dt: DType](
         gx._move[True](g, strides_for(a.node[].shape), args[0])
         return [gx^]
     if op == CAT:
-        var grads = List[Optional[Tensor[dt]]]()
-        var start = 0
-        for x in p:
-            var length = x.node[].shape[args[0]]
-            grads.append(g.narrow(args[0], start, length))
-            start += length
-        return grads^
+        var blocks = [Tensor[dt].unsafe_empty(g.device(), x.shape()) for x in p]
+        g._concatenate[False](blocks, args[0])
+        return [Optional[Tensor[dt]](x.copy()) for x in blocks]
     if op == PERMUTE:
         var inverse = List[Int](length=len(args), fill=0)
         for i in range(len(args)):

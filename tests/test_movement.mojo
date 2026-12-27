@@ -85,7 +85,36 @@ def check_runs(device: Device) raises:
     expect(table.grad(), [Float32(4 * (i - 2)) for i in range(15)])
 
 
+def check_cat(device: Device) raises:
+    # Cross multiple groups of four with empty intervals and a repeated
+    # trainable tensor. A direct host copy supplies the nonuniform VJP.
+    var data = [Float32(i) for i in range(3 * 2 * 4)]
+    var x = F32(data, [3, 2, 4], device, requires_grad=True)
+    var y = F32.full([3, 1, 4], -1, device)
+    var empty = F32([], [3, 0, 4], device)
+    var parts: List[F32] = [
+        empty.copy(), x.copy(), y.copy(), empty.copy(), y.copy(), y.copy(), x.copy(), empty.copy(), x.copy(),
+    ]
+    var joined = F32.cat(parts, axis=1)
+    var values = List[Float32]()
+    var grad = List[Float32](length=len(data), fill=0)
+    for row in range(3):
+        for part in parts:
+            var width = part.shape()[1] * 4
+            for j in range(width):
+                if width == 8:
+                    grad[row * 8 + j] += Float32(len(values))
+                    values.append(data[row * 8 + j])
+                else:
+                    values.append(-1)
+    expect(joined, values)
+    joined.backward(F32([Float32(i) for i in range(len(values))], joined.shape(), device))
+    expect(x.grad(), grad)
+    expect(F32.cat([empty.copy(), empty.copy()], 1), [])
+
+
 def check(device: Device) raises:
+    check_cat(device)
     check_patches(device)
     check_runs(device)
     for width in [1, 7, 8, 11, 32, 63]:
