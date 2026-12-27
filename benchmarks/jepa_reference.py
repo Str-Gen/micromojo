@@ -42,7 +42,7 @@ def measure(mode, full):
     b, side = args.batch, args.side
     n = side * side
     train = mode == "train"
-    graph = args.engine == "graph"
+    graph = args.engine.endswith("graph")
     uniform = sampler(42)
     x = torch.tensor(uniform((b, n, 48), 1), device=device)
     pos, pred_pos = positions(side, 128), positions(side, 64)
@@ -70,11 +70,10 @@ def measure(mode, full):
     if train:
         opt = torch.optim.AdamW(params, lr=1e-4, fused=device == "cuda", capturable=graph)
 
-    def step():
+    def compute():
         if mode == "encoder":
             return (norm(block(x @ enc[0] + pos, enc[1:])),)
         if train:
-            opt.zero_grad(set_to_none=True)
             z = x @ teacher[0] + pos
             y = norm(block(z, teacher[1:]))[rows, ids] if full else norm(block(z, teacher[1:], z[rows, ids]))
             y = y.reshape(2 * b, n // 4, 128)
@@ -86,12 +85,23 @@ def measure(mode, full):
         if not train:
             return (output,)
         loss = F.smooth_l1_loss(output, y)
-        loss.backward()
-        opt.step()
+        return (y, output, loss) if args.verify else (loss,)
+
+    if args.engine == "compile-graph":
+        compute = torch.compile(compute, dynamic=False, fullgraph=True)
+    if train:
+        advance = torch.compile(opt.step, dynamic=False) if args.engine == "compile-graph" else opt.step
+
+    def step():
+        if not train:
+            return compute()
+        opt.zero_grad(set_to_none=True)
+        result = compute()
+        result[-1].backward()
+        advance()
         with torch.no_grad():
-            torch._foreach_mul_(teacher, .99)
-            torch._foreach_add_(teacher, enc, alpha=.01)
-        return y, output, loss
+            torch._foreach_lerp_(teacher, enc, .01)
+        return result
 
     def snapshot(index, result):
         tensors = list(result)
@@ -157,7 +167,7 @@ def measure(mode, full):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("engine", choices=["cpu", "gpu", "graph"])
+    parser.add_argument("engine", choices=["cpu", "gpu", "graph", "compile-graph"])
     parser.add_argument("--reps", type=int, default=4)
     parser.add_argument("--side", type=int, default=14)
     parser.add_argument("--batch", type=int, default=4)
