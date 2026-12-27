@@ -146,3 +146,52 @@ training equivalence or a speed comparison across frameworks.
 pixi run --locked mojo build -O3 -I . -I examples benchmarks/jepa_audit.mojo -o build/jepa-audit
 taskset -c 43,91 python benchmarks/jepa_audit.py build/audit.csv --scratch /dev/shm
 ```
+
+## RTX PRO 4500 Blackwell
+
+[Initial windows](results/blackwell-jepa-precision.csv.gz) · [Repeat](results/blackwell-jepa-precision-repeat.csv.gz) ·
+[Snapshot checks for both](results/blackwell-jepa-precision.checks.csv) · [Stage audit](results/blackwell-jepa-audit.csv)
+
+GPULab cluster 104, driver 615.71.09, GPU 1, Xeon w5-3535X, logical
+CPUs 17 and 37. Use the same three-binary commands as above with
+`CUDA_VISIBLE_DEVICES=1`. Build the original mixed version at `b4e80c5`
+and both newer binaries with the library at `3648193`. Use the CUDA
+12.8 build of PyTorch 2.8 for the audit.
+
+The first sweep shared CPU cores with the build queue. It improved
+18/18 inference and 9/9 training medians over the earlier mixed build,
+by 1.045× and 1.029× in geometric mean. Several training tails were
+long, including 2,982 µs p95 against 2,330 µs median at 576 patches
+and width 768. We repeated the run with compilation on separate
+cores. Below are **repeat medians in µs for FP32 / original mixed /
+updated mixed**, then the updated mixed training p95.
+
+| Width | Patches | Encoder | Predict | Train | Train p95 |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 64 | 31.0 / 28.9 / 27.3 | 57.7 / 51.3 / 47.2 | 194.9 / 170.3 / 164.0 | 164.1 |
+| 128 | 196 | 54.8 / 49.5 / 47.4 | 76.1 / 78.2 / 76.0 | 289.2 / 285.0 / 276.8 | 276.9 |
+| 128 | 576 | 100.7 / 86.3 / 82.2 | 114.8 / 112.9 / 104.1 | 467.4 / 468.9 / 446.8 | 448.5 |
+| 384 | 64 | 83.3 / 51.3 / 48.2 | 105.4 / 87.4 / 82.1 | 373.2 / 307.1 / 289.6 | 290.1 |
+| 384 | 196 | 187.5 / 97.3 / 94.5 | 196.2 / 146.9 / 142.9 | 846.2 / 590.9 / 580.1 | 580.8 |
+| 384 | 576 | 435.2 / 276.5 / 265.4 | 352.4 / 232.7 / 219.7 | 1,550.9 / 980.2 / 965.7 | 984.1 |
+| 768 | 64 | 182.9 / 98.0 / 94.4 | 204.0 / 119.2 / 112.9 | 992.2 / 722.9 / 710.8 | 711.7 |
+| 768 | 196 | 533.8 / 214.6 / 212.2 | 552.4 / 310.7 / 306.5 | 2,449.1 / 1,410.3 / 1,422.8 | 1,450.6 |
+| 768 | 576 | 1,104.4 / 609.9 / 588.8 | 939.6 / 501.3 / 487.6 | 4,064.3 / 2,392.1 / 2,350.2 | 2,368.1 |
+
+The repeat reached 1.045× for inference and 1.026× for training over
+the original mixed build. Training at 196 patches and width 768 was
+0.9% slower. Against FP32 the ratios were 1.524× and 1.364×, at the
+cost of changing precision.
+
+Both runs gave identical check files. Every one of the 251,982,866
+values per comparison was bitwise equal for eager versus replay in
+each precision and between the two BF16 implementations. Across
+precisions, 14,049,402 values exceeded the FP32 band, with maximum
+absolute change 0.009868 and maximum loss change 0.000166 rounded up.
+
+All 30,132,480 input-matched PyTorch stage comparisons passed, with
+maximum error below `5.61e-6`. The independent forward passes again
+changed some BF16 inputs at the first layer normalization (2, 15 and
+103 values at the three sizes). The final encoder outputs had 1,032,
+36,795 and 326,324 values outside the FP32 band. The largest absolute
+difference was below 0.00243.
