@@ -358,6 +358,39 @@ CUDA_VISIBLE_DEVICES=1 taskset -c 17,37 python3 -S benchmarks/short_attention.py
 python3 -S benchmarks/short_attention.py benchmarks/results/blackwell-attention-cutoff.csv.gz --sms 82
 ```
 
+## Repeat checks after the image optimizations
+
+[Five workloads](results/blackwell-classic-repeat.csv.gz) · [Square products](results/blackwell-products-repeat.csv.gz)
+
+GPU 0 and CPUs 16 and 36 repeated [the original five workloads](gpulab-steps.md#after-tuning-the-rectangular-products-and-adamw)
+and the [same-precision cuBLAS comparison](#comparing-the-same-arithmetic)
+at `6e0508f`. The two archives prepend trial and binary name to each
+raw row. We rotated the binaries across three trials, with seven
+synchronized windows of 64 replays or eight square products each.
+
+In [replay](replay.mojo), `rclassic` and `rf` are FP32 at `939a527` and
+`6e0508f`. The mixed pair `rbb` and `rbf` use `94ee0ef` and `6e0508f`
+with `-D BF16=1`. All 18,053,586 snapshot values in each pair matched
+bit for bit. FP32 throughput ratios against the earlier build were
+1.0014× for training and 1.0028× for inference. Mixed ratios were
+0.9966× and 1.0001×. The largest slowdown was mixed ragged MLP
+training, 33.97 to 34.86 µs.
+
+For square products `prdclassic` is `939a527` and `pf` is `6e0508f`.
+All products passed the dyadic input check. These are cuBLAS median
+time divided by Mojo median time from `pf`, including operand
+conversion in both BF16 times.
+
+| Side | FP32 NN | FP32 NT | FP32 TN | BF16 NN | BF16 NT | BF16 TN |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1,024 | 1.075 | 1.174 | 0.977 | 1.116 | 1.143 | 1.100 |
+| 2,048 | 1.029 | 1.129 | 1.038 | 0.980 | 0.999 | 0.982 |
+| 4,096 | 1.003 | 1.133 | 1.013 | 1.027 | 1.050 | 1.012 |
+
+All 12 larger cases again met the 95% target. Unlike the first test
+on GPU 1, cuBLAS led all three BF16 layouts at 2,048 on this device.
+The largest gap was 139.03 versus 141.91 µs for NN.
+
 ## Device checks
 
 The aggregate suite at `9655763` passed on the host CPU and GPU.

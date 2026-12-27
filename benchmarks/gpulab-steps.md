@@ -46,8 +46,10 @@ five-workload training mean never reached 3× the starting version.
 The CPU cleared the 1.25× training target against references, and mixed
 inference cleared 1.20× on A100 and Blackwell. Every run missed at least
 one p95 target. The library grew from 4,063 physical Mojo lines at
-`8952468` to 5,530 in 13 files at `9655763`, above the 4,000-line goal.
-This count excludes tests, examples and benchmarks.
+`8952468` to 5,530 at `9655763` and 5,576 at `6e0508f`, above the
+4,000-line goal. This count includes all 13 library files and excludes
+tests, examples and benchmarks. See the [later Blackwell repeat](blackwell.md#repeat-checks-after-the-image-optimizations)
+for the effect of image optimizations on the five workloads.
 
 ## H200 NVL
 
