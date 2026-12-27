@@ -412,3 +412,50 @@ do
     done
 done
 ```
+
+### Preallocated inference prefixes
+
+[A100 windows and storage](results/a100-rollout.csv.gz) · [Rollout harness](jepa_rollout.mojo)
+
+Here both versions project each action step once. One appends the next
+keys and values with `Tensor.cat`. The other allocates `KVCache` for the
+entire rollout, then writes only the new rows. Both compute all predicted
+frames. The batch has four sequences, 64 visual queries per frame and two
+additional condition tokens per step. This run uses the FP32 action model
+from `372bc78` with the original host initialization from `d92baa2`.
+Initialization is outside the graph.
+
+Times are **median / p95 µs** per complete rollout, with 16 replays
+per window. Storage measures the sum of buffer sizes retained by the
+recording, including intermediate results and workspace. It excludes
+parameters and inputs allocated before capture, allocator overhead,
+and runtime graph metadata.
+
+| Steps | Append | Preallocate | Append MiB | Preallocate MiB |
+|---:|---:|---:|---:|---:|
+| 2 | 136.7 / 136.8 | 136.7 / 137.8 | 3.20 | 3.20 |
+| 4 | 275.7 / 276.5 | 272.6 / 273.0 | 6.91 | 6.27 |
+| 8 | 592.2 / 592.5 | 580.4 / 580.6 | 15.89 | 12.41 |
+| 12 | 948.4 / 948.7 | 926.9 / 927.2 | 26.93 | 18.55 |
+| 24 | 2,220.3 / 2,220.8 | 2,104.3 / 2,104.7 | 72.43 | 36.98 |
+| 48 | 5,660.3 / 5,661.2 | 5,411.5 / 5,416.9 | 219.11 | 73.84 |
+
+At 48 steps preallocation saved 145.27 MiB and 249 µs. At two steps
+there was no median gain at the displayed precision. Maximum absolute
+difference over every prediction on the first replay of each pair was
+zero. Writing K and V in separate launches made the four shortest
+rollouts slower. The cache writes both in one launch for chunks whose
+size per batch item is divisible by four.
+
+Use the same build command as above with the current harness. The last
+flag selects the comparison between two inference implementations.
+
+```sh
+for steps in 2 4 8 12 24 48
+do
+    for reverse in 0 1 0
+    do
+        taskset -c 43,91 build/rollout 16 "$steps" 4 64 "$reverse" --cache
+    done
+done
+```

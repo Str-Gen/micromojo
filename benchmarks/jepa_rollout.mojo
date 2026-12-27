@@ -23,7 +23,7 @@ def recompute(model: ActionPredictor, x: F32) raises -> F32:
 
 def measure(
     d: Device, steps: Int, batch: Int, patches: Int, train: Bool, cached: Bool, reps: Int,
-    mut reference: List[F32],
+    mut reference: List[F32], buffers: Bool,
 ) raises:
     var rng = RNG(55)
     var x = rng.uniform([batch, 1, patches, 128], -1, 1, d, requires_grad=False)
@@ -34,10 +34,14 @@ def measure(
     var opt = AdamW(model.parameters(), lr=1e-4)
     var result = ArcPointer(List[F32]())
     var variant = "cached" if cached else "recompute"
+    if buffers:
+        variant = "preallocated" if cached else "append"
     var mode = "train" if train else "infer"
     var label = String(t"{mode},{batch},{steps},{patches},{variant}")
 
     def predict() raises {imm} -> F32:
+        if buffers:
+            return model._rollout(x, preallocate=cached)
         return model(x) if cached else recompute(model, x)
 
     def compute() raises {imm}:
@@ -57,6 +61,13 @@ def measure(
     var start = perf_counter_ns()
     var graph = d.capture(compute)
     var setup = perf_counter_ns() - start
+    if buffers:
+        # Device.alloc retains one byte view per allocation made during
+        # capture. Exclude parameters and inputs allocated beforehand.
+        var storage = 0
+        for buf in graph._buffers[]:
+            storage += len(buf)
+        print(label, "captured_bytes", storage, sep=",")
 
     # Compare one replay at the same initialization, including every
     # parameter gradient, before AdamW changes the weights. Keep copies
@@ -104,10 +115,13 @@ def main() raises:
     var batch = Int(args[3]) if len(args) > 3 else 4
     var patches = Int(args[4]) if len(args) > 4 else 64
     var reverse = Int(args[5]) if len(args) > 5 else 0
-    if len(args) > 6 or min(reps, steps, batch, patches) < 1:
-        raise Error("usage: rollout [reps] [steps] [batch] [patches] [reverse]")
+    var buffers = len(args) == 7 and args[6] == "--cache"
+    if (len(args) > 6 and not buffers) or min(reps, steps, batch, patches) < 1:
+        raise Error("usage: rollout [reps] [steps] [batch] [patches] [reverse] [--cache]")
     var d = Device.gpu(cache_bytes=512 << 20)
     for train in [False, True]:
+        if buffers and train:
+            continue
         var reference = List[F32]()
         for first in [True, False]:
-            measure(d, steps, batch, patches, train, first == Bool(reverse), reps, reference)
+            measure(d, steps, batch, patches, train, first == Bool(reverse), reps, reference, buffers)
