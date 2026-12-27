@@ -91,6 +91,16 @@ def check_gradients[M: Model](model: M, x: Tensor[M.dtype], objective: Objective
 
 
 def run_probe[M: Model](name: String, model: M, x: Tensor[M.dtype], objective: Objective[_]) raises:
+    def fixed_target(step: Int) raises:
+        pass
+
+    run_probe(name, model, x, objective, fixed_target)
+
+
+def run_probe[M: Model, Update: def(Int) raises](
+    name: String, model: M, x: Tensor[M.dtype], objective: Objective[_], after_step: Update,
+) raises:
+    """Keep the objective fixed through finite differences and update it only after AdamW."""
     print("RUN", name)
     var params = model.parameters()
     var opt = AdamW(params, lr=1e-3, weight_decay=0)
@@ -157,6 +167,7 @@ def run_probe[M: Model](name: String, model: M, x: Tensor[M.dtype], objective: O
             moments[i] = F32(next_m, params[i].shape(), x.device())
             variances[i] = F32(next_v, params[i].shape(), x.device())
         assert_true(changed > 0, "no weights changed")
+        after_step(step)
         print("  step", step + 1, "loss", loss.item(), "grad_norm", sqrt(grad_norm), "changed", changed)
     print("PASS", name, "parameters", count, "tensors", len(params))
 

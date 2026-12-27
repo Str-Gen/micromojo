@@ -6,6 +6,7 @@ from micromojo.nn import bce_with_logits, mse_loss, poisson_nll
 from ramp_common import BATCH, TOKENS, WIDTH, VOCAB, F32, I32, Objective, probe, run_probe
 from ramp_compressed import CompressedAttention, check_compressed
 from ramp_latent import LatentAttention, check_latent
+from ramp_jepa import run_jepa
 from ramp_models import CNN, Residual, LSTM, Transformer, check_causality, check_routing
 from ramp_learning import Regression, DNN, Autoencoder, TokenClassifier, Siamese, DiffusionMLP, DiffusionCNN, diffusion_batch
 from ramp_sequence import (
@@ -21,8 +22,15 @@ from ramp_sequence import (
 
 def main() raises:
     var args = argv()
-    if len(args) > 2 or (len(args) == 2 and args[1] != "cpu" and args[1] != "gpu"):
-        raise Error("usage: architecture-ramp [cpu|gpu]")
+    if len(args) > 3 or (len(args) >= 2 and args[1] != "cpu" and args[1] != "gpu") or (
+        len(args) == 3 and args[2] != "jepa"
+    ):
+        raise Error("usage: architecture-ramp [cpu|gpu] [jepa]")
+    if len(args) == 3:
+        var device = Device(gpu=args[1] == "gpu", cache_bytes=16 << 20)
+        print("JEPA ramp on", device.name(), "(FP32)")
+        run_jepa(device)
+        return device.synchronize()
     run(len(args) == 1 or args[1] == "gpu")
 
 
@@ -158,4 +166,5 @@ def run(gpu: Bool) raises:
     check_compressed(compressed, device)
     check_sequence_causality(compressed, sequence)
     probe("attention / sliding window + learned block summaries", compressed, sequence, sequence_labels, 3)
+    run_jepa(device)
     device.synchronize()
