@@ -12,9 +12,10 @@ large model. [Reproduce the measurements](reproduce.md) or inspect the
 The five-device scorecard records the last matched run before later changes
 to matrix tiling, attention rounding, row reductions and optimizers. The
 MacBook went offline before those changes could be retested on Metal and
-the M2 CPU. Both Apple targets passed the earlier suite. The final package
-contains 3,999 lines. These historical comparisons do not establish that
-micromojo is fastest on every workload.
+the M2 CPU. Both Apple targets passed the earlier suite. These historical
+comparisons do not establish that micromojo is fastest on every workload.
+The [GPULab results](h200.md) use a newer toolchain and separate baselines.
+They include [visual prediction](jepa.md) and [two GPUs](data_parallel.md#image-prediction-on-two-h200-nvls).
 
 A separate [FP32 replay run on the RTX](results/followup.csv.gz) after the
 changes used three trials and seven windows per trial. Training medians
@@ -133,8 +134,8 @@ steps. MAD is the steady-state median absolute deviation divided by median.
 
 Single `mojo build -O3` wall times for the timing binaries, in seconds.
 These include compiler and system load on the test hosts. Caches could
-already be warm. The library has 3,999 physical lines across 11 Mojo
-sources, up from 3,117. The 4,000-line ceiling was met. Zero growth was missed.
+already be warm. This revision had 3,999 physical lines across 11 Mojo
+sources, up from 3,117. It met the 4,000-line ceiling and missed zero growth.
 
 | Host | Steps | Mixed | Replay | Mixed replay |
 |---|---:|---:|---:|---:|
@@ -214,5 +215,5 @@ The FP64 reconstruction agreed with the respective block gradients to
 * Training targets are 3× the starting commit, no individual training case
   below 0.95× start, and 1.25× the fastest measured references. Inference
   targets are 1.20× and all ten p95 checks. See the [kernel scorecard](kernels.md)
-  for hardware utilization, fusion and memory. AMD GPU, multiple GPUs and
-  long-run convergence remain unmeasured.
+  for hardware utilization, fusion and memory. The five-device campaign
+  did not measure AMD GPUs, multiple GPUs or long-run convergence.
