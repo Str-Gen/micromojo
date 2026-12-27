@@ -167,9 +167,22 @@ The slowest relative case was the aligned NT product with 256 rows,
 1,024 columns and reduction length 1,024. It took 33.61 µs after both
 changes, up from 32.07 µs.
 
+In a [second rotation](results/blackwell-rectangles-aligned.csv.gz)
+we kept the baseline and both changes, then added `94ee0ef` as
+`rfinal`. Complete 32×64 panels now issue unconditional copies.
+The same NT case took 32.30, 33.86 and 32.24 µs respectively. Across
+the 297 aligned products the median ratio reached 1.0006×, with a
+minimum of 0.9845×. Across all 860 products the final build won 625
+medians and reached 1.1115× at the median and 1.1111× at p95. The
+lowest ratio was 0.9822×. Every trial passed the same exhaustive
+output checks. The GEMM suite again passed memory and synchronization
+checks with zero errors and zero leaked bytes.
+
 To rescore, run `python3 benchmarks/run_rectangles.py benchmarks/results/blackwell-rectangles.csv.gz`.
 To repeat the experiment, expose the image's cuBLAS libraries and use
-the current benchmark source with each package.
+the current benchmark source with each package. For the second rotation
+use `rctrl1:939a527 rhalf1:35b53aa rfinal:94ee0ef` and change the
+binary list and output path accordingly.
 
 ```bash
 export CUDA_VISIBLE_DEVICES=1
