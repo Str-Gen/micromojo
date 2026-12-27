@@ -1,0 +1,65 @@
+"""Time FP32 row panels and check every output against cuBLAS on dyadic inputs."""
+
+from std.sys import argv
+from std.testing import assert_equal
+from std.time import perf_counter_ns
+
+from blas_reference import blas_handle, reference
+from micromojo import Device, Tensor
+from micromojo._gemm import gpu_gemm
+
+
+def measure[ta: Bool, tb: Bool](d: Device, m: Int, n: Int, k: Int, reps: Int) raises:
+    comptime F = Tensor[.float32]
+    var x = F([Float32(i * 3 % 31 - 15) / 32 for i in range(m * k)], [m, k], d)
+    var y = F([Float32(i * 7 % 37 - 18) / 32 for i in range(n * k)], [k, n], d)
+    ref a = x.node[].buf[]
+    ref b = y.node[].buf[]
+    var c = d.alloc[.float32](m * n)
+    var check = d.alloc[.float32](m * n)
+    var handle = blas_handle(d.gpu_context())
+    reference(handle, a, b, check, ta, tb, m, n, k)
+    var layout = "TN" if ta else "NT" if tb else "NN"
+    for window in range(8):
+        d.synchronize()
+        var start = perf_counter_ns()
+        for _ in range(reps if window else 3):
+            _ = gpu_gemm[ta, tb](d, a, b, c, m, n, k)
+        d.synchronize()
+        var us = Float64(perf_counter_ns() - start) / 1000 / Float64(reps)
+        if window:
+            print(m, n, k, layout, window, us, sep=",")
+        else:
+            with c.map_to_host() as actual:
+                with check.map_to_host() as expected:
+                    for i in range(m * n):
+                        assert_equal(actual[i], expected[i])
+
+
+def main() raises:
+    var args = argv()
+    var reps = Int(args[1]) if len(args) > 1 else 28
+    var group = String(args[2]) if len(args) > 2 else "partial"
+    if len(args) > 3 or reps < 1 or group not in ["partial", "aligned", "narrow"]:
+        raise Error("usage: rectangles [positive reps] [partial|aligned|narrow]")
+    var rows: List[Int] = [207, 253, 301, 345, 434, 492, 575, 721, 831, 1001, 1287, 1667, 1899, 2111, 2753]
+    var axes: List[Tuple[Int, Int]] = [(256, 256), (320, 640), (640, 320)]
+    if group == "aligned":
+        rows = [256, 384, 512, 768, 896, 1024, 1152, 1536, 2048]
+        axes = [(256, 512), (512, 256)]
+    if group == "narrow":
+        rows = [1, 3, 7, 9, 16, 27, 31, 34, 63, 79, 113, 127, 129, 161]
+        axes = [(256, 320), (1024, 384), (4096, 256), (8192, 128), (8192, 1024), (16384, 1024), (32768, 256)]
+    else:
+        axes.extend([
+            (384, 384), (768, 768), (1024, 1024), (1536, 768), (768, 1536),
+            (704, 592), (1160, 624), (1152, 256), (1536, 512),
+        ])
+    var d = Device.gpu(cache_bytes=512 << 20)
+    with d.gpu_context().push_context() as _:
+        for m in rows:
+            for n, k in axes:
+                measure[False, False](d, m, n, k, reps)
+                measure[False, True](d, m, n, k, reps)
+                if m % 16 == 0:
+                    measure[True, False](d, k, n, m, reps)

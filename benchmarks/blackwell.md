@@ -126,6 +126,63 @@ Use `8952468`, `5be915d` and `9655763`, running each as
 `CUDA_VISIBLE_DEVICES=0 taskset -c 16,36 build/replay 128 all`.
 The archive prefixes each harness row with trial and build.
 
+## Partial rows and short grids
+
+[Raw windows](results/blackwell-rectangles.csv.gz) · [Products](rectangles.mojo) · [Scorer](run_rectangles.py)
+
+In the 196-patch encoder a batch of four produces 784 rows. Only the
+last 16 rows fall outside complete 128-row tiles. The previous FP32
+schedule switched the entire product to scalar loads. At `be73201`
+the final panel zeros absent rows of A and skips their stores. The
+other matrix can still use vector copies. The wide 8×16 register
+tile retains its original requirement for full rows of untransposed A.
+
+At `35b53aa` a 64×128 panel also covers products where halving the rows
+per block fills one or two waves without splitting the reduction.
+For example, 784 × 768 outputs require 42 square tiles, or 78 of these
+panels on 82 SMs. A 784 × 1,536 output has 84 square tiles, just over
+one wave, or 156 panels. This schedule applies to NN products only.
+
+We tested these changes on GPU 1 of GPULab 104C with logical CPUs 17
+and 37. The groups contain 360 products with partial rows, 297 with
+aligned rows and 203 from narrower matrices, including their applicable
+transposes. Each binary checked all 682,257,744 FP32 outputs against
+cuBLAS on dyadic inputs in every trial. All matched exactly. The GEMM
+suite also passed memory and synchronization checks at `35b53aa`.
+
+The table gives geometric means of **baseline time divided by measured
+time** at the median and p95. Each product has three trials of seven
+synchronized windows with 28 calls per window. The order of the groups
+and binaries changes between trials. The last column gives the lowest
+median ratio in each group.
+
+| Group | Partial rows only vs `939a527` | With 64×128 vs `939a527` | With 64×128 at p95 | Wins | Minimum |
+|---|---:|---:|---:|---:|---:|
+| Partial | 1.1770× | 1.1818× | 1.1825× | 290/360 | 0.9936× |
+| Aligned | 0.9948× | 0.9979× | 0.9966× | 161/297 | 0.9544× |
+| Narrow | 1.1633× | 1.1639× | 1.1626× | 178/203 | 0.9789× |
+| All | 1.1075× | 1.1108× | 1.1102× | 629/860 | 0.9544× |
+
+The slowest relative case was the aligned NT product with 256 rows,
+1,024 columns and reduction length 1,024. It took 33.61 µs after both
+changes, up from 32.07 µs.
+
+To rescore, run `python3 benchmarks/run_rectangles.py benchmarks/results/blackwell-rectangles.csv.gz`.
+To repeat the experiment, expose the image's cuBLAS libraries and use
+the current benchmark source with each package.
+
+```bash
+export CUDA_VISIBLE_DEVICES=1
+for pair in rctrl1:939a527 rmask1:be73201 rhalf1:35b53aa; do
+    name=${pair%:*}
+    mkdir -p build/"$name"-src
+    git archive "${pair#*:}" micromojo | tar xf - -C build/"$name"-src
+    pixi run --locked mojo build -O3 -I build/"$name"-src benchmarks/rectangles.mojo -o build/"$name"
+done
+taskset -c 17,37 python3 benchmarks/run_rectangles.py build/rows.csv.gz \
+    --binaries build/rctrl1 build/rmask1 build/rhalf1
+```
+
 ## Device checks
 
 The aggregate suite at `9655763` passed on the host CPU and GPU.
