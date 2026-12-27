@@ -217,9 +217,12 @@ def _reduce_row[op: Int, lanes: Int, dt: DType, *, magnitude: Bool = False, comb
 def _row_fold[op: Int, dt: DType, *, combine: _Pair[dt] = SIMD[dt, ...].__mul__](
     device: Device, res: DeviceBuffer[dt], a: DeviceBuffer[dt], b: DeviceBuffer[dt],
     rows: Int, cols: Int, parts: Int, repeat: Int = 1, scale: Scalar[dt] = 1, offset: Int = 0,
+    bias: Optional[ArcPointer[DeviceBuffer[dt]]] = None,
 ) raises:
     """Reduce contiguous rows. In a dot product each vector can span several rows."""
     var src, other, dst = ptr(a), ptr(b), ptr(res)
+    var add = ptr(bias.value()) if bias else dst
+    var period = len(bias.value()[]) if bias else 0
     var chunk = ceildiv(cols, parts)
 
     def body[lanes: Int](index: Int, lane: Int) {var}:
@@ -235,6 +238,9 @@ def _row_fold[op: Int, dt: DType, *, combine: _Pair[dt] = SIMD[dt, ...].__mul__]
         else:
             value = _reduce_row[op, lanes, combine=combine](x, first, count, lane, y)
         if lane == 0:
+            comptime if op == MUL:
+                if period:
+                    value += add[unsafe_offset=row % period]
             dst.unsafe_offset(offset + index)[] = value * scale if op == SUM else value
 
     device.rows[dt](rows * parts, chunk, body)
@@ -1286,6 +1292,15 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
             node[].grad = None
 
 
+@inline(.always)
+def _product_terms[compute: DType, w: SIMDLength](
+    a: SIMD[.float32, w], b: SIMD[.float32, w],
+) -> SIMD[.float32, w]:
+    comptime if compute == .bfloat16:
+        return a.cast[.bfloat16]().cast[.float32]() * b.cast[.bfloat16]().cast[.float32]()
+    return a * b
+
+
 def _matmul[compute: DType](
     inputs: List[Tensor[.float32]], res: Tensor[.float32], ta: Bool, tb: Bool, m: Int, n: Int, k: Int,
 ) raises -> Bool:
@@ -1296,6 +1311,9 @@ def _matmul[compute: DType](
     ref y = inputs[1].node[].buf[]
     ref z = res.node[].buf[]
     var bias = inputs[2].node[].buf.copy() if len(inputs) == 3 else Optional[ArcPointer[DeviceBuffer[.float32]]]()
+    if m == 1 and tb and (d.is_gpu or simd_width_of[DType.float32]() >= 8 or n * k < 16384):
+        _row_fold[MUL, combine=_product_terms[compute, ...]](d, z, y, x, n * batches, k, 1, n, bias=bias)
+        return Bool(bias)
     comptime for i in range(4):
         comptime left, right = (i & 2) != 0, (i & 1) != 0
         if ta == left and tb == right:
@@ -1311,10 +1329,7 @@ def _matmul[compute: DType](
                 # Preserve input rounding when native execution is unavailable.
                 var rounded: List[Tensor[.float32]] = [a._unary[ROUND_BF16](), inputs[1]._unary[ROUND_BF16]()]
                 return _matmul[.float32](rounded, res, ta, tb, m, n, k)
-            if m == 1 and right and (d.is_gpu or simd_width_of[DType.float32]() >= 8 or n * k < 16384):
-                _row_fold[MUL](d, z, y, x, n * batches, k, 1, n)
-            else:
-                return gemm[left, right](d, x, y, z, m, n, k, batches, bias)
+            return gemm[left, right](d, x, y, z, m, n, k, batches, bias)
     return False
 
 

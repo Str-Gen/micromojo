@@ -293,6 +293,10 @@ of each forward and backward product to BF16. Accumulation, outputs, bias,
 loss, gradients, master weights and optimizer moments stay FP32. Keep
 the original weights in the graph.
 
+For one row times a transposed matrix, both inputs are contiguous
+along the reduction. On GPUs and wide SIMD CPUs the row reduction can
+round its inputs and add the FP32 bias or matching residual directly.
+
 On NVIDIA SM 8.x or newer, products with a single input row and a
 non-transposed right operand can round both inputs as they load them.
 Lanes split the reduction and read adjacent output columns, skipping

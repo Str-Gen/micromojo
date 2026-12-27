@@ -97,6 +97,9 @@ def products(device: Device, m: Int, n: Int, k: Int) raises:
                 var biased = left.matmul(right, transpose_a=ta, transpose_b=tb, bias=bias.copy())
                 close(biased, plain + bias)
                 close(left.matmul(right, transpose_a=ta, transpose_b=tb, bias=dy.copy()), plain + dy)
+                if m <= 2:
+                    var mixed = left.matmul[.bfloat16](right, transpose_a=ta, transpose_b=tb, bias=dy.copy())
+                    close(mixed, output + dy, 2e-5)
             var result = left.matmul[.bfloat16](right, transpose_a=ta, transpose_b=tb)
             close(result, output, 2e-5)
             result.backward(dy)
