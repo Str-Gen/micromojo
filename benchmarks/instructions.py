@@ -1,0 +1,63 @@
+"""Count static SASS instructions in a Mojo benchmark's embedded CUDA objects."""
+
+import argparse
+import csv
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+OPCODES = ("FFMA", "HGMMA", "HMMA", "IMMA", "LDGSTS", "UTMALDG", "UTMASTG")
+
+
+def objects(data):
+    # Mojo embeds individual little-endian ELF64 images, not necessarily
+    # a CUDA fatbinary that cuobjdump can enumerate from the host program.
+    for magic in re.finditer(rb"\x7fELF\x02\x01\x01", data):
+        image = memoryview(data)[magic.start():]
+        if len(image) < 64 or struct.unpack_from("<H", image, 18)[0] != 190:  # EM_CUDA
+            continue
+        phoff, shoff = struct.unpack_from("<QQ", image, 32)
+        phsize, phnum, shsize, shnum = struct.unpack_from("<HHHH", image, 54)
+        end = max(phoff + phsize * phnum, shoff + shsize * shnum)
+        if shsize != 64 or not shnum or end > len(image):
+            raise ValueError(f"unsupported CUDA object at offset {magic.start()}")
+        for i in range(shnum):
+            entry = shoff + i * shsize
+            if struct.unpack_from("<I", image, entry + 4)[0] != 8:  # SHT_NOBITS has no file data
+                offset, size = struct.unpack_from("<QQ", image, entry + 24)
+                end = max(end, offset + size)
+        if end > len(image):
+            raise ValueError(f"truncated CUDA object at offset {magic.start()}")
+        yield bytes(image[:end])
+
+
+def inspect(binary, tool, match):
+    for image in objects(binary.read_bytes()):
+        if match.encode() not in image:
+            continue
+        with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+            f.write(image)
+            f.flush()
+            sass = subprocess.check_output([tool, "--dump-sass", f.name], text=True)
+        for section in re.split(r"Function\s*:\s*", sass)[1:]:
+            name = section.splitlines()[0].strip()
+            if match in name:
+                yield [name, *(len(re.findall(rf"\b{op}\b", section)) for op in OPCODES)]
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--cuobjdump", default="cuobjdump")
+    parser.add_argument("--match", default="micromojo", help="substring of the embedded function name")
+    args = parser.parse_args()
+    rows = list(inspect(args.binary, args.cuobjdump, args.match))
+    if not rows:
+        parser.error("no matching CUDA functions")
+    out = csv.writer(sys.stdout, lineterminator="\n")
+    out.writerow(["kernel", *OPCODES])
+    out.writerows(rows)
