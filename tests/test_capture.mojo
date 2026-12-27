@@ -4,6 +4,7 @@ from micromojo import gpu_target_available
 from std.testing import assert_equal, assert_raises
 from micromojo import AdamW, Device, RNG, Tensor, cross_entropy
 from micromojo.nn import KVCache, gelu, scaled_dot_product_attention
+from max.gpu.host.info import default_accelerator
 
 comptime F = Tensor[.float32]
 
@@ -55,9 +56,10 @@ def check[dt: DType](device: Device) raises:
 def check_packing(d: Device) raises:
     # Each replay must refresh both operands, including after an eager
     # product using the same scratch sizes. Add the residual exactly once.
-    var x = F.full([1024, 128], 0.5, d)
-    var w = F.full([1152, 128], -0.25, d)
-    var skip = F.full([1024, 1152], 0.125, d)
+    comptime side = 2048 if default_accelerator()._is_sm_120x() else 1024
+    var x = F.full([side, 128], 0.5, d)
+    var w = F.full([side + 128, 128], -0.25, d)
+    var skip = F.full([side, side + 128], 0.125, d)
     var z = F.full(skip.shape(), 0, d)
 
     def forward() raises {imm}:
