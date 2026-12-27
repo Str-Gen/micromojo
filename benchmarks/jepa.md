@@ -65,6 +65,54 @@ captures forward and backward, then runs AdamW and the teacher update
 on the same stream for every replay. The CPU comparison uses eager PyTorch.
 Inference scores weight the encoder and masked prediction equally.
 
+### H200 NVL
+
+[Raw windows](results/h200-jepa.csv.gz) · [Snapshot checks](results/h200-jepa.checks.csv)
+
+Each cell lists **median µs** in this order, with 32 iterations per window.
+
+1. The first JEPA implementation with replay and selected queries.
+2. The updated package at `e2c061c` with the same strategy.
+3. The fastest measured PyTorch configuration for that workload.
+
+The last column reports the updated training p95 in µs. A patch count
+is per image. All nine configurations use the same encoder and predictor
+widths. The patch grid side varies from 8 to 48.
+
+| Batch | Patches | Encoder | Predict | Train | Train p95 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 64 | 44.3 / 39.3 / 56.5 | 101.8 / 88.2 / 115.0 | 336.1 / 286.5 / 420.9 | 286.8 |
+| 1 | 196 | 67.4 / 42.2 / 77.5 | 146.9 / 95.1 / 143.7 | 507.8 / 335.6 / 559.5 | 335.7 |
+| 1 | 576 | 83.2 / 67.1 / 113.5 | 124.2 / 105.7 / 180.6 | 556.7 / 388.1 / 740.2 | 388.4 |
+| 1 | 1,024 | 117.5 / 86.2 / 171.9 | 147.2 / 128.5 / 236.2 | 723.8 / 487.9 / 867.8 | 489.5 |
+| 4 | 64 | 49.5 / 42.5 / 57.2 | 99.1 / 86.5 / 110.4 | 372.2 / 291.0 / 468.6 | 291.2 |
+| 4 | 196 | 91.0 / 58.0 / 77.8 | 154.6 / 106.5 / 130.2 | 657.3 / 380.9 / 546.6 | 381.3 |
+| 4 | 576 | 206.6 / 113.4 / 135.1 | 196.8 / 145.7 / 185.8 | 909.3 / 590.3 / 734.7 | 592.3 |
+| 4 | 1,024 | 356.5 / 169.5 / 194.6 | 299.4 / 193.9 / 248.4 | 1,382.8 / 814.1 / 990.3 | 816.2 |
+| 4 | 2,304 | 1,291.0 / 590.8 / 629.8 | 929.4 / 423.4 / 581.8 | 3,824.3 / 1,947.1 / 2,223.6 | 1,948.4 |
+
+At batch four, training gained **1.63×** over the first implementation and
+**1.32×** over the fastest PyTorch medians, by geometric mean. Inference
+gained **1.61×** and **1.25×** respectively. All 15 updated medians won.
+The 2,304-patch encoder was the only inference case where p95 exceeded
+90% of the reference p95. Without replay, micromojo reached 1.09× the
+reference training rate and 1.06× for inference.
+
+At batch one all 12 medians won. With replay, training reached 1.39× the
+first version's rate and 1.70× the reference. Inference reached 1.28×
+and 1.65× respectively. Across both batches, the relative median absolute
+deviation of the updated replay windows was at most 0.29%.
+
+At 2,304 patches with four images, selecting the final queries reduced
+prediction from 635 to 423 µs and training from 3,077 to 1,947 µs.
+That brings throughput from 1,300 to 2,054 images/s. At 64 patches it
+saved only 9 µs in training. The price of gathering rows matters more
+when there are fewer attention scores to skip.
+
+All 180 comparisons passed across 467,173,224 FP32 values with a maximum
+absolute error of `5.25e-6` rounded up. This includes 96,752,712 values
+compared bit for bit between replay and eager execution.
+
 ### H200 kernel trace
 
 [Nsight Systems totals](results/h200-jepa-kernels.csv) cover 18 replays
