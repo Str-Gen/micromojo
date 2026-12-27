@@ -168,6 +168,11 @@ def check(device: Device) raises:
         compare(device, 273, 287, 64, False, heads=4, kv=4)
         compare(device, 567, 153, 32, False, heads=8, kv=2)
         compare(device, 577, 589, 64, False, heads=8, kv=8)
+        # Two or three resident blocks per SM, with a partial last
+        # key tile and a nonuniform seed through each forward schedule.
+        compare(device, 703, 173, 64, False, heads=8, kv=2)
+        compare(device, 961, 213, 64, False, heads=8, kv=4)
+        compare(device, 1137, 303, 64, False, heads=8, kv=1)
         # Tall backward tiles at high occupancy, including a partial
         # final tile, shared KV heads and unneeded output gradients.
         compare(device, 705, 177, 32, False, heads=8, kv=2)

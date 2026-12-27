@@ -48,35 +48,36 @@ def _load[height: Int, d: Int, threads: Int](x: _Read, tile: _Tile, base: Int, h
 
 
 @inline(.always)
-def _product[d: Int, r: Int](a: _Tile, b: _Tile, row: Int, lane: Int) -> StaticTuple[_Vec, r]:
+def _product[d: Int, r: Int, columns: Int](a: _Tile, b: _Tile, row: Int, lane: Int) -> StaticTuple[SIMD[.float32, columns], r]:
     # The same serial FMA order in all three sweeps keeps score offsets
     # consistent in backward, even for large nearly equal dot products.
-    var result = StaticTuple[_Vec, r](fill=0)
+    var result = StaticTuple[SIMD[.float32, columns], r](fill=0)
     comptime for col in range(0, d, 4):
-        var keys = StaticTuple[_Vec, 4](fill=0)
-        comptime for j in range(4):
+        var keys = StaticTuple[_Vec, columns](fill=0)
+        comptime for j in range(columns):
             keys[j] = b.unsafe_offset((lane + j * (d // 4)) * (d + 4) + col).unsafe_load[width=4, alignment=16]()
         comptime for i in range(r):
             var x = a.unsafe_offset((row + i) * (d + 4) + col).unsafe_load[width=4, alignment=16]()
-            comptime for j in range(4):
+            comptime for j in range(columns):
                 comptime for p in range(4):
                     result[i][j] = x[p].fma(keys[j][p], result[i][j])
     return result
 
 
 @inline(.always)
-def _accumulate[d: Int, r: Int](
-    mut acc: StaticTuple[_Vec, r], p: StaticTuple[_Vec, r], tmp: _Tile, b: _Tile, row: Int, lane: Int,
+def _accumulate[d: Int, r: Int, columns: Int](
+    mut acc: StaticTuple[_Vec, r], p: StaticTuple[SIMD[.float32, columns], r], tmp: _Tile, b: _Tile, row: Int, lane: Int,
 ):
     # Exchange strided probabilities for consecutive columns within one
     # team. For eight lanes a shuffle saves the entire scratch tile.
     comptime team = d // 4
+    comptime depth = team * columns
     comptime if d == 64:
         comptime for i in range(r):
-            comptime for j in range(4):
-                tmp[unsafe_offset=(row + i) * d + lane + j * team] = p[i][j]
+            comptime for j in range(columns):
+                tmp[unsafe_offset=(row + i) * depth + lane + j * team] = p[i][j]
         syncwarp()
-    comptime for col in range(0, d, 4):
+    comptime for col in range(0, depth, 4):
         var values = StaticTuple[_Vec, 4](fill=0)
         comptime for j in range(4):
             values[j] = b.unsafe_offset((col + j) * (d + 4) + lane * 4).unsafe_load[width=4, alignment=16]()
@@ -87,12 +88,12 @@ def _accumulate[d: Int, r: Int](
                 comptime for j in range(4):
                     a[j] = warp.shuffle_idx(p[i][(col + j) // team], UInt32(first + (col + j) % team))
             else:
-                a = tmp.unsafe_offset((row + i) * d + col).unsafe_load[width=4, alignment=16]()
+                a = tmp.unsafe_offset((row + i) * depth + col).unsafe_load[width=4, alignment=16]()
             comptime for j in range(4):
                 acc[i] = values[j].fma(_Vec(a[j]), acc[i])
 
 
-def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Bool](
+def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Bool, depth: Int = d](
     q: _Read, k: _Read, v: _Read, y: _Read, g: _Read, dst: _Write, dv: _Write, stats: _Write,
     t: Int64, s: Int64, h: Int64, kv: Int64, write: Int32, second: Int32, group: Int64, window: Int64,
 ):
@@ -100,6 +101,7 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Boo
     # updates r rows of four output features per lane. The extra four
     # shared columns spread consecutive rows over different banks.
     comptime team, pitch = d // 4, d + 4
+    comptime columns = depth // team
     comptime threads = size // r * team
     comptime scale = Float32(1 / sqrt(Float64(d)))
     var outer, inner = (Int(s), Int(t)) if by_key else (Int(t), Int(s))
@@ -129,9 +131,9 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Boo
     # Two padded tiles for each streamed operand. Only the current
     # pair participates in the dot products and probability exchange.
     var bs = external_memory[Float32, address_space=.shared, alignment=16]()
-    var cs = bs.unsafe_offset(2 * d * pitch)
+    var cs = bs.unsafe_offset(2 * depth * pitch)
     var local = stack_allocation[size * pitch if backward else 1, Float32, address_space=.shared, alignment=16]()
-    var tmp = stack_allocation[size * d if d == 64 else 1, Float32, address_space=.shared, alignment=16]()
+    var tmp = stack_allocation[size * depth if d == 64 else 1, Float32, address_space=.shared, alignment=16]()
     comptime if backward and not by_key:
         comptime for i in range(r):
             # All lanes participate in the shuffle, including padded rows.
@@ -148,7 +150,7 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Boo
     # individual bounds mask the partial tiles before online softmax.
     # The first slice intersects every query interval, even with a
     # narrow window. Key intervals can be empty for a short suffix.
-    comptime assert size <= d
+    comptime assert not masked or size <= depth
     var lo, hi = 0, inner
     var left = StaticTuple[Int, r](fill=0)
     var right = StaticTuple[Int, r](fill=inner)
@@ -171,30 +173,30 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Boo
     for copy in range(targets // sources if by_key else 1):
         def read(at: Int, slot: Int) {imm}:
             var offset = first + copy + at * targets
-            _load[d, d, threads](q if by_key else k, bs.unsafe_offset(slot), offset, targets, inner - at)
-            _load[d, d, threads](g if by_key else v, cs.unsafe_offset(slot), offset, targets, inner - at)
+            _load[depth, d, threads](q if by_key else k, bs.unsafe_offset(slot), offset, targets, inner - at)
+            _load[depth, d, threads](g if by_key else v, cs.unsafe_offset(slot), offset, targets, inner - at)
             async_copy_commit_group()
 
         var stage = 0
         if lo < hi:
             read(lo, stage)
-        for begin in range(lo, hi, d):
+        for begin in range(lo, hi, depth):
             var src = first + copy + begin * targets
             var b, c = bs.unsafe_offset(stage), cs.unsafe_offset(stage)
             # A single barrier makes both operands visible and keeps
             # the prefetch from overwriting the previous iteration.
             async_copy_wait_group(0)
             barrier()
-            stage = d * pitch - stage
-            if begin + d < hi:
-                read(begin + d, stage)
-            var scores = _product[d, r](a, b, row, lane)
+            stage = depth * pitch - stage
+            if begin + depth < hi:
+                read(begin + depth, stage)
+            var scores = _product[d, r, columns](a, b, row, lane)
             comptime if backward:
-                var dp = StaticTuple[_Vec, r](fill=0)
+                var dp = StaticTuple[SIMD[.float32, columns], r](fill=0)
                 if write:
-                    dp = _product[d, r](local, c, row, lane)
+                    dp = _product[d, r, columns](local, c, row, lane)
                 comptime for i in range(r):
-                    comptime for j in range(4):
+                    comptime for j in range(columns):
                         var col = lane + j * team
                         var idx = src + min(col, inner - begin - 1) * targets if by_key else (
                             base + min(row + i, outer - start - 1) * sources
@@ -205,14 +207,14 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Boo
                         if write:
                             dp[i][j] = scores[i][j] * (dp[i][j] - stats[unsafe_offset=idx * 3 + 2]) * scale
                 if write:
-                    _accumulate[d, r](acc, dp, tmp, b, row, lane)
+                    _accumulate[d, r, columns](acc, dp, tmp, b, row, lane)
                 if by_key and second:
                     comptime if d == 64:
                         syncwarp()
-                    _accumulate[d, r](av, scores, tmp, c, row, lane)
+                    _accumulate[d, r, columns](av, scores, tmp, c, row, lane)
             else:
                 comptime for i in range(r):
-                    comptime for j in range(4):
+                    comptime for j in range(columns):
                         var col = begin + lane + j * team
                         if col >= right[i] or (masked and col < left[i]):
                             scores[i][j] = -inf[DType.float32]()
@@ -227,7 +229,7 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Boo
                     m[i] = peak
                     scores[i] = exp((scores[i] - peak) * scale)
                     total[i] += scores[i].reduce_add()
-                _accumulate[d, r](acc, scores, tmp, c, row, lane)
+                _accumulate[d, r, columns](acc, scores, tmp, c, row, lane)
         barrier()
     comptime for i in range(r):
         var idx = base + (row + i) * sources
@@ -259,10 +261,10 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
         if not q.node[].device.is_gpu or min(q.node[].shape[1], k.node[].shape[1]) < 128 or 0 < window < d:
             return False
         var gpu = q.device().gpu_context().device()
-        # Two streamed pairs use 68 KiB. Q, dY and score exchange
-        # add 25 KiB at 32 rows, or 31.25 KiB at 40 rows on Hopper.
+        # Two full streamed pairs take 68 KiB. At most 33 KiB
+        # more holds local tiles and score exchange on Hopper.
         comptime if d == 64:
-            comptime kib = 100 if default_accelerator()._is_sm_9x() else 93
+            comptime kib = 102 if default_accelerator()._is_sm_9x() else 93
             if gpu.get_attribute(DeviceAttribute.MAX_SHARED_MEMORY_PER_BLOCK_OPTIN) < kib * 1024:
                 return False
         var sms = gpu.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
@@ -277,13 +279,13 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
         def tiles(size: Int) {imm} -> Int:
             return ceildiv(length, size) * batch_heads
 
-        def launch[r: Int, masked: Bool = False]() raises {imm}:
-            # Eight independent teams, each covering r output rows.
-            comptime size = 8 * r
-            q.device().gpu_context().enqueue_function[_kernel[d, size, r, backward, by_key, masked]](
+        def launch[r: Int, masked: Bool = False, teams: Int = 8, depth: Int = d]() raises {imm}:
+            comptime size = teams * r
+            q.device().gpu_context().enqueue_function[_kernel[d, size, r, backward, by_key, masked, depth]](
                 q.node[].buf[], k.node[].buf[], v.node[].buf[], y.node[].buf[], g.node[].buf[], dst.node[].buf[],
                 dv.node[].buf[], stats.node[].buf[], Int64(t), Int64(s), Int64(heads), Int64(kv), Int32(write), Int32(second),
-                Int64(group), Int64(window), grid_dim=tiles(size), block_dim=2 * d, shared_mem_bytes=16 * d * (d + 4),
+                Int64(group), Int64(window), grid_dim=tiles(size), block_dim=teams * (d // 4),
+                shared_mem_bytes=16 * depth * (d + 4),
             )
 
         comptime if default_accelerator()._is_sm_9x():
@@ -294,9 +296,27 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
                 rows = batch_heads * length
                 var waves = ceildiv(tiles(32), 2 * sms)
                 comptime if d == 64:
-                    # Add a row per team if fewer waves cover its cost.
-                    # Two 40-row blocks use at most 198.5 KiB.
-                    if 5 * ceildiv(tiles(40), 2 * sms) <= 4 * waves:
+                    var cost32 = 4 * waves
+                    var cost40 = 5 * ceildiv(tiles(40), 2 * sms)
+                    comptime if not backward:
+                        # Cost per wave in units of one row per team.
+                        # Sixteen teams share K/V on 64-row tiles. With
+                        # half-length K/V tiles three blocks fit per SM.
+                        if tiles(40) > 2 * sms:
+                            var cost48 = 6 * ceildiv(tiles(48), 2 * sms)
+                            var cost64 = 7 * ceildiv(tiles(64), 2 * sms)
+                            var narrow = 8 * ceildiv(tiles(48), 3 * sms)
+                            var best = min(cost32, cost40, cost48, cost64, narrow)
+                            if best == narrow and narrow < cost32 and narrow < cost40:
+                                launch[6, depth=32]()
+                                return True
+                            if best == cost48 and cost48 < cost40:
+                                launch[6]()
+                                return True
+                            if best == cost64 and cost64 < cost40:
+                                launch[4, teams=16]()
+                                return True
+                    if cost40 <= cost32:
                         launch[5]()
                         return True
                     if rows > 16 * sms and tiles(24) <= 2 * sms and (
