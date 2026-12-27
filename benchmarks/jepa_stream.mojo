@@ -56,14 +56,14 @@ def compare(a: Shard, b: Shard, first: LAMB, second: LAMB, train: Bool) raises:
 
 
 def measure(
-    d: Device, mut source: FileWindows, resident: DeviceBuffer[.uint8], side: Int, batch: Int, train: Bool,
+    d: Device, mut source: FileWindows, resident: DeviceBuffer[.uint8], side: Int, batch: Int, width: Int, train: Bool,
 ) raises:
     var ctx = d.gpu_context()
     var grid = PatchGrid(1, side, side)
     var size = batch * grid.size() * 48
     var steps = len(resident) // size
-    var left = Shard(d, grid, 0, batch, batch)
-    var right = Shard(d, grid, 0, batch, batch)
+    var left = Shard(d, grid, 0, batch, batch, width)
+    var right = Shard(d, grid, 0, batch, batch, width)
     var first = AdamW(left.model.parameters(), lr=1e-4)
     var second = AdamW(right.model.parameters(), lr=1e-4)
 
@@ -130,8 +130,12 @@ def main() raises:
     var side = Int(args[2]) if len(args) > 2 else 14
     var batch = Int(args[3]) if len(args) > 3 else 4
     var batches = Int(args[5]) if len(args) > 5 else 1
-    if len(args) < 2 or len(args) > 6 or side < 2 or side % 2 or min(batch, batches) <= 0:
-        raise Error("usage: jepa-stream raw.rgb [even grid side] [batch] [auto|uring|pread|mmap] [batches per read]")
+    var width = Int(args[6]) if len(args) > 6 else 128
+    if not 2 <= len(args) <= 7 or side < 2 or side % 2 or min(batch, batches, width) <= 0 or width % 64:
+        raise Error(
+            "usage: jepa-stream raw.rgb [even grid side] [batch] [auto|uring|pread|mmap] "
+            "[batches per read] [encoder width, multiple of 64]"
+        )
     if batch > (1 << 30) // 48 // side // side // batches:
         raise Error("Flywheel windows must fit in 1 GiB")
     var size = batch * side * side * 48
@@ -160,6 +164,9 @@ def main() raises:
         assert_equal(x.values(), patchify(nhwc, 4).values())
 
     source.for_each(ctx, verify)
-    print("verified", batch, side * side, source.size() // size, batches, source.method(), source.transfer_kind(), sep=",")
+    var kind = String(source.transfer_kind())
+    if len(args) > 6:
+        kind += String(t",{width}")
+    print("verified", batch, side * side, source.size() // size, batches, source.method(), kind, sep=",")
     for train in [False, True]:
-        measure(d, source, resident, side, batch, train)
+        measure(d, source, resident, side, batch, width, train)

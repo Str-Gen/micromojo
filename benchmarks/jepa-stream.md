@@ -52,8 +52,10 @@ pixi run --locked bench-jepa-stream -- "$rgb/14.rgb" 14 4 auto 1
 ```
 
 The arguments after the filename are grid side, images per batch,
-read method and batches per window. The first output line reports the
-actual read method and transfer kind. Each timing line contains mode,
+read method, batches per window and optional encoder width. Width
+defaults to 128 and must be a positive multiple of 64. The first
+output line reports the actual read method, transfer kind and, when
+specified, width. Each timing line contains mode,
 batch, patch count, steps per pass, input source, window and µs per step.
 Use `auto` to allow a fallback when the container blocks io_uring.
 Adjust CPU affinity to the worker before repeating the sweep.
@@ -72,6 +74,21 @@ do
         done
     done
 done
+```
+
+The [sweep runner](run_jepa_stream.py) generates the same fixtures
+in a temporary directory, checks that each process verified the requested
+configuration and saves every paired window. It also checks for
+missing, duplicate or nonfinite measurements. To test a short final
+read, use `--steps 11 --groups 1 4`. Adjust the device and CPU IDs to
+the allocation.
+
+```bash
+export CUDA_VISIBLE_DEVICES=1
+taskset -c 17,37 python benchmarks/run_jepa_stream.py build/rgb.csv.gz --scratch /dev/shm
+taskset -c 17,37 python benchmarks/run_jepa_stream.py build/wide-rgb.csv.gz \
+    --scratch /dev/shm --sides 8 14 24 --widths 384 768
+python3 -S benchmarks/run_jepa_stream.py --report benchmarks/results/a100-stream.csv.gz
 ```
 
 ## GPULab A100 PCIe
