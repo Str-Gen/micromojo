@@ -8,7 +8,7 @@ from std.time import perf_counter_ns
 from flywheel import FileWindows, ReadMethod
 from max.gpu import global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
-from micromojo import AdamW, Device, LAMB
+from micromojo import AdamW, Device, LAMB, RNG
 from jepa import PatchGrid, patchify
 from jepa_pair import Shard
 from ramp_common import F32
@@ -57,6 +57,7 @@ def compare(a: Shard, b: Shard, first: LAMB, second: LAMB, train: Bool) raises:
 
 def measure(
     d: Device, mut source: FileWindows, resident: DeviceBuffer[.uint8], side: Int, batch: Int, width: Int, train: Bool,
+    *, redraw: Bool = False,
 ) raises:
     var ctx = d.gpu_context()
     var grid = PatchGrid(1, side, side)
@@ -82,7 +83,11 @@ def measure(
 
     var a = d.capture(one)
     var b = d.capture(two)
+    var left_draws = RNG(718)
+    var right_draws = RNG(718)
     var label = "train" if train else "encoder"
+    if redraw:
+        label = "train-redraw"
     for window in range(8):
         for turn in range(2):
             var stream = turn != window % 2
@@ -90,7 +95,7 @@ def measure(
 
             def consume(
                 device: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
-            ) raises {mut pos, mut first, mut second, imm}:
+            ) raises {mut pos, mut first, mut second, mut left_draws, mut right_draws, imm}:
                 if offset != pos or not len(data) or len(data) % size:
                     raise Error("expected consecutive whole RGB batches")
                 pos += len(data)
@@ -98,11 +103,15 @@ def measure(
                     var rgb = data.create_sub_buffer[.uint8](start, size)
                     if stream:
                         decode(device, rgb, right.x, side)
+                        if redraw:
+                            right.model.mask.resample_tubes(grid, side // 2, right_draws)
                         b.replay()
                         if train:
                             right.update(second)
                     else:
                         decode(device, rgb, left.x, side)
+                        if redraw:
+                            left.model.mask.resample_tubes(grid, side // 2, left_draws)
                         a.replay()
                         if train:
                             left.update(first)
@@ -122,6 +131,9 @@ def measure(
                     window, Float64(elapsed) / 1000 / Float64(steps), sep=",",
                 )
         if window == 0 or window == 7:
+            if redraw:
+                assert_equal(left_draws.state, right_draws.state)
+                assert_equal(left.model.mask.target.values(), right.model.mask.target.values())
             compare(left, right, first, second, train)
 
 
@@ -131,10 +143,14 @@ def main() raises:
     var batch = Int(args[3]) if len(args) > 3 else 4
     var batches = Int(args[5]) if len(args) > 5 else 1
     var width = Int(args[6]) if len(args) > 6 else 128
-    if not 2 <= len(args) <= 7 or side < 2 or side % 2 or min(batch, batches, width) <= 0 or width % 64:
+    var redraw = len(args) == 8 and args[7] == "--redraw"
+    if (
+        not (2 <= len(args) <= 7 or redraw)
+        or side < 2 or side % 2 or min(batch, batches, width) <= 0 or width % 64
+    ):
         raise Error(
             "usage: jepa-stream raw.rgb [even grid side] [batch] [auto|uring|pread|mmap] "
-            "[batches per read] [encoder width, multiple of 64]"
+            "[batches per read] [encoder width, multiple of 64] [--redraw]"
         )
     if batch > (1 << 30) // 48 // side // side // batches:
         raise Error("Flywheel windows must fit in 1 GiB")
@@ -170,3 +186,5 @@ def main() raises:
     print("verified", batch, side * side, source.size() // size, batches, source.method(), kind, sep=",")
     for train in [False, True]:
         measure(d, source, resident, side, batch, width, train)
+    if redraw:
+        measure(d, source, resident, side, batch, width, True, redraw=True)

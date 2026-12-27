@@ -16,13 +16,17 @@ from run_jepa import WINDOWS
 
 def samples(path, args, side, width, method, count):
     cmd = [args.binary, path, str(side), str(args.batch), method, str(count), str(width)]
+    modes = ["encoder", "train"]
+    if args.redraw:
+        cmd.append("--redraw")
+        modes.append("train-redraw")
     rows = csv.reader(subprocess.check_output(cmd, text=True).splitlines())
     status, batch, tokens, steps, group, actual, transfer, channels = next(rows)
     if (status != "verified" or actual in ("auto", "resident") or (method != "auto" and actual != method)
             or tuple(map(int, (batch, tokens, steps, group, channels))) != (
                 args.batch, side**2, args.steps, count, width)):
         raise ValueError(f"unexpected streaming result for {cmd}")
-    expected = {(mode, src, w) for mode in ("encoder", "train") for src in (actual, "resident") for w in WINDOWS}
+    expected = {(mode, src, w) for mode in modes for src in (actual, "resident") for w in WINDOWS}
     for mode, b, n, s, src, w, us in rows:
         key = (mode, src, w)
         if (key not in expected or (b, n, s) != (batch, tokens, steps)
@@ -86,6 +90,7 @@ if __name__ == "__main__":
     parser.add_argument("out", type=Path)
     parser.add_argument("--binary", type=Path, default=Path("build/jepa-stream"))
     parser.add_argument("--report", action="store_true")
+    parser.add_argument("--redraw", action="store_true", help="also train with fresh target rectangles every batch")
     parser.add_argument("--scratch", type=Path)
     parser.add_argument("--sides", nargs="+", type=int, default=[8, 14, 24, 32, 48])
     parser.add_argument("--widths", nargs="+", type=int, default=[128])

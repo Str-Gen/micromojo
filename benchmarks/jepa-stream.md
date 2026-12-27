@@ -60,6 +60,14 @@ batch, patch count, steps per pass, input source, window and µs per step.
 Use `auto` to allow a fallback when the container blocks io_uring.
 Adjust CPU affinity to the worker before repeating the sweep.
 
+Append `--redraw` after the width to add a third mode, `train-redraw`.
+This times the [mask sampler](../examples/jepa.mojo) between decoding
+each new batch and replaying the training graph. The two paths have
+separate random streams with identical seeds. Each image gets a square
+target in its top half and another in its bottom half, each covering
+one quarter of the grid. The fixed-mask training run still uses opposite
+quadrants. Both runs keep the same target count and graph shapes.
+
 ```bash
 for order in '8 14 24 32 48' '48 32 24 14 8' '24 32 48 8 14'
 do
@@ -88,6 +96,8 @@ export CUDA_VISIBLE_DEVICES=1
 taskset -c 17,37 python benchmarks/run_jepa_stream.py build/rgb.csv.gz --scratch /dev/shm
 taskset -c 17,37 python benchmarks/run_jepa_stream.py build/wide-rgb.csv.gz \
     --scratch /dev/shm --sides 8 14 24 --widths 384 768
+taskset -c 17,37 python benchmarks/run_jepa_stream.py build/redraw.csv.gz \
+    --scratch /dev/shm --sides 8 14 24 --widths 128 384 --groups 8 --redraw
 python3 -S benchmarks/run_jepa_stream.py --report benchmarks/results/a100-stream.csv.gz
 ```
 
