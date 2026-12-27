@@ -392,8 +392,17 @@ per window. Forward improved by 1.898× and forward with reverse by
 1.852×. All 2,240 mean squares passed. The tiled path won 310/311
 forwards and 311/311 with reverse. The 121-query, 363-key case still
 lost on this device (10.97 to 12.34 µs). GPU 0 measured 12.25 to
-10.35 µs against its row control. The other two forward and five
-reverse medians below 95% on GPU 1 used unchanged kernels.
+10.35 µs against its row control in the cutoff sweep. The other two
+forward and five reverse medians below 95% on GPU 1 used unchanged
+kernels.
+
+A [repeat of the 448 shapes on GPU 0](results/blackwell-attention-single-repeat.csv.gz)
+also lost that forward, 10.59 to 12.32 µs. Its forward with reverse
+improved from 41.71 to 32.80 µs. The reversal between the two grids
+on the same GPU makes the point result sensitive to the benchmark
+conditions. The full-grid geometric means were close on both cards.
+GPU 0 measured 1.895× forward and 1.851× with reverse, with 309/311
+and 311/311 wins on tiled shapes. All 2,240 mean squares passed.
 
 Build `benchmarks/attention.mojo` at `4ff7dfd` with the packages at
 `7de4aa6` (`boundaryhi`), `6e0508f` (`boundarylo`), `f2dd84f` (`boundary`)
