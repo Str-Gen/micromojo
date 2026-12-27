@@ -1,0 +1,180 @@
+"""Independent PyTorch reference for jepa_steps.mojo, including teacher updates."""
+
+import argparse
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from reference import sampler
+from verify import compare
+
+
+def positions(side, width):
+    r, c = np.indices((side, side)).reshape(2, -1)
+    pairs = np.arange(width // 2)
+    angles = np.stack([r, c], axis=1)[:, pairs % 2] * 10000.0 ** (-4 * (pairs // 2) / width)
+    data = np.stack((np.sin(angles), np.cos(angles)), axis=-1).reshape(side**2, width)
+    return torch.tensor(data, device=device, dtype=torch.float32)
+
+
+def norm(x):
+    return F.layer_norm(x, (x.shape[-1],))
+
+
+def block(x, weights, queries=None):
+    q, k, v, out, up, down = weights
+    h = norm(x)
+    z = x if queries is None else queries
+    features = h if queries is None else norm(z)
+
+    def split(t):
+        return t.view(*t.shape[:-1], 2, -1).transpose(1, 2)
+
+    y = F.scaled_dot_product_attention(split(features @ q), split(h @ k), split(h @ v))
+    z = z + y.transpose(1, 2).reshape(z.shape) @ out
+    return z + F.gelu(norm(z) @ up, approximate="tanh") @ down
+
+
+def measure(mode, full):
+    b, side = args.batch, args.side
+    n = side * side
+    train = mode == "train"
+    graph = args.engine == "graph"
+    uniform = sampler(42)
+    x = torch.tensor(uniform((b, n, 48), 1), device=device)
+    pos, pred_pos = positions(side, 128), positions(side, 64)
+    r, c = np.indices((side, side)).reshape(2, -1) // (side // 2)
+    quadrants = [np.flatnonzero(2 * r + c == q) for q in range(4)]
+    targets = np.stack([np.r_[quadrants[i % 4], quadrants[3 - i % 4]] for i in range(b)])
+    visible = np.stack([np.setdiff1d(np.arange(n), ids) for ids in targets])
+    rows = torch.arange(b, device=device)[:, None]
+    ids = torch.tensor(targets, device=device)
+    ctx = torch.tensor(visible, device=device)
+    tgt = ids.reshape(2 * b, n // 4)
+
+    def weight(i, j):
+        return torch.tensor(uniform((i, j), 1 / np.sqrt(i)), device=device, requires_grad=train)
+
+    def layer(width):
+        return [weight(width, width) for _ in range(4)] + [weight(width, 2 * width), weight(2 * width, width)]
+
+    enc = [weight(48, 128), *layer(128)]
+    proj = weight(128, 64)
+    token = torch.tensor(uniform((64,), .02), device=device, requires_grad=train)
+    pred, head = layer(64), weight(64, 128)
+    params = [*enc, proj, token, *pred, head]
+    teacher = [p.detach().clone() for p in enc]
+    if train:
+        opt = torch.optim.AdamW(params, lr=1e-4, fused=device == "cuda", capturable=graph)
+
+    def step():
+        if mode == "encoder":
+            return (norm(block(x @ enc[0] + pos, enc[1:])),)
+        if train:
+            opt.zero_grad(set_to_none=True)
+            z = x @ teacher[0] + pos
+            y = norm(block(z, teacher[1:]))[rows, ids] if full else norm(block(z, teacher[1:], z[rows, ids]))
+            y = y.reshape(2 * b, n // 4, 128)
+        context = norm(block(x[rows, ctx] @ enc[0] + pos[ctx], enc[1:])) @ proj + pred_pos[ctx]
+        queries = pred_pos[tgt] + token
+        inputs = torch.cat((context.repeat_interleave(2, dim=0), queries), dim=1)
+        features = block(inputs, pred)[:, n // 2:] if full else block(inputs, pred, queries)
+        output = norm(features) @ head
+        if not train:
+            return (output,)
+        loss = F.smooth_l1_loss(output, y)
+        loss.backward()
+        opt.step()
+        with torch.no_grad():
+            torch._foreach_mul_(teacher, .99)
+            torch._foreach_add_(teacher, enc, alpha=.01)
+        return y, output, loss
+
+    def snapshot(index, result):
+        tensors = list(result)
+        if train:
+            for p in params:
+                tensors.extend([p.grad, opt.state[p]["exp_avg"], opt.state[p]["exp_avg_sq"], p])
+            tensors.extend(teacher)
+        path = args.verify / f"{mode}-{index}.bin"
+        with path.open("wb") as file:
+            for t in tensors:
+                t.detach().cpu().numpy().tofile(file)
+        if args.check:
+            count, bad, error = compare(args.check / path.name, path, False)
+            print(path.name, count, bad, error, sep=",")
+            if bad:
+                raise ValueError(f"{bad} values outside the FP32 tolerances")
+
+    label = f"{mode},{b},{n},{'full' if full else 'selected'}"
+    run = step
+    sync()
+    start = time.perf_counter_ns()
+    if graph:
+        if args.verify and train:
+            initial = [p.detach().clone() for p in params]
+        for _ in range(3):
+            step()
+        captured = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(captured, stream=torch.cuda.current_stream()):
+            buffers = step()
+
+        def run():
+            captured.replay()
+            return buffers
+
+        if args.verify and train:
+            with torch.no_grad():
+                for p, init in zip(params, initial):
+                    p.copy_(init)
+                    for key in ("step", "exp_avg", "exp_avg_sq"):
+                        opt.state[p][key].zero_()
+                for t, p in zip(teacher, enc):
+                    t.copy_(p)
+    if args.verify:
+        for i in range(1, 3 if train else 2):
+            snapshot(i, run())
+        return
+    for _ in range(1 if graph else 4):
+        result = run()
+    sync()
+    print(label, "warm_ms", (time.perf_counter_ns() - start) / 1e6, sep=",")
+    for number in range(1, 8):
+        sync()
+        start = time.perf_counter_ns()
+        for _ in range(args.reps):
+            result = run()
+        sync()
+        print(label, number, (time.perf_counter_ns() - start) / args.reps / 1e6, sep=",")
+    sample = result[-1].square().mean().item()
+    if not np.isfinite(sample):
+        raise ValueError("nonfinite JEPA output")
+    print(label, "mean_square", sample, sep=",", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("engine", choices=["cpu", "gpu", "graph"])
+    parser.add_argument("--reps", type=int, default=4)
+    parser.add_argument("--side", type=int, default=14)
+    parser.add_argument("--batch", type=int, default=4)
+    parser.add_argument("--full", action="store_true")
+    parser.add_argument("--verify", type=Path)
+    parser.add_argument("--check", type=Path, help="compare a Mojo snapshot directory against --verify")
+    args = parser.parse_args()
+    if min(args.side, args.batch, args.reps) < 1 or args.side % 2 or (args.check and not args.verify):
+        parser.error("use positive sizes, even side, and --verify with --check")
+    if args.check and args.verify.resolve() == args.check.resolve():
+        parser.error("use separate snapshot directories for --verify and --check")
+    if args.verify:
+        args.verify.mkdir(parents=True, exist_ok=True)
+    device = "cpu" if args.engine == "cpu" else "cuda"
+    sync = torch.cuda.synchronize if device == "cuda" else lambda: None
+    torch.backends.cuda.matmul.allow_tf32 = False
+    if device == "cuda":
+        torch.cuda.set_stream(torch.cuda.Stream())
+    for name in ("encoder", "predict", "train"):
+        measure(name, args.full)

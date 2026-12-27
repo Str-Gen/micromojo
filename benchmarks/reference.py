@@ -12,9 +12,9 @@ import numpy as np
 BATCH = dict(block=1024, mlp=1024, ragged=127, cnn=16, decoder=4)
 
 
-def inputs(name, n):
+def sampler(seed):
     """Same SplitMix64 sequence as micromojo.random, including draw order."""
-    state, step = 42, 0x9E3779B97F4A7C15
+    state, step = seed, 0x9E3779B97F4A7C15
 
     def uniform(shape, bound):
         nonlocal state
@@ -26,6 +26,11 @@ def inputs(name, n):
         u = ((z ^ (z >> 31)) >> 11).astype(np.float64) / (1 << 53)
         return (u * (2 * bound) - bound).astype(np.float32).reshape(shape)
 
+    return uniform
+
+
+def inputs(name, n):
+    uniform = sampler(42)
     if name == "block":
         x, classes, shapes = (n, 1024), 1, [(1024, 1024)]
     elif name == "cnn":
