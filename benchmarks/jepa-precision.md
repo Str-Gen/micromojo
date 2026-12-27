@@ -241,3 +241,60 @@ The new stage audit again passed all 30,132,480 values with matched
 inputs, maximum error below `5.61e-6`. With each framework using
 its own preceding outputs, 1,032, 36,932 and 328,242 final encoder
 values exceeded the FP32 bound, with maximum change below 0.00243.
+
+### Matched BF16 projections in PyTorch
+
+[Raw windows](results/blackwell-jepa-mixed-torch.csv.gz) · [Per-file checks](results/blackwell-jepa-mixed-torch.checks.csv)
+
+For each projection, both implementations round the two operands of
+the forward product and each of its two adjoints to BF16. The result
+and accumulation are FP32. Attention, normalization, residuals, AdamW
+and the momentum update stay FP32. The [reference](jepa_reference.py)
+reuses the rounded inputs for backward. PyTorch 2.8 uses
+`torch.mm(..., out_dtype=torch.float32)` with reduced-precision reduction
+disabled. The compiler sees an opaque operator for this product and a
+shape rule. The rest of the step remains available for fusion.
+
+These are **timing comparisons**. At batch four, across 64, 196 and
+576 patches, 6,529,651 of 251,982,866 selected-query values from Mojo
+eager crossed the FP32 bound against PyTorch eager. The largest absolute
+change was below 0.005815. PyTorch's compiled graph crossed the same
+bound on 5,657,631 values against its own eager run. Mojo replay was
+bitwise identical to Mojo eager on all 503,965,732 values across both
+query strategies. The [stage audit](#locating-bf16-discrepancies-across-implementations)
+isolates errors when the operands are held fixed.
+
+The table gives the fastest measured PyTorch median divided by the
+Mojo replay median, pooled by geometric mean. Each case takes the
+fastest of eager, CUDA graph and compiled CUDA graph with either
+query strategy. A p95 pass requires at most 90% of the p95 of that
+same reference. Inference counts the encoder and predictor separately.
+
+| Width | Training | Wins | p95 passes | Inference | Wins | p95 passes |
+|---:|---:|---:|---:|---:|---:|---:|
+| 128 | 1.666× | 3/3 | 3/3 | 1.161× | 5/6 | 5/6 |
+| 384 | 1.455× | 3/3 | 3/3 | 1.052× | 4/6 | 3/6 |
+| 768 | 1.182× | 2/3 | 2/3 | 0.963× | 3/6 | 2/6 |
+
+At 768 channels and 196 patches, PyTorch won all three. Mojo and
+PyTorch took 192.86 and 141.17 µs for the encoder, 302.79 and
+205.34 µs for prediction and 1,419.58 and 1,362.10 µs for training.
+
+Use the mixed binary at `939a527` and the Python harness at `6dc2dea`
+on GPU 0 with CPUs 16 and 36. Each shape has three trials of seven
+windows with 16 calls per window. The archive joins the three runs
+below with one header. The timed compiler adapter invoked the registered
+custom operator directly. The committed adapter uses its dispatcher
+handle to support the original five-workload script too. At 196 patches
+all three widths agreed across adapters within the FP32 tolerance,
+including loss-only compiled steps. The largest difference was below
+`5.68e-7`, also observed between repeats of the same adapter.
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+for width in 128 384 768; do
+    taskset -c 16,36 python benchmarks/run_jepa.py "build/bf-$width.csv.gz" \
+        --bf16 --scratch /dev/shm --sides 8 14 24 --width "$width" --batch 4 --reps 16
+done
+python3 benchmarks/run_jepa.py benchmarks/results/blackwell-jepa-mixed-torch.csv.gz --score
+```
