@@ -1,6 +1,7 @@
 """SplitMix64 for host draws and indexed device sampling."""
 
-from std.math import iota
+from std.math import cos, iota, log, sin, sqrt, tau
+from layout import Coord
 from .device import Device
 from .tensor import Tensor
 
@@ -35,9 +36,45 @@ struct RNG(Movable):
     def uniform(
         mut self, var shape: List[Int], low: Float64, high: Float64, device: Device, *, requires_grad: Bool = True
     ) raises -> Tensor[DType.float32]:
-        var n = Tensor[.float32]._checked_size(shape)
-        var values = [Float32(low + (high - low) * self.random()) for _ in range(n)]
-        return Tensor[DType.float32](values, shape^, device, requires_grad=requires_grad)
+        return self._draw[False](shape^, device, requires_grad, low, high - low)
+
+    def normal(
+        mut self, var shape: List[Int], device: Device, *, requires_grad: Bool = True
+    ) raises -> Tensor[DType.float32]:
+        """Standard normal draws. The last unused Box-Muller value is discarded at odd sizes."""
+        return self._draw[True](shape^, device, requires_grad, 0, 1)
+
+    def _draw[normal: Bool](
+        mut self, var shape: List[Int], device: Device, track: Bool, low: Float64, span: Float64,
+    ) raises -> Tensor[DType.float32]:
+        # Preserve the 53-bit uniform stream, including on devices without FP64.
+        var target = device.copy() if device.supports[.float64]() else Device()
+        var result = Tensor[.float32].unsafe_empty(target, shape^)
+        var n, p, seed = result.numel(), result.unsafe_ptr(), self.state
+        comptime scale = 1.0 / Float64(1 << 53)
+        comptime if normal:
+            def sample[w: Int, al: Int = 1](c: Coord) {var}:
+                comptime for j in range(w):
+                    var i = 2 * (Int(c[0]) + j)
+                    var u = (RNG.at[2](seed, i) >> 11).cast[DType.float64]() * scale
+                    var radius = sqrt(-2 * log(1 - max(scale, u[0])))
+                    var angle = Float32(tau * u[1])
+                    p[unsafe_offset=i] = Float32(radius) * cos(angle)
+                    if i + 1 < n:
+                        p[unsafe_offset=i + 1] = Float32(radius) * sin(angle)
+
+            target.launch[.float64]((n + 1) // 2, sample, cost=16)
+            self.state += UInt64(n + n % 2) * Self.STEP
+        else:
+            def fill[w: Int, al: Int = 1](c: Coord) {var}:
+                var i = Int(c[0])
+                var u = (RNG.at[w](seed, i) >> 11).cast[DType.float64]() * scale
+                p.unsafe_offset(i).unsafe_store((u * span + low).cast[DType.float32]())
+
+            target.launch[.float64, gpu_width=2](n, fill)
+            self.state += UInt64(n) * Self.STEP
+        result.node[].tracked = track
+        return result.to(device)
 
     def permutation(mut self, n: Int) -> List[Int]:
         var order = [i for i in range(n)]

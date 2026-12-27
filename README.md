@@ -454,6 +454,16 @@ existing buffers. The caller supplies batches. The test generates the next
 batch from the restored RNG and compares the fifth update exactly.
 Run `pixi run --locked test-resume`.
 
+`rng.uniform(shape, low, high, device)` fills an FP32 tensor using the
+same SplitMix64 sequence as successive scalar draws. `rng.normal(shape,
+device)` uses Box–Muller pairs and discards the extra draw when the
+element count is odd. Both initialize trainable leaves by default.
+Pass `requires_grad=False` for data or fixed random projections. A device
+without FP64 support receives host-generated values to preserve the
+53-bit uniform stream. Replay repeats the seed used during capture.
+For fresh samples, draw outside the recording and assign into its input.
+Run `pixi run --locked test-random` to check the sequence and state.
+
 For inverted dropout, draw `var seed = rng.next()` once per training call and use
 `dropout(x, 0.25, training=True, seed=seed)` from `micromojo.nn`. On GPU and
 on larger CPU tensors, forward and backward each compute the mask from

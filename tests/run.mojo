@@ -15,6 +15,7 @@ import test_moe
 import test_movement
 import test_nn
 import test_one_cycle
+import test_random
 import test_recompute
 import test_resume
 import test_rows
@@ -23,6 +24,7 @@ import test_yolov8
 
 
 def main() raises:
+    test_random.main()
     test_gemm.main()
     test_movement.main()
     test_rows.main()
