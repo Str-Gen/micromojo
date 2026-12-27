@@ -563,11 +563,15 @@ def gpu_gemm[ta: Bool, tb: Bool](
             # In a weight gradient both operands have four contiguous
             # output features, even with an incomplete K slice.
             comptime if ta and not tb:
-                if k % _depth[_TILE, True] and m % 4 == n % 4 == 0 and sms < tiles <= 12 * sms:
-                    if 64 <= k <= 768:
-                        return launch[True, _TILE, bounded=True]()
-                    if 768 < k <= 2048 and m % 64 == n % 64 == 0:
+                # Only a complete 64² grid can split a long reduction.
+                # Otherwise keep enough independent blocks to hide it.
+                var full = m % 64 == n % 64 == 0
+                var minimum = sms // 2 if k <= 768 else sms if full else 2 * sms
+                if (64 <= k <= 2048 and k % _depth[_TILE, True] and m % 4 == n % 4 == 0
+                    and minimum < tiles <= 24 * sms):
+                    if k > 768 and full:
                         return launch[True, 64, height=64, bounded=True]()
+                    return launch[True, _TILE, bounded=True]()
             var partial = not ta and m % 128 != 0
             # With transposed B, both inputs have contiguous K and
             # larger tiles amortize their scalar copies sooner.

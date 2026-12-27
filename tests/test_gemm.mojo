@@ -143,6 +143,8 @@ def run(device: Device) raises:
         # reduction with full 64² panels on a large Ampere GPU.
         check[True, False](device, 132, 260, 197, 5, -0.5)
         check[True, False](device, 128, 128, 787, 9, 0.25)
+        check[True, False](device, 192, 320, 197, 1, -0.5)
+        check[True, False](device, 144, 248, 787, 6, 0.25)
         # A single valid row in the last 64² panel of a split
         # input gradient. Include the old value exactly once.
         check[False, True](device, 385, 512, 784, 1, -0.5)
