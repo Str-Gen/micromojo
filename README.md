@@ -12,6 +12,7 @@ pixi run --locked test-package      # isolated compiled consumers
 pixi run --locked ramp -- cpu
 pixi run --locked ramp -- gpu       # requires a GPU
 pixi run --locked ramp -- gpu jepa  # just the 14 visual prediction probes
+pixi run --locked ramp -- gpu jepa 49 58 59
 pixi run --locked bench-jepa -- replay 24 14 4 selected
 pixi run --locked bench-jepa -- replay 16 24 4 selected --width 768 --blocks 8
 pixi run --locked bench-lejepa -- 8
@@ -610,8 +611,8 @@ needs a dataset or Python framework.
 | 58 | I-JEPA, four strips | Split each target from probe 49 into two independent rows and share the context projections |
 | 59 | I-JEPA, changing masks | Repeat probe 58 with the same initial weights and first step, then redraw the four strips |
 
-All 58 probes passed on the GPULab host CPU and RTX PRO 4500 Blackwell.
-Each ran 116 optimizer steps and 530 directional derivative checks.
+All 59 probes passed on the GPULab host CPU and RTX PRO 4500 Blackwell.
+Each ran 118 optimizer steps and 546 directional derivative checks.
 The first 57 probes also passed on H200 NVL and A100 PCIe with 114 steps
 and 514 checks per GPU. The earlier 45 probes ran on each of five
 targets with 90 optimizer steps and 307 checks per target. The worst
@@ -631,6 +632,12 @@ The ramp splits its checks and models across
 ### Joint-embedding prediction
 
 Run `pixi run --locked ramp -- cpu jepa` or replace `cpu` with `gpu`.
+Append any distinct probe numbers from 46 to 59 to run a subset in
+ramp order. For example, `jepa 49 58 59` compares two rectangles, four
+strips and a change of mask between updates. The inputs and initial
+weights are the same as in the full ramp. Use `jepa 52 53` for the
+two action predictors or `jepa 55 56 57` for dense video.
+
 The [image and video example](examples/jepa.mojo) uses channels-last
 images or clips. `patchify(x, patch, tube)` groups pixels in time, row,
 column order. `BlockMask` accepts a list of hidden positions per sample.

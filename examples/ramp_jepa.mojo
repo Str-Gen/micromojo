@@ -71,16 +71,18 @@ def _weighted_sum(terms: F32, weights: F32) raises -> F32:
     return (terms * weights).sum()
 
 
-def _dense_video(device: Device, patches: F32, grid: PatchGrid) raises:
+def _dense_video(device: Device, patches: F32, grid: PatchGrid, probes: List[Int]) raises:
     # Vary only the depth, then the supervised levels of that same stack.
     # Unlike masked-only prediction, the predictor must evaluate every row.
     var hidden: List[List[Int]] = [grid.quadrant(0), grid.quadrant(3)]
     var weights = F32([1, 0.2], [2], device)
-    for depth, multi, name in [
-        (1, False, "V-JEPA 2.1 / weighted visible and masked patches"),
-        (4, False, "V-JEPA 2.1 / deeper encoder, final targets"),
-        (4, True, "V-JEPA 2.1 / three intermediate levels + final features"),
+    for number, depth, multi, name in [
+        (55, 1, False, "V-JEPA 2.1 / weighted visible and masked patches"),
+        (56, 4, False, "V-JEPA 2.1 / deeper encoder, final targets"),
+        (57, 4, True, "V-JEPA 2.1 / three intermediate levels + final features"),
     ]:
+        if probes and number not in probes:
+            continue
         var rng = RNG(455)
         var model = DenseVideo(grid, hidden, 24, 12, 8, device, rng, depth=depth, multi=multi)
         var online = model.encoder.parameters()
@@ -110,52 +112,7 @@ def _views(device: Device) raises:
     )
 
 
-def run_jepa(device: Device) raises:
-    var rng = RNG(174)
-    var images = rng.uniform([BATCH, 8, 8, 3], -1, 1, device, requires_grad=False)
-    probe("vision / patch Transformer + mean pooling", PatchClassifier(device, rng), images, I32([0, 2], [BATCH], device), 3)
-    var grid = PatchGrid(1, 4, 4)
-    var x = patchify(images, 2)
-    var single = BlockMask(device, grid.size(), [grid.quadrant(0), grid.quadrant(3)])
-    # Keep student initialization, visible tokens and predictor width fixed
-    # when replacing the pixel objective with a momentum feature target.
-    var pixels = RNG(411)
-    var features = RNG(411)
-    run_probe(
-        "vision / asymmetric masked pixel reconstruction",
-        MaskedPrediction(grid, single, 12, 12, 8, device, pixels, pixels=True),
-        x, Objective(single.split_targets(single.select(x)), mse_loss[.float32]),
-    )
-    _feature_probe(
-        "I-JEPA / one target block + smooth L1",
-        MaskedPrediction(grid, single, 12, 12, 8, device, features), x, smooth_l1_loss[.float32],
-    )
-    var rectangles: List[List[Int]] = [grid.quadrant(0) + grid.quadrant(3), grid.quadrant(2) + grid.quadrant(1)]
-    var multi = BlockMask(device, grid.size(), rectangles, 2)
-    var four = RNG()
-    four.state = rng.state
-    _feature_probe(
-        "I-JEPA / two predictions from shared context",
-        MaskedPrediction(grid, multi, 12, 12, 8, device, rng), x, smooth_l1_loss[.float32],
-    )
-
-    var clip = rng.uniform([BATCH, 4, 8, 8, 3], -1, 1, device, requires_grad=False)
-    var video = patchify(clip, 2, 2)
-    var space_time = PatchGrid(2, 4, 4)
-    var tubes = BlockMask(
-        device, space_time.size(),
-        [space_time.quadrant(0) + space_time.quadrant(2), space_time.quadrant(3) + space_time.quadrant(0)],
-    )
-    _feature_probe(
-        "V-JEPA / space-time tubelets + full-duration masks",
-        MaskedPrediction(space_time, tubes, 24, 12, 8, device, rng), video, l1_loss[.float32],
-    )
-    var future = BlockMask(device, space_time.size(), [List(range(16, 32)) for _ in range(BATCH)])
-    _feature_probe(
-        "video / predict future tubelets from a visible prefix",
-        MaskedPrediction(space_time, future, 24, 12, 8, device, rng), video, l1_loss[.float32],
-    )
-
+def _actions(device: Device, clip: F32, mut rng: RNG, probes: List[Int]) raises:
     # Each frame gets its own encoder attention. Joint video features
     # here would leak future observations into the causal predictor.
     var encoder = PatchEncoder(PatchGrid(1, 2, 2), 48, 12, 2, device, rng).frozen()
@@ -164,26 +121,87 @@ def run_jepa(device: Device) raises:
     var actions = rng.uniform([BATCH, 3, 7], -1, 1, device, requires_grad=False)
     var states = rng.uniform([BATCH, 3, 7], -1, 1, device, requires_grad=False)
     var next_frames = frames.narrow(1, 1, 3)
-    for rollout in [False, True]:
+    for number, rollout in [(52, False), (53, True)]:
+        if probes and number not in probes:
+            continue
         var init = RNG(709)
         var predictor = ActionPredictor(actions, states, 4, 12, 8, device, init, rollout=rollout)
         run_probe(
             "V-JEPA 2-AC / three-step rollout" if rollout else "V-JEPA 2-AC / teacher-forced next frame",
             predictor, frames.narrow(1, 0, 1 if rollout else 3), Objective(next_frames, l1_loss[.float32]),
         )
-    _views(device)
-    _dense_video(device, video, space_time)
+
+
+def run_jepa(device: Device, probes: List[Int] = []) raises:
+    """Run selected probes in ramp order, preserving the full run's random stream."""
+    def take(number: Int) {imm} -> Bool:
+        return not probes or number in probes
+
+    var rng = RNG(174)
+    var images = rng.uniform([BATCH, 8, 8, 3], -1, 1, device, requires_grad=False)
+    # Initialize models using the shared RNG even when their steps are skipped.
+    var classifier = PatchClassifier(device, rng)
+    if take(46):
+        probe("vision / patch Transformer + mean pooling", classifier, images, I32([0, 2], [BATCH], device), 3)
+    var grid = PatchGrid(1, 4, 4)
+    var x = patchify(images, 2)
+    var single = BlockMask(device, grid.size(), [grid.quadrant(0), grid.quadrant(3)])
+    # Keep student initialization, visible tokens and predictor width fixed
+    # when replacing the pixel objective with a momentum feature target.
+    var pixels = RNG(411)
+    var features = RNG(411)
+    if take(47):
+        run_probe(
+            "vision / asymmetric masked pixel reconstruction",
+            MaskedPrediction(grid, single, 12, 12, 8, device, pixels, pixels=True),
+            x, Objective(single.split_targets(single.select(x)), mse_loss[.float32]),
+        )
+    if take(48):
+        _feature_probe(
+            "I-JEPA / one target block + smooth L1",
+            MaskedPrediction(grid, single, 12, 12, 8, device, features), x, smooth_l1_loss[.float32],
+        )
+    var rectangles: List[List[Int]] = [grid.quadrant(0) + grid.quadrant(3), grid.quadrant(2) + grid.quadrant(1)]
+    var multi = BlockMask(device, grid.size(), rectangles, 2)
+    var four = RNG()
+    four.state = rng.state
+    var shared = MaskedPrediction(grid, multi, 12, 12, 8, device, rng)
+    if take(49):
+        _feature_probe("I-JEPA / two predictions from shared context", shared, x, smooth_l1_loss[.float32])
+
+    var clip = rng.uniform([BATCH, 4, 8, 8, 3], -1, 1, device, requires_grad=False)
+    var video = patchify(clip, 2, 2)
+    var space_time = PatchGrid(2, 4, 4)
+    var tubes = BlockMask(
+        device, space_time.size(),
+        [space_time.quadrant(0) + space_time.quadrant(2), space_time.quadrant(3) + space_time.quadrant(0)],
+    )
+    var spatial = MaskedPrediction(space_time, tubes, 24, 12, 8, device, rng)
+    if take(50):
+        _feature_probe("V-JEPA / space-time tubelets + full-duration masks", spatial, video, l1_loss[.float32])
+    var future = BlockMask(device, space_time.size(), [List(range(16, 32)) for _ in range(BATCH)])
+    var temporal = MaskedPrediction(space_time, future, 24, 12, 8, device, rng)
+    if take(51):
+        _feature_probe("video / predict future tubelets from a visible prefix", temporal, video, l1_loss[.float32])
+    if take(52) or take(53):
+        _actions(device, clip, rng, probes)
+    if take(54):
+        _views(device)
+    if take(55) or take(56) or take(57):
+        _dense_video(device, video, space_time, probes)
 
     # Split each rectangle into two rows. Match probe 49's inputs, target
     # order and initialization while changing only the attention boundaries.
     var strips = BlockMask(device, grid.size(), rectangles, 4)
     var changing = RNG()
     changing.state = four.state
-    _feature_probe(
-        "I-JEPA / four target strips with shared key and value projections",
-        MaskedPrediction(grid, strips, 12, 12, 8, device, four), x, smooth_l1_loss[.float32],
-    )
-    _feature_probe(
-        "I-JEPA / resample four target strips between updates",
-        MaskedPrediction(grid, strips, 12, 12, 8, device, changing), x, smooth_l1_loss[.float32], redraw=grid,
-    )
+    if take(58):
+        _feature_probe(
+            "I-JEPA / four target strips with shared key and value projections",
+            MaskedPrediction(grid, strips, 12, 12, 8, device, four), x, smooth_l1_loss[.float32],
+        )
+    if take(59):
+        _feature_probe(
+            "I-JEPA / resample four target strips between updates",
+            MaskedPrediction(grid, strips, 12, 12, 8, device, changing), x, smooth_l1_loss[.float32], redraw=grid,
+        )

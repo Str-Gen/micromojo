@@ -22,14 +22,20 @@ from ramp_sequence import (
 
 def main() raises:
     var args = argv()
-    if len(args) > 3 or (len(args) >= 2 and args[1] != "cpu" and args[1] != "gpu") or (
-        len(args) == 3 and args[2] != "jepa"
+    if (len(args) >= 2 and args[1] != "cpu" and args[1] != "gpu") or (
+        len(args) >= 3 and args[2] != "jepa"
     ):
-        raise Error("usage: architecture-ramp [cpu|gpu] [jepa]")
-    if len(args) == 3:
+        raise Error("usage: architecture-ramp [cpu|gpu] [jepa [probe ...]]")
+    if len(args) >= 3:
+        var probes = List[Int]()
+        for i in range(3, len(args)):
+            var number = Int(args[i])
+            if not 46 <= number <= 59 or number in probes:
+                raise Error("expected distinct JEPA probe numbers from 46 to 59")
+            probes.append(number)
         var device = Device(gpu=args[1] == "gpu", cache_bytes=16 << 20)
         print("JEPA ramp on", device.name(), "(FP32)")
-        run_jepa(device)
+        run_jepa(device, probes)
         return device.synchronize()
     run(len(args) == 1 or args[1] == "gpu")
 
