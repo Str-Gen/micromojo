@@ -173,6 +173,14 @@ def run(device: Device) raises:
         var seed = F.full([4608, 256], -0.5, device)
         var grad = features.matmul(seed, transpose_a=True)
         assert_equal(grad.values(), List[Float32](length=128 * 256, fill=-288))
+        # Two split weight gradients with incomplete output panels and
+        # one value in the final K slice. Add the prior only at the merge.
+        check[True, False](device, 120, 124, 2305, 2, -0.5)
+        var samples = F.full([2, 12289, 120], 0.125, device)
+        var upstream = F.full([2, 12289, 124], -0.5, device)
+        var offset = F([Float32(i) for i in range(124)], [124], device)
+        var long = samples.matmul(upstream, transpose_a=True, bias=offset.copy())
+        assert_equal(long.values(), [Float32(i % 124) - 768.0625 for i in range(2 * 120 * 124)])
         # Two blocks per SM on a wide GPU. Exercise an 8×16 register
         # tile with a partial last column, then both axes and a K split.
         var x = F.full([2048, 128], 0.25, device)

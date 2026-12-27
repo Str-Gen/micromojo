@@ -311,7 +311,9 @@ def _multiply_tile[
             if piece >= 0:
                 var index = (piece * height + r) * size + col
                 partial.unsafe_offset(index).unsafe_store[alignment=16](value)
-            elif (size == 64 and not tail_rows) or (row0 + r < rows and (size == 64 or col0 + col < cols)):
+            elif ((size == 64 and not tail_depth) or col0 + col < cols) and (
+                (size == 64 and not tail_rows and not tail_depth) or row0 + r < rows
+            ):
                 var index = c_base + (row0 + r) * cols + col0 + col
                 _store4[vec](c, index, col0 + col, cols - col0 - col, value * alpha, beta, prior)
 
@@ -511,7 +513,10 @@ def gpu_gemm[ta: Bool, tb: Bool](
         var blocks = ceildiv(m, height) * ceildiv(n, size) * batches
         # Split the last partial wave. Larger blocks use more registers per SM.
         comptime span = max(size, threads // 2)
-        var slots = sms if size == 128 and not wide else (256 // span) * sms
+        comptime one_per_sm = (size == 128 and not wide) or (
+            default_accelerator()._is_sm_120x() and ta and not tb and size == height == 64
+        )
+        var slots = sms if one_per_sm else (256 // span) * sms
         # On SM120 the regular tile can keep a ragged reduction local
         # once at least half the SMs have their own output block.
         var short = k <= 256 and default_accelerator()._is_sm_8x_or_newer()
@@ -562,6 +567,17 @@ def gpu_gemm[ta: Bool, tb: Bool](
         return Bool(bias)
 
     comptime if default_accelerator()._is_sm_8x_or_newer():
+        comptime if ta and not tb and default_accelerator()._is_sm_120x():
+            # Long weight gradients can amortize a split-K merge even
+            # with few outputs. Reuse both input rows across larger tiles,
+            # keeping at least 3/4 of a 64² grid or 7/8 of a 128² grid.
+            # Count K elements per SM across the original 32² tiles.
+            if k >= 1024 and m % 4 == n % 4 == 0 and (tiles <= sms or k % _depth[128, True]):
+                var work = tiles * k
+                if work >= 4608 * sms and 8 * m * n >= 7 * align_up(m, 128) * align_up(n, 128):
+                    return launch[True, 128, bounded=True]()
+                if tiles <= sms and work >= 640 * sms and 4 * m * n >= 3 * align_up(m, 64) * align_up(n, 64):
+                    return launch[True, 64, height=64, bounded=True]()
         comptime if large_ampere:
             # In a weight gradient both operands have four contiguous
             # output features, even with an incomplete K slice.
