@@ -144,6 +144,14 @@ def run(device: Device) raises:
         check[False, False](device, 205, 512, 80, 3, 0.25)
         check[False, True](device, 205, 512, 80, 3, -0.5)
         check[False, True](device, 391, 768, 592, 2, 0.25)
+        # One and two waves of 64×128 on SM120. The last row
+        # tile contains a single valid row in either case.
+        check[False, False](device, 129, 128, 528, 24, -0.5)
+        var columns = F.full([768, 1536], -0.5, device)
+        var patches = F.full([769, 768], 0.25, device)
+        var skip = F.full([769, 1536], 0.125, device)
+        var added = patches.matmul(columns, bias=skip.copy())
+        assert_equal(added.values(), List[Float32](length=769 * 1536, fill=-95.875))
         var partial = F.full([785, 1536], 0.25, device)
         var wide = F.full([1536, 772], -0.5, device)
         assert_equal((partial @ wide).values(), List[Float32](length=785 * 772, fill=-192))

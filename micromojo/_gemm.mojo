@@ -31,8 +31,8 @@ comptime _Write = MutPointer[Float32, MutUntrackedOrigin]
 comptime _SharedPtr = MutPointer[Float32, MutUntrackedOrigin, address_space=AddressSpace.shared]
 comptime _Vec = SIMD[.float32, 4]
 
-# The tile parameter is its column count. Use two warps of 4×8
-# lane tiles for a 32×64 panel. All other blocks are square.
+# The tile parameter is its column count. Two warps cover 32×64
+# with 4×8 outputs per lane, four cover 64×128 with 8×8.
 comptime BK = 8
 comptime _TILE = 32
 comptime _height[size: Int] = 32 if size == 64 else size
@@ -42,9 +42,9 @@ comptime _depth[size: Int, vec: Bool] = 16 if (
     (size >= 64 and vec)
     or ((size == _TILE or (size == 16 and not vec)) and default_accelerator()._is_sm_8x_or_newer())
 ) else BK
-comptime _threads[size: Int, vec: Bool, ta: Bool, wide: Bool = False] = (
+comptime _threads[size: Int, vec: Bool, ta: Bool, wide: Bool = False, height: Int = _height[size]] = (
     (128 if vec or ta or default_accelerator()._is_sm_8x_or_newer() else 64)
-    if size <= _TILE else (128 if wide else (size // 8) ** 2)
+    if size <= _TILE else (128 if wide else (64 if size == 64 else 2 * height))
 )
 
 
@@ -123,8 +123,8 @@ def _outer_kernel(
         _store4[True](c, index, col, 4, value * alpha, beta, prior)
 
 
-@__llvm_metadata(MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(_threads[size, vec, transpose_a, wide])))
-def _gemm_kernel[transpose_a: Bool, transpose_b: Bool, vec: Bool, size: Int, wide: Bool = False](
+@__llvm_metadata(MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(_threads[size, vec, transpose_a, wide, height])))
+def _gemm_kernel[transpose_a: Bool, transpose_b: Bool, vec: Bool, size: Int, wide: Bool, height: Int](
     a: _Read, b: _Read, c: _Write, partial: _Write,
     m: Int64, n: Int64, k: Int64, alpha: Float32, beta: Float32, prior: _Write,
     dp_tiles: Int64, tail_tiles: Int64, k_chunk: Int64,
@@ -133,29 +133,31 @@ def _gemm_kernel[transpose_a: Bool, transpose_b: Bool, vec: Bool, size: Int, wid
 
     Blocks below `dp_tiles` compute whole tiles and write `c`. The rest split
     the last `tail_tiles` tiles along k into `k_chunk`-deep pieces and write
-    dense size x size partials, reduced in a fixed order on the same stream.
+    dense height × size partials, reduced in a fixed order on the same stream.
     """
     var rows, cols, depth = Int(m), Int(n), Int(k)
     var tile = block_idx.x
     var k_start, k_stop = 0, depth
-    # The 32×64 path never splits K.
-    var piece = -1 if size == 64 else tile - Int(dp_tiles)
+    # Rectangular panels never split K.
+    var piece = -1 if height != size else tile - Int(dp_tiles)
     if piece >= 0:
         var split, slot = divmod(piece, Int(tail_tiles))
         tile = Int(dp_tiles) + slot
         k_start = split * Int(k_chunk)
         k_stop = min(depth, k_start + Int(k_chunk))
-    comptime height = _height[size]
     var batch, tile_m, tile_n = _tile_coords(tile, ceildiv(rows, height), ceildiv(cols, size))
     var a_base, b_base, c_base = batch * rows * depth, batch * depth * cols, batch * rows * cols
     var row0, col0 = tile_m * height, tile_n * size
-    _multiply_tile[transpose_a, transpose_b, vec, size, wide](
+    _multiply_tile[transpose_a, transpose_b, vec, size, wide, height](
         a, b, c, partial, a_base, b_base, c_base, rows, cols, depth, row0, col0, k_start, k_stop, piece, alpha, beta, prior,
     )
 
 
 @inline(.always)
-def _multiply_tile[transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size: Int = _TILE, wide: Bool = False](
+def _multiply_tile[
+    transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size: Int = _TILE,
+    wide: Bool = False, height: Int = _height[size],
+](
     a: _Read, b: _Read, c: _Write, partial: _Write, a_base: Int, b_base: Int, c_base: Int,
     rows: Int, cols: Int, depth: Int, row0: Int, col0: Int, var k_start: Int, k_stop: Int,
     piece: Int, alpha: Float32, beta: Float32, prior: _Write,
@@ -172,8 +174,9 @@ def _multiply_tile[transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size
     # Four warps then cover the same 128² outputs as eight warps.
     comptime assert not wide or (vec and size == 128 and not transpose_b)
     comptime cols_per_lane = 16 if wide else (4 if small else 8)
-    comptime threads = _height[size] * size // (edge * cols_per_lane)
-    comptime groups = _threads[size, vec, transpose_a, wide] // threads
+    comptime threads = height * size // (edge * cols_per_lane)
+    comptime groups = _threads[size, vec, transpose_a, wide, height] // threads
+    comptime assert groups >= 1
     # Eight teams of scalar loads need a shorter ring to fit in 48 KiB.
     comptime double = size == 128 or (size == 16 and not vec) or (size == 64 and not transpose_a and not transpose_b)
     comptime stages = (2 if double else 3) if pipelined else 1
@@ -201,7 +204,7 @@ def _multiply_tile[transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size
         # when K is contiguous. Otherwise a lane can load four neighbors.
         comptime along_k = not transpose_a if left else transpose_b
         comptime width = 4 if vec and not along_k else 1
-        comptime lanes = (_height[size] if left else size) // width
+        comptime lanes = (height if left else size) // width
         var start, extent = (row0, rows) if left else (col0, cols)
         var row_step, k_step = (depth, 1) if along_k else (1, extent)
         var src = (x0 if left else y0).unsafe_address_space_cast[AddressSpace.global]()
@@ -302,7 +305,7 @@ def _multiply_tile[transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size
                 var at = j * size * size + (i * threads + tid) * 4
                 value += sums.unsafe_offset(at).unsafe_load[width=4, alignment=16]()
             if piece >= 0:
-                var index = (piece * _height[size] + r) * size + col
+                var index = (piece * height + r) * size + col
                 partial.unsafe_offset(index).unsafe_store[alignment=16](value)
             elif (size == 64 and not tail_rows) or (row0 + r < rows and (size == 64 or col0 + col < cols)):
                 var index = c_base + (row0 + r) * cols + col0 + col
@@ -498,18 +501,18 @@ def gpu_gemm[ta: Bool, tb: Bool](
         return Bool(bias)
     var tiles = ceildiv(m, _TILE) * ceildiv(n, _TILE) * batches
 
-    def launch[vec: Bool, size: Int, wide: Bool = False]() raises {imm} -> Bool:
-        comptime kernel = _gemm_kernel[ta, tb, vec, size, wide]
-        comptime height = _height[size]
+    def launch[vec: Bool, size: Int, wide: Bool = False, height: Int = _height[size]]() raises {imm} -> Bool:
+        comptime kernel = _gemm_kernel[ta, tb, vec, size, wide, height]
+        comptime threads = _threads[size, vec, ta, wide, height]
         var blocks = ceildiv(m, height) * ceildiv(n, size) * batches
         # Split the last partial wave. Larger blocks use more registers per SM.
-        comptime span = max(size, _threads[size, vec, ta, wide] // 2)
+        comptime span = max(size, threads // 2)
         var slots = sms if size == 128 and not wide else (256 // span) * sms
         # On SM120 the regular tile can keep a ragged reduction local
         # once at least half the SMs have their own output block.
         var short = k <= 256 and default_accelerator()._is_sm_8x_or_newer()
         var regular = vec or short or (sm120 and k <= 1024 and 2 * blocks > sms)
-        var local = size == 16 or size == 64 or (size == _TILE and regular)
+        var local = size == 16 or height != size or (size == _TILE and regular)
         var splits = 1 if local else _tail_splits(blocks, slots, k, 3 * span // 2)
         comptime step = _depth[size, vec]
         var k_chunk = max(step, ceildiv(ceildiv(k, splits), step) * step)
@@ -522,7 +525,7 @@ def gpu_gemm[ta: Bool, tb: Bool](
             a, b, c, partial, Int64(m), Int64(n), Int64(k), alpha, beta, prior,
             Int64(dp_tiles), Int64(max(1, tail_tiles)), Int64(k_chunk),
             grid_dim=dp_tiles + tail_tiles * splits,
-            block_dim=_threads[size, vec, ta, wide],
+            block_dim=threads,
         )
         if tail_tiles > 0:
             var groups = tail_tiles * height * size // 4
@@ -562,6 +565,17 @@ def gpu_gemm[ta: Bool, tb: Bool](
             if (sms < tiles <= (12 if partial else 6) * sms and 32 <= k <= (1536 if partial else 1024)
                 and k % _depth[_TILE, True] == m % (4 if ta else 1) == n % 4 == 0):
                 return launch[True, _TILE]()
+        comptime if sm120 and not ta and not tb:
+            # Halving the rows fills a wave without a split-K reduction.
+            # Keep long products on square tiles if two splits already fit.
+            if m >= 64 and k >= 512 and k % _depth[128, True] == n % 128 == 0:
+                var columns = (n // 128) * batches
+                var halves = ceildiv(m, 64) * columns
+                var squares = ceildiv(m, 128) * columns
+                if (7 * sms <= 8 * halves <= 8 * sms and (k <= 1024 or 2 * squares > sms)) or (
+                    15 * sms <= 8 * halves <= 16 * sms and squares > sms
+                ):
+                    return launch[True, 128, height=64]()
         # A long reduction needs a nearly full wave of 32×64 panels.
         # Beyond the first wave a transposed right operand benefits
         # from splitting K on larger tiles sooner.
