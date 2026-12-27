@@ -476,6 +476,14 @@ def _absolute_error[dt: DType, w: Int](a: Dual[dt, w], b: Dual[dt, w]) -> Dual[d
     return (a - b).relu() + (b - a).relu()
 
 
+def _smooth_l1[dt: DType, w: Int](a: Dual[dt, w], b: Dual[dt, w]) -> Dual[dt, w]:
+    """Unit transition. Keep the linear tail accurate even for large residuals."""
+    var diff = a - b
+    var x = diff.value
+    var value = abs(x).lt(1).select(0.5 * x * x, abs(x) - 0.5)
+    return Dual[dt, w](value, x.clamp(-1, 1) * diff.slope)
+
+
 def _bce[dt: DType, w: Int](x: Dual[dt, w], y: Dual[dt, w]) -> Dual[dt, w]:
     # Keep both tails, even when softplus(x) would round to x.
     return (1 - y) * x.softplus() + y * (-x).softplus()
@@ -497,6 +505,7 @@ def _loss[f: Binary, dt: DType](prediction: Tensor[dt], target: Tensor[dt]) rais
 
 comptime mse_loss = _loss[_squared_error, ...]
 comptime l1_loss = _loss[_absolute_error, ...]
+comptime smooth_l1_loss = _loss[_smooth_l1, ...]
 
 
 def bce_with_logits[dt: DType](logits: Tensor[dt], target: Tensor[dt]) raises -> Tensor[dt]:

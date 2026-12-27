@@ -4,7 +4,7 @@ from micromojo import BatchNorm, Conv2d, Device, LayerNorm, Linear, RMSNorm, RNG
 from micromojo.nn import (
     ExpertRoutes, batch_norm, bce_with_logits, dropout, elu, gelu, l1_loss, l2_norm, layer_norm, leaky_relu,
     log_softmax, max_pool2d, mish, mse_loss, poisson_nll, prelu, scaled_dot_product_attention,
-    selu, sigmoid, silu, softplus, softsign, tanh,
+    selu, sigmoid, silu, smooth_l1_loss, softplus, softsign, tanh,
 )
 
 comptime F32 = Tensor[.float32]
@@ -268,6 +268,11 @@ def losses(device: Device) raises:
     var target = F32([1, 0, 0], [3], device)
     check_function(x, mse_loss(x, target), [1.666667], [-1.333333, 0, 0.666667])
     check_function(x, l1_loss(x, target), [1], [-0.333333, 0, 0.333333])
+    var edges = F32([-2, -1, -0.5, 0, 0.5, 1, 2], [7], device, requires_grad=True)
+    check_function(
+        edges, smooth_l1_loss(edges, F32.full([], 0, device)), [4.25 / 7],
+        [-1.0 / 7, -1.0 / 7, -0.5 / 7, 0, 0.5 / 7, 1.0 / 7, 1.0 / 7],
+    )
     check_function(x, poisson_nll(log_rate=x, target=target), [1.695387], [-0.210707, 0.333333, 0.906094])
     var z = F32([-1000, -0.001, 0, 0.001, 1000], [5], device, requires_grad=True)
     var labels = F32([1, 0, 1, 1, 0], [5], device)
@@ -290,13 +295,15 @@ def losses(device: Device) raises:
         var b = rng.uniform([1, cols], 0, 1, device)
         var seed = F32.full([], -2, device)
         var difference = a - b
+        var excess = (difference.relu() + (-difference).relu() - 1).relu()
         var expected = [
             difference.square().mean(),
             (difference.relu() + (-difference).relu()).mean(),
+            (difference.square() - excess.square()).mean() * 0.5,
             ((1 - b) * a.softplus() + b * (-a).softplus()).mean(),
             (a.exp() - b * a).mean(),
         ]
-        var actual = [mse_loss(a, b), l1_loss(a, b), bce_with_logits(a, b), poisson_nll(a, b)]
+        var actual = [mse_loss(a, b), l1_loss(a, b), smooth_l1_loss(a, b), bce_with_logits(a, b), poisson_nll(a, b)]
         for i in range(len(expected)):
             close(actual[i], expected[i].values())
             a.zero_grad()

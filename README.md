@@ -81,7 +81,7 @@ last-axis bias. The addition runs inside the activation even for uneven
 row widths. Backward reduces the same input gradient for the bias.
 `fused[expr, mean=True]` folds the expression into a mean reduction and
 broadcasts the scalar seed directly in backward. This is how `mse_loss`,
-`l1_loss`, `bce_with_logits` and `poisson_nll` avoid storing their
+`l1_loss`, `smooth_l1_loss`, `bce_with_logits` and `poisson_nll` avoid storing their
 pointwise intermediates. See [fusion](micromojo/fusion.mojo)
 and [examples with finite differences](tests/test_fusion.mojo).
 Combining a bias and `mean=True` materializes the sum before the reduction.
@@ -193,8 +193,10 @@ Import functions from `micromojo.nn`. The layers also live at the package root.
   uniformly within ±1/√width. Int32 IDs of shape `[B, T]` yield `[B, T, width]`.
 - `softmax` and `log_softmax` subtract the row maximum. On the last
   axis of an FP32 tensor they use one kernel in each direction.
-- `mse_loss`, `l1_loss`, `bce_with_logits` and `poisson_nll` average over
-  all elements. Poisson takes log rates and omits the target-only log factorial.
+- `mse_loss`, `l1_loss`, `smooth_l1_loss`, `bce_with_logits` and `poisson_nll`
+  average over all elements. Smooth L1 uses `0.5 * error²` up to an absolute
+  error of one and `abs(error) - 0.5` beyond it. Poisson takes log rates
+  and omits the target-only log factorial.
   For integer class labels, use `cross_entropy(logits, labels)`.
   With one Int32 target per row, it saves the maximum and reciprocal
   denominator. Backward reads each logit once and subtracts one only at
