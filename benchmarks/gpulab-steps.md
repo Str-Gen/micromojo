@@ -144,3 +144,60 @@ taskset -c 33,81 python benchmarks/run_steps.py cuda build/gpu-raw --reps 64 --t
 python3 benchmarks/score.py build/gpu.csv.gz --collect build/gpu-raw --summary build/gpu.csv
 python3 benchmarks/score.py benchmarks/results/h200-steps.csv.gz --detail
 ```
+
+## Xeon Platinum 8168
+
+[Windows](results/xeon-steps.csv.gz) · [Snapshot checks](results/xeon-steps.checks.csv)
+
+On GPULab cluster 103, the CPU run used three physical cores on one
+socket. Each window contains four calls. The table compares FP32 eager
+execution at `8952468` and `977183d` with affinity enabled and a 2,000 µs
+busy wait. Those are benchmark settings and can increase idle CPU use.
+The reference pool includes eager PyTorch with one and three threads,
+Inductor with three, and tinygrad with Clang 14. Each uses both optimizer
+settings in [the CPU profile](run_steps.py). PyTorch won every reference
+comparison on this machine.
+
+| Model and batch | Infer one | Infer batch | Train batch | Train p95 |
+|---|---:|---:|---:|---:|
+| Residual 1,024 | 96.7 / 130.0 / 122.9 | 5,812.9 / 5,760.8 / 6,203.4 | 12,974.4 / 12,838.2 / 13,641.3 | 13,242.8 |
+| MLP 1,024 | 25.0 / 22.3 / 36.3 | 1,552.7 / 1,532.5 / 2,147.7 | 5,473.5 / 5,545.6 / 6,931.9 | 6,114.2 |
+| Ragged 127 | 33.6 / 34.0 / 40.8 | 380.2 / 370.8 / 405.1 | 1,227.7 / 1,242.4 / 1,809.2 | 1,323.3 |
+| CNN 16 | 64.6 / 64.2 / 72.3 | 317.9 / 324.4 / 266.7 | 716.3 / 712.0 / 1,271.3 | 756.9 |
+| Decoder 4 | 339.8 / 283.7 / 380.4 | 607.6 / 612.3 / 663.6 | 2,124.3 / 2,134.2 / 2,834.8 | 2,245.4 |
+
+Training was 1.356× as fast as the best references (5/5 medians) and
+inference was 1.151× (8/10 medians, 6/10 p95 targets). Against the
+starting revision the ratios were 0.997× and 1.001×. The single-example
+decoder improved, while the single-example residual was slower.
+With default runtime settings the ratios against the references were
+1.339× and 0.986×. The largest relative median absolute deviation in
+inference was 23.0% at default settings and 2.8% with affinity and busy
+waiting for the updated package.
+
+The residual slowdown varied across runs. In the first sweep the old
+single-example median had a 13.7% relative median absolute deviation.
+A [repeat](results/xeon-residual.csv) of `cpu 16 block` ran the original,
+updated, updated and original binaries in that order three times. The
+42-window medians were 94.6 and 99.3 µs. Individual trial medians
+overlapped (85–111 and 78–110 µs).
+
+All 12 configurations passed the snapshot comparison against three-thread
+eager PyTorch with default AdamW. The 216,643,032 values include both
+inference batches, two training predictions, losses, gradients, both
+moments and updated weights. The largest absolute error was below
+`2.39e-6`. The [JEPA CPU sweep](jepa.md#xeon-platinum-8168) uses the
+same three cores.
+
+To reproduce, use the CPU affinity of the allocation and the tinygrad
+checkout described above. The runner also measures the default settings.
+
+```bash
+mkdir -p build/original
+git archive 8952468 micromojo | tar -xf - -C build/original
+pixi run --locked mojo build --target-accelerator=none -O3 -I build/original benchmarks/steps.mojo -o build/steps-before
+pixi run --locked mojo build --target-accelerator=none -O3 -I . benchmarks/steps.mojo -o build/steps
+export OMP_NUM_THREADS=3 MKL_NUM_THREADS=3 OPENBLAS_NUM_THREADS=3 TORCHINDUCTOR_COMPILE_THREADS=2
+taskset -c 35-37 python benchmarks/run_steps.py cpu build/cpu-raw --trials 3 --reps 4
+python benchmarks/score.py build/cpu.csv.gz --collect build/cpu-raw --detail
+```
