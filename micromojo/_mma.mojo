@@ -1,6 +1,6 @@
 """GPU operand packing, row products and BF16 Tensor Core products with FP32 accumulation."""
 
-from .device import Device, Ptr, _load, _merge, _store, ptr
+from .device import Device, Ptr, _merge, ptr
 from max.gpu.compute.mma import mma
 from std.memory import ArcPointer
 from std.math import align_up, ceildiv
@@ -41,25 +41,29 @@ def _pack[dt: DType, whole: Bool](
     var base = block_idx.z * r * k
     # Extra column keeps transposed reads in distinct shared memory banks.
     var tile = stack_allocation[dtype=.float32, address_space=.shared](row_major[_PACK, _PACK + 1]())
-    comptime if whole:
-        if transpose:
-            # Eight lanes move a row. Both axes are multiples of 32,
-            # including at batch boundaries, so all vectors stay aligned.
-            var row, col = y * 4 + x // 8, x % 8 * 4
-            var v = src.unsafe_offset(base + (j + row) * r + i + col).unsafe_load[width=4, alignment=16]()
-            comptime for p in range(4):
-                tile[row, col + p] = v[p]
-            barrier()
-            comptime for p in range(4):
-                v[p] = tile[col + p, row]
-            dst.unsafe_offset(base + (i + row) * k + j + col).unsafe_store[alignment=8](v.cast[dt]())
-            return
     comptime if dt == _BF:
-        if whole or (not transpose and k == stride and r == padded):
+        if not transpose and (whole or (k == stride and r == padded)):
             # Without a transpose the whole operand is contiguous.
             var block = i // _PACK * grid_dim.x + block_idx.x
             var off = base + block * (_PACK * _PACK) + (y * _PACK + x) * 4
             var v = src.unsafe_offset(off).unsafe_load[width=4, alignment=16]()
+            dst.unsafe_offset(off).unsafe_store[alignment=8](v.cast[dt]())
+            return
+    comptime if whole or (dt == _BF and default_accelerator()._is_sm_120x()):
+        if whole or (r % 4 == 0 and k % 4 == 0):
+            var row, col = y * 4 + x // 8, x % 8 * 4
+            var v = SIMD[DType.float32, 4](0)
+            if transpose:
+                if whole or (j + row < k and i + col < r):
+                    v = src.unsafe_offset(base + (j + row) * r + i + col).unsafe_load[width=4, alignment=16]()
+                comptime for p in range(4):
+                    tile[row, col + p] = v[p]
+                barrier()
+                comptime for p in range(4):
+                    v[p] = tile[col + p, row]
+            elif whole or (i + row < r and j + col < k):
+                v = src.unsafe_offset(base + (i + row) * k + j + col).unsafe_load[width=4, alignment=16]()
+            var off = (block_idx.z * padded + i + row) * stride + j + col
             dst.unsafe_offset(off).unsafe_store[alignment=8](v.cast[dt]())
             return
     if transpose:
@@ -147,9 +151,12 @@ def _mma[bm: Int, bk: Int, stages: Int, whole: Bool](
                     out.unsafe_store[alignment=8](pair)
                 else:
                     # SAFETY: the last odd column has only one valid lane.
-                    if stride >= 0:
-                        pair += _load[2, False](bias.unsafe_offset(start), 0, n, s)
-                    _store[2](out, 0, n - s, 0, pair)
+                    comptime for lane in range(2):
+                        if s + lane < n:
+                            var value = pair[lane]
+                            if stride >= 0:
+                                value += bias[unsafe_offset=start + s + lane]
+                            out[unsafe_offset=lane] = value
 
 
 def _row_kernel[team: Int, mixed: Bool = False, threads: Int = 512, w: Int = 1](

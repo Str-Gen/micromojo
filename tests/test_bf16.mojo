@@ -230,6 +230,12 @@ def check(device: Device) raises:
     products(device, 64, 128, 256)
     # Whole 32×32 packing tiles, distinct dimensions and two batch offsets.
     products(device, 128, 256, 320)
+    # Four-lane inputs with partial packing tiles. The two batches must
+    # use the padded strides for products and the original ones for bias.
+    products(device, 68, 96, 44)
+    products(device, 196, 384, 76)
+    products(device, 464, 672, 36)
+    products(device, 212, 148, 60)
     products(device, 73, 99, 193)
     products(device, 421, 387, 193)
     # Independently padded batch strides on the wider Tensor Core tiles.
