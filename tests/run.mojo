@@ -7,6 +7,7 @@ import test_bf16
 import test_capture
 import test_fusion
 import test_gemm
+import test_jepa
 import test_moe
 import test_movement
 import test_nn
@@ -24,6 +25,7 @@ def main() raises:
     test_rows.main()
     test_fusion.main()
     test_nn.main()
+    test_jepa.main()
     test_attention.main()
     test_bf16.main()
     test_capture.main()

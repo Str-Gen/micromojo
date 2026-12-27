@@ -1,0 +1,164 @@
+"""Check patch order, masking, stop-gradient and final-layer query selection."""
+
+from std.testing import assert_equal, assert_raises, assert_true
+from micromojo import AdamW, Device, RNG, gpu_target_available, update_ema
+from micromojo.nn import smooth_l1_loss
+from jepa import BlockMask, MaskedPrediction, PatchGrid, patchify
+from ramp_common import F32
+
+
+def close(actual: F32, expected: F32, tol: Float32 = 3e-6) raises:
+    assert_equal(actual.shape(), expected.shape())
+    assert_true(actual.device() == expected.device())
+    var a, b = actual.values(), expected.values()
+    for i in range(len(a)):
+        assert_true(abs(a[i] - b[i]) <= tol * (1 + abs(b[i])), String(t"{a[i]} vs {b[i]}"))
+
+
+def patches_and_masks(d: Device) raises:
+    var pixels = F32([Float32(i) for i in range(32)], [1, 4, 2, 4, 1], d, requires_grad=True)
+    var x = patchify(pixels, 2, 2)
+    assert_equal(x.shape(), [1, 4, 8])
+    var order: List[Int] = [
+        0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15,
+        16, 17, 20, 21, 24, 25, 28, 29, 18, 19, 22, 23, 26, 27, 30, 31,
+    ]
+    assert_equal(x.values(), [Float32(i) for i in order])
+    x.backward(F32([Float32(i) for i in range(32)], x.shape(), d))
+    var gradient = pixels.grad().values()
+    for i in range(len(order)):
+        assert_equal(gradient[order[i]], Float32(i))
+    close(patchify(pixels.select(1, 0), 2), x.narrow(1, 0, 2).narrow(2, 0, 4))
+    with assert_raises():
+        _ = patchify(pixels, 3)
+    with assert_raises():
+        _ = patchify(pixels, 1, 3)
+    with assert_raises():
+        _ = patchify(x, 2)
+
+    var mask = BlockMask(d, 4, [[3, 0], [1, 2]], 2)
+    var rows = pixels.reshape([2, 4, 4])
+    assert_equal(mask.select(rows).select(2, 0).values(), [Float32(12), 0, 20, 24])
+    assert_equal(mask.select(rows, visible=True).select(2, 0).values(), [Float32(4), 8, 16, 28])
+    assert_equal(mask.target_pos.shape(), [4, 1])
+    assert_equal(mask.target_pos.values(), [Int32(3), 0, 1, 2])
+    with assert_raises():
+        _ = mask.select(x)
+    with assert_raises():
+        _ = mask.split_targets(rows)
+    with assert_raises():
+        _ = BlockMask(d, 4, [])
+    with assert_raises():
+        _ = BlockMask(d, 4, [[2, 2]])
+    with assert_raises():
+        _ = BlockMask(d, 4, [[-1]])
+    with assert_raises():
+        _ = BlockMask(d, 4, [[4]])
+    with assert_raises():
+        _ = BlockMask(d, 4, [[0, 1], [1]])
+    with assert_raises():
+        _ = BlockMask(d, 4, [[0, 1, 2]], 2)
+    with assert_raises():
+        _ = BlockMask(d, 4, [[0, 1, 2, 3]])
+
+
+def masking(d: Device) raises:
+    var rng = RNG(660)
+    var x = rng.uniform([2, 12, 5], -1, 1, d)
+    var grid = PatchGrid(1, 3, 4)
+    var mask = BlockMask(d, grid.size(), [[3, 0, 1, 6], [7, 9, 11, 0]], 2)
+    var model = MaskedPrediction(grid, mask, 5, 12, 8, d, rng)
+    var teacher = model.encoder.frozen()
+    var target = teacher.targets(x, mask)
+    assert_true(not target.requires_grad())
+    close(target, teacher.targets(x, mask, full=True))
+    var pred = model(x)
+    assert_equal(pred.shape(), [4, 2, 12])
+    close(pred, model.predict(x, full=True))
+    # Token 3 is hidden only in sample 0. The student cannot use its
+    # value, while the teacher sees it even for a different target block.
+    var changed = x.values()
+    changed[3 * 5] += 5
+    var perturbed = F32(changed, x.shape(), d)
+    close(model(perturbed), pred, 0)
+    var delta = teacher.targets(perturbed, mask) - target
+    assert_true(delta.select(0, 1).square().sum().item() > 0)
+    assert_equal(delta.narrow(0, 2, 2).square().sum().item(), Float32(0))
+    changed[2 * 5] += 5
+    assert_true((model(F32(changed, x.shape(), d)) - pred).square().sum().item() > 0)
+
+    var seed = rng.uniform(pred.shape(), -1, 1, d, requires_grad=False)
+    pred.backward(seed)
+    var leaves = model.parameters()
+    leaves.append(x.copy())
+    var grads = [p.grad() for p in leaves]
+    assert_equal(mask.select(x.grad()).square().sum().item(), Float32(0))
+    assert_true(mask.select(x.grad(), visible=True).square().sum().item() > 0)
+    for p in leaves:
+        p.zero_grad()
+    model.predict(x, full=True).backward(seed)
+    for i in range(len(leaves)):
+        close(leaves[i].grad(), grads[i], 4e-5)
+    # Permuting the two target blocks must only permute predictions.
+    model.mask = BlockMask(d, grid.size(), [[1, 6, 3, 0], [11, 0, 7, 9]], 2)
+    var reordered = model(x)
+    for i in range(4):
+        close(reordered.select(0, i), pred.select(0, i ^ 1))
+    with d.no_grad():
+        var features = model.encoder(x)
+        assert_equal(features.shape(), [2, 12, 12])
+        assert_true(not features.requires_grad())
+
+
+def step_equivalence(d: Device) raises:
+    var rng = RNG(32)
+    var x = rng.uniform([2, 16, 12], -1, 1, d, requires_grad=False)
+    var grid = PatchGrid(1, 4, 4)
+    var mask = BlockMask(d, grid.size(), [grid.quadrant(0), grid.quadrant(3)])
+    var a = RNG(234)
+    var b = RNG(234)
+    var fast = MaskedPrediction(grid, mask, 12, 12, 8, d, a)
+    var full = MaskedPrediction(grid, mask, 12, 12, 8, d, b)
+    var ta = fast.encoder.frozen()
+    var tb = full.encoder.frozen()
+    var pa = fast.parameters()
+    var pb = full.parameters()
+    var oa = AdamW(pa)
+    var ob = AdamW(pb)
+    for _ in range(2):
+        oa.zero_grad()
+        ob.zero_grad()
+        var y = ta.targets(x, mask)
+        var ref_y = tb.targets(x, mask, full=True)
+        close(y, ref_y)
+        var loss = smooth_l1_loss(fast(x), y)
+        var ref_loss = smooth_l1_loss(full.predict(x, full=True), ref_y)
+        close(loss, ref_loss)
+        loss.backward()
+        ref_loss.backward()
+        for i in range(len(pa)):
+            close(pa[i].grad(), pb[i].grad())
+        oa.step()
+        ob.step()
+        close(ta.targets(x, mask), y, 0)
+        update_ema(ta.parameters(), fast.encoder.parameters(), 0.95)
+        update_ema(tb.parameters(), full.encoder.parameters(), 0.95)
+        for i in range(len(pa)):
+            close(pa[i], pb[i], 1e-5)
+            close(oa.m[i], ob.m[i], 3e-7)
+            close(oa.v[i], ob.v[i], 1e-8)
+        close(ta(x), tb(x))
+        assert_true((ta.targets(x, mask) - y).square().sum().item() > 0)
+
+
+def check(d: Device) raises:
+    patches_and_masks(d)
+    masking(d)
+    step_equivalence(d)
+    print("JEPA patch order, masking, prediction gradients, AdamW and EMA PASS", d.name())
+
+
+def main() raises:
+    check(Device())
+    comptime if gpu_target_available():
+        check(Device.gpu())
