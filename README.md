@@ -327,8 +327,11 @@ three FP32 scalars per query head for backward, including a slot for
 `dot(dY,Y)`. The two reverse sweeps recompute each score in the same
 order as the forward pass. Subtracting the raw row maximum before
 scaling keeps equal scores equal even for large dot products.
-One sweep writes dQ, the other
-writes dK and dV, summing over the query heads sharing a key. Neither
+One sweep writes dQ, the other writes dK and dV, summing over the query
+heads sharing a key. On NVIDIA Ampere and newer, sufficiently large
+unmasked heads of width 32 or 64 use [shared tiles](micromojo/_tiled_attention.mojo).
+The forward pass overlaps the value load with the query–key products.
+Smaller and causal problems retain the independent row schedule. Neither
 direction materializes the score matrix. Work is quadratic for full
 self-attention and linear in length for a fixed causal window.
 An additive `mask=`, wider heads or a different value width use the dense

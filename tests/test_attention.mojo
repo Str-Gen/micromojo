@@ -37,6 +37,21 @@ def single_key(device: Device) raises:
         close(v.grad(), seed)
 
 
+def equal_keys(device: Device) raises:
+    # Equal, very large scores and uneven tiles across both axes. With a
+    # constant value, all probability gradients cancel before multiplying K.
+    var rng = RNG(360)
+    for width in [32, 64]:
+        var q = rng.uniform([4, 277, 4 * width], -3000, 3000, device)
+        var k = rng.uniform([4, 1, width], -3000, 3000, device, requires_grad=False).expand([4, 135, width])
+        var v = F.full(k.shape(), 1, device, requires_grad=True)
+        var y = scaled_dot_product_attention(q, k, v, heads=4)
+        close(y, F.full(q.shape(), 1, device))
+        y.sum().backward()
+        close(q.grad(), F.full(q.shape(), 0, device))
+        close(v.grad(), F.full(v.shape(), 4 * 277 / 135.0, device))
+
+
 def compare(
     device: Device, t: Int, s: Int, d: Int, causal: Bool, window: Int = 0,
     only: Int = -1, heads: Int = 1, kv: Int = 1, group: Int = 1,
@@ -99,6 +114,10 @@ def check(device: Device) raises:
     compare(device, 576 if device.is_gpu else 1024, 1024, 64, False, heads=2)
     compare(device, 512, 576, 64, False, heads=2)
     compare(device, 513, 512, 64, False)
+    if device.is_gpu:
+        equal_keys(device)
+        compare(device, 293, 199, 32, False, heads=4, kv=2)
+        compare(device, 555, 257, 64, False, heads=4, kv=2)
     compare(device, 65, 65, 64, True, 1)
     compare(device, 7, 11, 97, True, 20)
     compare(device, 3, 5, 128, True)
@@ -120,6 +139,7 @@ def check(device: Device) raises:
         compare(device, 69, 73, 128, True, only=only)
         if device.is_gpu:
             compare(device, 512, 512, 64, False, only=only)
+            compare(device, 193, 157, 64, False, only=only, heads=4, kv=2)
     var q = F.full([1, 2, 4], 1024, device)
     var v = F([1, 2, 3, 4, 5, 6, 7, 8], q.shape(), device, requires_grad=True)
     var y = scaled_dot_product_attention(q, q, v, causal=True)

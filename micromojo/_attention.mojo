@@ -6,6 +6,7 @@ from max.gpu import WARP_SIZE
 from max.gpu.primitives import block, warp
 from .device import Ptr, _load, _merge, _store
 from .tensor import CUSTOM, Tensor
+from ._tiled_attention import try_tiled
 
 comptime F = Tensor[.float32]
 
@@ -136,7 +137,8 @@ def online[width: Int, pack: Int = 1](
                     ps[unsafe_offset=r * 3] = m[p]
                     ps[unsafe_offset=r * 3 + 1] = 1 / denom[p]
 
-    q.node[].device.rows[block_threshold=8192](rows // pack, d * (min(window, s) if window else s), forward)
+    if not try_tiled[width, False](q, k, v, y, y, y, y, stats, heads, causal=causal, write=True, second=tracked):
+        q.node[].device.rows[block_threshold=8192](rows // pack, d * (min(window, s) if window else s), forward)
     if not tracked:
         return y^
     return q._result(
@@ -151,6 +153,7 @@ def _backward[width: Int, pack: Int](y: F, dy: F, inputs: List[F]) raises -> Lis
     ref q = inputs[0]
     ref k = inputs[1]
     ref v = inputs[2]
+    ref stats = inputs[3]
     var heads = y.node[].args[2]
     var causal_block_size = y.node[].args[3]
     var t, s = q.node[].shape[1], k.node[].shape[1]
@@ -165,7 +168,7 @@ def _backward[width: Int, pack: Int](y: F, dy: F, inputs: List[F]) raises -> Lis
     var dk = F.unsafe_empty(k.device(), k.shape()) if need_k else k.copy()
     var dv = F.unsafe_empty(v.device(), v.shape()) if need_v else v.copy()
     var pq, pk, pv = q.unsafe_ptr(), k.unsafe_ptr(), v.unsafe_ptr()
-    var py, ps, g = y.unsafe_ptr(), inputs[3].unsafe_ptr(), dy.unsafe_ptr()
+    var py, ps, g = y.unsafe_ptr(), stats.unsafe_ptr(), dy.unsafe_ptr()
     var gq, gk, gv = dq.unsafe_ptr(), dk.unsafe_ptr(), dv.unsafe_ptr()
 
     def sweep[by_key: Bool]() raises {imm}:
@@ -245,7 +248,11 @@ def _backward[width: Int, pack: Int](y: F, dy: F, inputs: List[F]) raises -> Lis
                     if by_key and need_v:
                         _store(gv, r, d, col, av[p])
 
-        y.node[].device.rows[block_threshold=8192](count, d * (min(window, inner) if window else inner), visit)
+        if not try_tiled[width, True, by_key](
+            q, k, v, y, dy, dk if by_key else dq, dv, stats, heads, causal=causal,
+            write=need_k if by_key else need_q, second=by_key and need_v,
+        ):
+            y.node[].device.rows[block_threshold=8192](count, d * (min(window, inner) if window else inner), visit)
 
     if need_q or need_k:
         sweep[False]()
