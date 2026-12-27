@@ -336,3 +336,62 @@ consistency, `3.06e-5` in the penalty and `6.49e-7` in gradients and
 optimizer state, rounded up. Both the three-view derivative test
 and a separate 16+17 split passed with automatic and explicit staged
 transfers.
+
+## Matching PyTorch on Blackwell
+
+On GPU 1 of the same host, the [fused example](../examples/fourier.mojo)
+achieved a **1.32× geometric mean speedup** for full FP32 updates
+over the fastest of three [PyTorch 2.8.0 CUDA 12.8 implementations](lejepa_reference.py).
+The compiled graph won among those three in every case. The Mojo median
+was lower in all nine cases. Its p95 was at most 90% of the fastest
+reference p95 in eight. Batch 512 with 256 directions missed that target.
+
+Median / nearest-rank p95 in **µs** for 21 windows of eight updates.
+Each trial used a fresh process for each engine. Trials two and three
+reversed and rotated the starting order. Preparation of the two views,
+graph setup, compilation and four warmup updates are outside the windows.
+
+| Batch | Directions | Eager | CUDA graph | Compiled graph | Mojo replay | Speedup |
+|---:|---:|---:|---:|---:|---:|---:|
+| 32 | 64 | 1480.33 / 1661.37 | 424.96 / 425.45 | 360.98 / 364.05 | 211.76 / 212.02 | 1.70× |
+| 32 | 256 | 1477.64 / 1499.78 | 435.66 / 436.79 | 361.21 / 361.93 | 209.89 / 210.11 | 1.72× |
+| 32 | 1,024 | 1475.40 / 1501.85 | 468.89 / 470.15 | 375.08 / 375.42 | 234.49 / 235.21 | 1.60× |
+| 128 | 64 | 1471.40 / 1532.46 | 627.48 / 628.79 | 564.53 / 567.34 | 449.51 / 450.52 | 1.26× |
+| 128 | 256 | 1452.56 / 1475.21 | 680.30 / 681.53 | 567.92 / 568.66 | 455.49 / 456.12 | 1.25× |
+| 128 | 1,024 | 1460.59 / 1538.32 | 943.68 / 945.41 | 602.15 / 603.40 | 489.02 / 489.92 | 1.23× |
+| 512 | 64 | 1634.88 / 1639.95 | 1579.98 / 1582.53 | 1507.49 / 1510.49 | 1346.33 / 1348.10 | 1.12× |
+| 512 | 256 | 1883.46 / 1898.33 | 1838.54 / 1846.31 | 1542.04 / 1543.10 | 1434.19 / 1446.97 | 1.08× |
+| 512 | 1,024 | 4109.40 / 4122.07 | 4053.08 / 4069.49 | 1712.49 / 1714.37 | 1513.40 / 1516.52 | 1.13× |
+
+**Timed draws are independent.** Every update includes fresh normalized
+Gaussian directions, the shared encoder and projection, both objective
+terms, backward and AdamW. PyTorch uses scaled dot product attention
+and fused AdamW with TF32 disabled. Its graphs capture the draw and
+optimizer too. The compiled case uses Inductor for the objective with
+backward and for the optimizer step. Mojo draws before replay and applies
+AdamW afterwards, all inside the timed interval.
+
+**Checks share draws.** For two consecutive updates per shape, the runner
+reads the Mojo directions, checks unit norm and resampling, then gives
+each reference those directions. All 43,877,538 comparisons passed
+`2e-5 + 2e-4 * abs(reference)`. Maximum absolute errors, rounded up,
+were `2.33e-10` in consistency, `4.58e-5` in the unscaled penalty,
+`2.87e-6` in the loss and `6.27e-6` across gradients, Adam moments
+and updated weights.
+
+| Batch | Raw data | Two steps per reference |
+|---:|---|---|
+| 32 | [Windows](results/blackwell-lejepa-torch-32.csv.gz) | [Checks](results/blackwell-lejepa-torch-32.checks.csv) |
+| 128 | [Windows](results/blackwell-lejepa-torch-128.csv.gz) | [Checks](results/blackwell-lejepa-torch-128.checks.csv) |
+| 512 | [Windows](results/blackwell-lejepa-torch-512.csv.gz) | [Checks](results/blackwell-lejepa-torch-512.checks.csv) |
+
+Reproduce with `ac6c484`, the same `build/ljfusion` as above and
+the CPU affinity of the second GPU on this host.
+
+```sh
+export CUDA_VISIBLE_DEVICES=1 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2
+for n in 32 128 512; do
+    taskset -c 17,37 python benchmarks/run_lejepa.py build/lj-torch-$n.csv.gz \
+        --torch --binary build/ljfusion --scratch /dev/shm --batch "$n"
+done
+```

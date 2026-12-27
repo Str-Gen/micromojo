@@ -729,6 +729,8 @@ changes the projection values at the same address.
 gradients against scalar FP64 quadrature on the full interval. The
 [LeJEPA benchmark](benchmarks/lejepa.md) times fresh directions and
 complete AdamW updates separately for 64, 256 and 1,024 directions.
+The [PyTorch comparison](benchmarks/lejepa.md#matching-pytorch-on-blackwell)
+checks both loss terms and the full AdamW state with identical draws.
 The [two-GPU example](benchmarks/lejepa.md#two-gpu-training) exchanges
 either features or characteristic function means before computing
 the global penalty. It needs Flywheel only for the two-device run.
