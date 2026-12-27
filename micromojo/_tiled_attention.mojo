@@ -5,7 +5,7 @@ from std.math import ceildiv, exp, inf, sqrt
 from std.memory import stack_allocation
 from std.utils import StaticTuple
 from max.gpu import barrier, block_idx, grid_dim, thread_idx
-from max.gpu.memory import AddressSpace, async_copy, async_copy_commit_group, async_copy_wait_group
+from max.gpu.memory import AddressSpace, async_copy, async_copy_commit_group, async_copy_wait_group, external_memory
 from max.gpu.primitives import warp
 from max.gpu.sync import syncwarp
 from max.gpu.host import DeviceAttribute
@@ -65,16 +65,13 @@ def _product[d: Int, r: Int](a: _Tile, b: _Tile, row: Int, lane: Int) -> StaticT
 
 
 @inline(.always)
-def _accumulate[d: Int, r: Int, reuse: Bool = True](
+def _accumulate[d: Int, r: Int](
     mut acc: StaticTuple[_Vec, r], p: StaticTuple[_Vec, r], tmp: _Tile, b: _Tile, row: Int, lane: Int,
 ):
     # Exchange strided probabilities for consecutive columns within one
     # team. For eight lanes a shuffle saves the entire scratch tile.
     comptime team = d // 4
     comptime if d == 64:
-        # Forward reuses K, which all warps have read.
-        comptime if reuse:
-            barrier()
         comptime for i in range(r):
             comptime for j in range(4):
                 tmp[unsafe_offset=(row + i) * d + lane + j * team] = p[i][j]
@@ -129,11 +126,12 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Boo
     var row = thread_idx.x // team * r
     var lane = thread_idx.x % team
     var a = stack_allocation[size * pitch, Float32, address_space=.shared, alignment=16]()
-    comptime stages = 2 if d == 32 else 1
-    var bs = stack_allocation[stages * d * pitch, Float32, address_space=.shared, alignment=16]()
-    var cs = stack_allocation[stages * d * pitch, Float32, address_space=.shared, alignment=16]()
+    # Two padded tiles for each streamed operand. Only the current
+    # pair participates in the dot products and probability exchange.
+    var bs = external_memory[Float32, address_space=.shared, alignment=16]()
+    var cs = bs.unsafe_offset(2 * d * pitch)
     var local = stack_allocation[size * pitch if backward else 1, Float32, address_space=.shared, alignment=16]()
-    var tmp = stack_allocation[size * d if backward and d == 64 else 1, Float32, address_space=.shared, alignment=16]()
+    var tmp = stack_allocation[size * d if d == 64 else 1, Float32, address_space=.shared, alignment=16]()
     comptime if backward and not by_key:
         comptime for i in range(r):
             # All lanes participate in the shuffle, including padded rows.
@@ -171,32 +169,25 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Boo
     var m, total = SIMD[.float32, r](0), SIMD[.float32, r](0)
     var acc, av = StaticTuple[_Vec, r](fill=0), StaticTuple[_Vec, r](fill=0)
     for copy in range(targets // sources if by_key else 1):
-        # A 32-wide head can prefetch the next pair of tiles. For 64,
-        # keep one pair and overlap the V copy with the forward QK dots.
-        comptime overlap_v = stages == 1 and not backward
-
         def read(at: Int, slot: Int) {imm}:
             var offset = first + copy + at * targets
             _load[d, d, threads](q if by_key else k, bs.unsafe_offset(slot), offset, targets, inner - at)
-            comptime if overlap_v:
-                async_copy_commit_group()
             _load[d, d, threads](g if by_key else v, cs.unsafe_offset(slot), offset, targets, inner - at)
             async_copy_commit_group()
 
         var stage = 0
-        if stages == 2 and lo < hi:
+        if lo < hi:
             read(lo, stage)
         for begin in range(lo, hi, d):
             var src = first + copy + begin * targets
             var b, c = bs.unsafe_offset(stage), cs.unsafe_offset(stage)
-            comptime if stages == 1:
-                read(begin, stage)
-            async_copy_wait_group(Int32(overlap_v))
+            # A single barrier makes both operands visible and keeps
+            # the prefetch from overwriting the previous iteration.
+            async_copy_wait_group(0)
             barrier()
-            comptime if stages == 2:
-                stage = d * pitch - stage
-                if begin + d < hi:
-                    read(begin + d, stage)
+            stage = d * pitch - stage
+            if begin + d < hi:
+                read(begin + d, stage)
             var scores = _product[d, r](a, b, row, lane)
             comptime if backward:
                 var dp = StaticTuple[_Vec, r](fill=0)
@@ -214,11 +205,11 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Boo
                         if write:
                             dp[i][j] = scores[i][j] * (dp[i][j] - stats[unsafe_offset=idx * 3 + 2]) * scale
                 if write:
-                    _accumulate[d, r, False](acc, dp, tmp, b, row, lane)
+                    _accumulate[d, r](acc, dp, tmp, b, row, lane)
                 if by_key and second:
                     comptime if d == 64:
                         syncwarp()
-                    _accumulate[d, r, False](av, scores, tmp, c, row, lane)
+                    _accumulate[d, r](av, scores, tmp, c, row, lane)
             else:
                 comptime for i in range(r):
                     comptime for j in range(4):
@@ -236,13 +227,8 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Boo
                     m[i] = peak
                     scores[i] = exp((scores[i] - peak) * scale)
                     total[i] += scores[i].reduce_add()
-                comptime if overlap_v:
-                    async_copy_wait_group(0)
-                _accumulate[d, r](acc, scores, b, c, row, lane)
-            comptime if stages == 1:
-                barrier()
-        comptime if stages == 2:
-            barrier()
+                _accumulate[d, r](acc, scores, tmp, c, row, lane)
+        barrier()
     comptime for i in range(r):
         var idx = base + (row + i) * sources
         comptime if not backward:
@@ -272,7 +258,7 @@ def _launch[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool](
                 q.node[].buf[], k.node[].buf[], v.node[].buf[], y.node[].buf[], g.node[].buf[], dst.node[].buf[],
                 dv.node[].buf[], stats.node[].buf[], Int64(t), Int64(s), Int64(heads), Int64(kv), Int32(write), Int32(second),
                 Int64(group), Int64(window),
-                grid_dim=tiles, block_dim=size // r * (d // 4),
+                grid_dim=tiles, block_dim=size // r * (d // 4), shared_mem_bytes=4 * 4 * d * (d + 4),
             )
 
 
@@ -292,15 +278,25 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
             return False
         # A block consumes 16 rows. Keep independent rows when there
         # would be too little work to occupy the device.
-        var sms = q.device().gpu_context().device().get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
+        var gpu = q.device().gpu_context().device()
+        # At most 68 KiB for the two pairs plus 25 KiB of static
+        # storage for Q, dY and score exchange in a 32-row sweep.
+        comptime if d == 64:
+            if gpu.get_attribute(DeviceAttribute.MAX_SHARED_MEMORY_PER_BLOCK_OPTIN) < 93 * 1024:
+                return False
+        var sms = gpu.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
         var rows = q.numel() // d
         if rows < (8 if d == 64 else 16) * sms or not rows:
             return False
-        # Shorter blocks balance a causal triangle. Wide forward tiles
-        # can amortize the same K/V reads for full or fixed windows.
+        # A taller block amortizes the operand copies. For a triangle
+        # leave more independent blocks to balance unequal row lengths.
+        # Narrow heads use half as many lanes per row and need more
+        # blocks to keep the two backward sweeps busy.
         var block = group if causal else 0
-        if not backward and rows > 32 * sms and (not causal or (window and d == 64)):
-            _launch[d, 32, 4, False, False](q, k, v, y, g, dst, dv, stats, heads, write, second, block, window)
+        var triangle = causal and not window
+        var threshold = 80 if triangle or (d == 32 and (backward or window)) else 32
+        if rows > threshold * sms and (d == 64 or not triangle):
+            _launch[d, 32, 4, backward, by_key](q, k, v, y, g, dst, dv, stats, heads, write, second, block, window)
         else:
             _launch[d, 16, 2, backward, by_key](q, k, v, y, g, dst, dv, stats, heads, write, second, block, window)
         return True

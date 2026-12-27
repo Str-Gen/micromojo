@@ -344,9 +344,10 @@ scaling keeps equal scores equal even for large dot products.
 One sweep writes dQ, the other writes dK and dV, summing over the query
 heads sharing a key. On NVIDIA Ampere and newer, sufficiently large
 problems with heads of width 32 or 64 use [shared tiles](micromojo/_tiled_attention.mojo).
-At width 32 each block prefetches the next pair of tiles and exchanges
-probabilities within the warp. At width 64 the forward pass overlaps
-the value load with the query–key products.
+In both directions a block processes 16 or 32 output rows and prefetches
+the next pair of tiles while computing the current one. At width 32
+lanes exchange probabilities with warp shuffles. The width-64 schedule
+uses shared memory and requires a per-block limit of at least 93 KiB.
 Causal tiles visit only the union of their rows' intervals and mask
 excluded scores before taking the maximum. Backward reverses those
 intervals for each key. Smaller problems and windows narrower than the

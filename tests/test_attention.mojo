@@ -142,6 +142,11 @@ def check(device: Device) raises:
         compare(device, 293, 199, 32, False, heads=4, kv=2)
         compare(device, 535, 271, 32, False, heads=4, kv=2)
         compare(device, 555, 257, 64, False, heads=4, kv=2)
+        # Tall backward tiles at high occupancy, including a partial
+        # final tile, shared KV heads and unneeded output gradients.
+        compare(device, 705, 177, 32, False, heads=8, kv=2)
+        compare(device, 705, 219, 64, False, only=2, heads=8, kv=2)
+        compare(device, 339, 453, 64, True, 64, heads=8, kv=4)
     compare(device, 65, 65, 64, True, 1)
     compare(device, 7, 11, 97, True, 20)
     compare(device, 3, 5, 128, True)
