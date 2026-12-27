@@ -379,7 +379,9 @@ def _swiglu[dt: DType, w: Int](x: Dual[dt, w], gate: Dual[dt, w]) -> Dual[dt, w]
 
 
 def _gelu[dt: DType, w: Int](x: Dual[dt, w]) -> Dual[dt, w]:
-    return x * 0.5 * (((x + x * x * x * 0.044715) * 0.7978845608028654).tanh() + 1)
+    # (1 + tanh(t)) / 2 = sigmoid(2t). This keeps the negative tail
+    # and avoids amplifying the GPU tanh approximation in the derivative.
+    return x * ((x + x * x * x * 0.044715) * 1.5957691216057308).sigmoid()
 
 
 def _mish[dt: DType, w: Int](x: Dual[dt, w]) -> Dual[dt, w]:

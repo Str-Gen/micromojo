@@ -135,6 +135,20 @@ def activations(device: Device) raises:
     check_function(x, silu(x), [0, -0.268941, 0, 0.731059, 1000], [0, 0.0723295, 0.5, 0.927671, 1])
     check_function(x, mish(x), [0, -0.303401, 0, 0.865098, 1000], [0, 0.0592168, 0.6, 1.049036, 1])
     check_function(x, gelu(x), [0, -0.158808, 0, 0.841192, 1000], [0, -0.082964, 0.5, 1.082964, 1])
+    # Independent FP64 formula for the cubic tanh approximation.
+    from std.math import tanh as reference_tanh
+    var grid = [Float32(i - 128) / 16 for i in range(257)]
+    var xs = F32(grid, [len(grid)], device, requires_grad=True)
+    var ys = gelu(xs)
+    ys.sum().backward()
+    var values = ys.values()
+    var slopes = xs.grad().values()
+    for i in range(len(grid)):
+        var u = Float64(grid[i])
+        var z = reference_tanh(0.7978845608028654 * (u + 0.044715 * u * u * u))
+        var dz = (1 - z * z) * 0.7978845608028654 * (1 + 3 * 0.044715 * u * u)
+        assert_true(abs(Float64(values[i]) - 0.5 * u * (1 + z)) < 2e-6)
+        assert_true(abs(Float64(slopes[i]) - 0.5 * (1 + z + u * dz)) < 2e-6)
     check_function(x, softsign(x), [-0.999001, -0.5, 0, 0.5, 0.999001], [1e-6, 0.25, 1, 0.25, 1e-6])
     check_function(x, elu(x), [-1, -0.632121, 0, 1, 1000], [0, 0.367879, 1, 1, 1])
     check_function(x, selu(x), [-1.7581, -1.11133, 0, 1.0507, 1050.7], [0, 0.646769, 1.7581, 1.0507, 1.0507])
