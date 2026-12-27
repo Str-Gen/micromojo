@@ -39,6 +39,7 @@ def _advance(online: List[F32], frozen: List[F32], step: Int) raises:
 
 def _feature_probe(
     name: String, model: MaskedPrediction, x: F32, loss: Objective[.float32].Loss,
+    *, redraw: Optional[PatchGrid] = None,
 ) raises:
     var teacher = model.encoder.frozen()
     var target = teacher.targets(x, model.mask)
@@ -48,8 +49,14 @@ def _feature_probe(
         assert_true(not frozen[i].requires_grad())
         assert_equal(frozen[i].values(), online[i].values())
 
-    def update(step: Int) raises {imm}:
+    var masks = RNG(418)
+
+    def update(step: Int) raises {mut masks, imm}:
         _advance(online, frozen, step)
+        if step == 0 and redraw:
+            var before = model.mask.target.values()
+            model.mask.resample_tubes(redraw.value(), 1, masks)
+            assert_true(before != model.mask.target.values(), "expected a new set of strips")
         # Objective holds the same tensor handle. All finite differences for
         # the next step must use the same detached targets.
         var next = teacher.targets(x, model.mask)
@@ -170,7 +177,13 @@ def run_jepa(device: Device) raises:
     # Split each rectangle into two rows. Match probe 49's inputs, target
     # order and initialization while changing only the attention boundaries.
     var strips = BlockMask(device, grid.size(), rectangles, 4)
+    var changing = RNG()
+    changing.state = four.state
     _feature_probe(
         "I-JEPA / four target strips with shared key and value projections",
         MaskedPrediction(grid, strips, 12, 12, 8, device, four), x, smooth_l1_loss[.float32],
+    )
+    _feature_probe(
+        "I-JEPA / resample four target strips between updates",
+        MaskedPrediction(grid, strips, 12, 12, 8, device, changing), x, smooth_l1_loss[.float32], redraw=grid,
     )
