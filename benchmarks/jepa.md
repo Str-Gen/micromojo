@@ -2,11 +2,13 @@
 
 The [architecture ramp](../README.md#joint-embedding-prediction) checks
 small training problems. These larger synthetic workloads measure resident
-FP32 execution with Mojo 1.3.0 and MAX 26.8.0. The GPU measurements use
-GPULab cluster 11 with H200 NVLs and driver 580.196.11. The CPU measurements
-use a Xeon Platinum 8168 on cluster 103. All masks, inputs and model parameters are
-already on the device. Dataset reads, decoding, process startup and
-ahead-of-time compilation are outside the timed regions.
+execution with Mojo 1.3.0 and MAX 26.8.0. The GPU measurements use
+GPULab cluster 11 with H200 NVLs and driver 580.196.11, and cluster 101
+with an A100 80 GB PCIe and driver 615.71.09. The CPU measurements use
+a Xeon Platinum 8168 on cluster 103. All masks, inputs and model parameters
+are already on the device. Process startup and ahead-of-time compilation
+are outside the timed regions. A [separate experiment](jepa-stream.md)
+measures input overhead with a stream of RGB images.
 
 Each median and nearest-rank p95 pools 21 synchronized window averages
 from three processes. The [two-GPU experiment](data_parallel.md#image-prediction-on-two-h200-nvls)
@@ -54,8 +56,9 @@ third rotates the order by half its length. Each process warms up for
 four iterations. The warm time includes capture and any compilation
 inside the process. It varies with compiler caches. The p95 is over
 window averages, so it cannot estimate individual request tail latency.
-The tables compare with `14c5552`, the first revision containing the
-image harness. That revision already supported selected queries.
+The H200 and Xeon tables compare with `14c5552`, the first revision
+containing the image harness. That revision already supported selected
+queries. The A100 uses a later control that assembles on Ampere.
 
 For each token count, the reference is the fastest median across the
 measured PyTorch 2.8.0 implementations, including both query strategies.
@@ -153,6 +156,47 @@ nsys profile --sample=none --cpuctxsw=none --trace=cuda --cuda-graph-trace=node 
 nsys export -t sqlite -o build/je-trace.sqlite build/je-trace.nsys-rep
 ```
 
+### A100 PCIe
+
+[Raw windows](results/a100-jepa.csv.gz) · [Snapshot checks](results/a100-jepa.checks.csv) ·
+[Earlier windows](results/a100-jepa-initial.csv.gz) · [Earlier checks](results/a100-jepa-initial.checks.csv)
+
+The batch contains four images. Each cell gives **median µs** with replay
+for the control, the updated model and the fastest measured PyTorch
+configuration, in that order. The last column gives the updated training
+p95 in µs. At width 128 each window contains 32 iterations.
+
+The control is `c559807`. The [static shared memory limit](a100.md#matrix-products)
+prevents the original harness revision from assembling on this device.
+The updated run uses `d5e6454` with the Ampere attention schedule from
+`bc02567`. That schedule compares the number of waves needed to process
+the output rows. Shorter key panels leave more shared memory for queries
+and partial sums. The width-64 forward kernel can then cover up to 96
+query rows per block.
+
+| Width | Patches | Encoder | Predict | Train | Train p95 |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 64 | 63.8 / 58.2 / 67.4 | 123.9 / 109.7 / 129.0 | 436.4 / 377.5 / 523.8 | 377.6 |
+| 128 | 196 | 99.2 / 76.9 / 98.6 | 148.7 / 133.1 / 160.5 | 599.5 / 521.1 / 654.0 | 521.4 |
+| 128 | 576 | 310.7 / 162.9 / 178.6 | 284.2 / 202.5 / 235.5 | 1,151.1 / 811.1 / 974.4 | 811.4 |
+| 128 | 1,024 | 541.2 / 325.4 / 334.7 | 467.0 / 313.2 / 335.9 | 1,899.3 / 1,325.5 / 1,340.7 | 1,326.8 |
+| 128 | 2,304 | 1,858.2 / 1,121.9 / 818.9 | 1,354.2 / 708.6 / 734.4 | 5,875.2 / 3,363.8 / 2,894.1 | 3,365.1 |
+
+At width 128 the geometric mean speedups over the control were 1.36×
+for training and 1.44× for inference. Against PyTorch, training reached
+**1.13×** (4/5 wins) and inference **1.08×** (9/10 wins). Three training
+p95s and five inference p95s reached the 90% target. The two median
+losses were at 2,304 patches. The largest relative median absolute
+deviation for the updated replay was 0.18% rounded up. All 310,902,984
+compared FP32 values passed. The maximum absolute error was below
+`4.65e-6` and 65,165,352 values matched bit for bit on replay.
+
+The earlier run at `77c242a` used the same control and reference sweep.
+The 1,024-patch encoder took 388.4 µs, and training took 1,499.5 µs.
+The new schedule brought both medians below the PyTorch times. At
+2,304 patches the encoder fell from 1,305.9 to 1,121.9 µs, still above
+the reference at 818.9 µs. Scores from the two runs are kept separate.
+
 ### Xeon Platinum 8168
 
 [Raw windows](results/xeon-jepa.csv.gz) · [Snapshot checks](results/xeon-jepa.checks.csv)
@@ -243,6 +287,12 @@ taskset -c 33,81 python benchmarks/run_jepa.py build/b4.csv.gz --before build/je
 taskset -c 33,81 python benchmarks/run_jepa.py build/b1.csv.gz --before build/jepa-baseline \
     --scratch /dev/shm --sides 8 14 24 32 --batch 1 --reps 32 --trials 3
 ```
+
+For the [A100](#a100-pcie) use CPU affinity `43,91` on this worker,
+`c559807` in the control build and the batch-four command above.
+To reproduce the width-128 schedule on its original package, extract
+`d5e6454` and replace just `micromojo/_tiled_attention.mojo` with
+the file from `bc02567`.
 
 For the Xeon build, use one logical CPU per physical core. The job had
 logical CPUs 35–37 and their siblings 83–85.
