@@ -115,6 +115,62 @@ struct BlockMask(Copyable):
         self.blocks = blocks
         self.tokens = tokens
 
+    def resample_tubes(self, grid: PatchGrid, height: Int, mut rng: RNG) raises:
+        """Redraw one full-duration rectangle per horizontal band, in place.
+
+        Equal bands keep the blocks disjoint. Width follows from the existing
+        target count. Call between steps, before replay and outside capture.
+        Every copy of this mask refers to the same four index buffers.
+        """
+        var frames, rows, cols = grid.frames, grid.rows, grid.cols
+        var k, n = self.blocks, self.tokens
+        if min(frames, rows, cols, height) < 1 or rows % k or height > rows // k:
+            raise Error("need equal horizontal bands that fit the target height")
+        if rows > n // frames or cols > n // frames // rows or grid.size() != n:
+            raise Error("grid does not match the mask")
+        var width, extra = divmod(self.target_pos.shape()[1], frames * height)
+        if extra or not 1 <= width <= cols:
+            raise Error("the target count must fit full-duration rectangles")
+        var band = rows // k
+        var size, area = band * cols, height * width
+        var visible = size - area
+        var targets, positions = self.target.unsafe_ptr(), self.target_pos.unsafe_ptr()
+        var context, local = self.context.unsafe_ptr(), self.context_pos.unsafe_ptr()
+        var seed = rng.state
+
+        def draw[w: Int, al: Int = 1](start: Coord) {var}:
+            for lane in range(w):
+                var part, j = divmod(Int(start[0]) + lane, size)
+                var sample, block = divmod(part, k)
+                var b, frame = divmod(sample, frames)
+                var group = b * k + block
+                var u = RNG.at[2](seed, 2 * group)
+                var top = Int(u[0] % UInt64(band - height + 1))
+                var left = Int(u[1] % UInt64(cols - width + 1))
+                var base = (frame * k + block) * size
+                if j < area:
+                    var i = (group * frames + frame) * area + j
+                    var id = base + (top + j // width) * cols + left + j % width
+                    targets[unsafe_offset=i] = Int32(b * n + id)
+                    positions[unsafe_offset=i] = Int32(id)
+                else:
+                    # Invert the raster rank. Skip one hole for each
+                    # completed masked row and possibly one in this row.
+                    var rank = j - area
+                    var holes = 0
+                    if rank >= top * cols + height * (cols - width):
+                        holes = height
+                    elif rank >= top * cols:
+                        var r, c = divmod(rank - top * cols, cols - width)
+                        holes = r + Int(c >= left)
+                    var id = base + rank + holes * width
+                    var i = part * visible + rank
+                    context[unsafe_offset=i] = Int32(b * n + id)
+                    local[unsafe_offset=i] = Int32(id)
+
+        self.target.device().launch[.int32](self.target.numel() + self.context.numel(), draw, cost=16)
+        rng.state += UInt64(2 * self.target.shape()[0] * k) * RNG.STEP
+
     def select(self, x: F32, *, visible: Bool = False) raises -> F32:
         """Gather rows without crossing sample boundaries."""
         var shape = x.shape()

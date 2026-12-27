@@ -63,6 +63,55 @@ def patches_and_masks(d: Device) raises:
         _ = BlockMask(d, 4, [[0, 1, 2, 3]])
 
 
+def sampled(d: Device, grid: PatchGrid, k: Int, h: Int, w: Int, mut rng: RNG) raises -> BlockMask:
+    """Draw on the host. Build the complement by enumeration in BlockMask."""
+    var band = grid.rows // k
+    var hidden = List[List[Int]]()
+    for _ in range(3):
+        var ids = List[Int]()
+        for g in range(k):
+            var top = g * band + Int(rng.next() % UInt64(band - h + 1))
+            var left = Int(rng.next() % UInt64(grid.cols - w + 1))
+            for t in range(grid.frames):
+                for r in range(top, top + h):
+                    for c in range(left, left + w):
+                        ids.append((t * grid.rows + r) * grid.cols + c)
+        hidden.append(ids^)
+    return BlockMask(d, grid.size(), hidden, k)
+
+
+def rectangles(d: Device) raises:
+    var a = RNG(37)
+    var b = RNG(37)
+    for frames, rows, cols, k, h, w in [
+        (1, 4, 4, 4, 1, 2), (3, 12, 7, 3, 2, 5), (2, 8, 5, 2, 2, 5), (2, 3, 3, 1, 1, 1),
+    ]:
+        var grid = PatchGrid(frames, rows, cols)
+        var mask = sampled(d, grid, k, h, w, a)
+        var alias = mask.copy()
+        b.state = a.state
+        for _ in range(7):
+            mask.resample_tubes(grid, h, a)
+            var ref_mask = sampled(d, grid, k, h, w, b)
+            assert_equal(a.state, b.state)
+            assert_equal(alias.target.values(), ref_mask.target.values())
+            assert_equal(alias.target_pos.values(), ref_mask.target_pos.values())
+            assert_equal(alias.context.values(), ref_mask.context.values())
+            assert_equal(alias.context_pos.values(), ref_mask.context_pos.values())
+    var mask = BlockMask(d, 24, [List(range(12))], 2)
+    with assert_raises():
+        mask.resample_tubes(PatchGrid(1, 3, 8), 1, a)
+    with assert_raises():
+        mask.resample_tubes(PatchGrid(1, 4, 5), 1, a)
+    with assert_raises():
+        mask.resample_tubes(PatchGrid(2, 4, 3), 2, a)
+    with assert_raises():
+        mask.resample_tubes(PatchGrid(1, 4, 6), 0, a)
+    with assert_raises():
+        mask.resample_tubes(PatchGrid(1, 6, 4), 1, a)
+    assert_equal(a.state, b.state)
+
+
 def masking(d: Device) raises:
     var rng = RNG(660)
     var x = rng.uniform([2, 12, 5], -1, 1, d)
@@ -185,6 +234,51 @@ def step_equivalence(d: Device) raises:
         assert_true((ta.targets(x, mask) - y).square().sum().item() > 0)
 
 
+def replay_masks(d: Device) raises:
+    var grid = PatchGrid(2, 6, 4)
+    var data = RNG(17)
+    var x = data.uniform([3, grid.size(), 12], -1, 1, d, requires_grad=False)
+    var mask = sampled(d, grid, 3, 1, 3, data)
+    var a = RNG(310)
+    var b = RNG(310)
+    var model = MaskedPrediction(grid, mask, 12, 12, 8, d, a)
+    var eager = MaskedPrediction(grid, mask, 12, 12, 8, d, b)
+    var teacher = model.encoder.frozen()
+    var other = eager.encoder.frozen()
+    var oa = AdamW(model.parameters())
+    var ob = AdamW(eager.parameters())
+    var value = F32.full([], 0, d)
+
+    def compute() raises {imm}:
+        var loss = smooth_l1_loss(model(x), teacher.targets(x, mask))
+        value.assign(loss)
+        loss.backward()
+
+    var graph = d.capture(compute)
+    for _ in range(3):
+        mask.resample_tubes(grid, 1, a)
+        graph.replay()
+        # A fresh host mask and no captured work on the reference path.
+        eager.mask = sampled(d, grid, 3, 1, 3, b)
+        ob.zero_grad()
+        var loss = smooth_l1_loss(eager(x), other.targets(x, eager.mask))
+        assert_equal(loss.item(), value.item())
+        loss.backward()
+        oa.step()
+        ob.step()
+        update_ema(teacher.parameters(), model.encoder.parameters(), 0.99)
+        update_ema(other.parameters(), eager.encoder.parameters(), 0.99)
+        for i in range(len(oa.params)):
+            assert_equal(oa.params[i].grad().values(), ob.params[i].grad().values())
+            assert_equal(oa.params[i].values(), ob.params[i].values())
+            assert_equal(oa.m[i].values(), ob.m[i].values())
+            assert_equal(oa.v[i].values(), ob.v[i].values())
+        var left = teacher.parameters()
+        var right = other.parameters()
+        for i in range(len(left)):
+            assert_equal(left[i].values(), right[i].values())
+
+
 def conditioning(d: Device) raises:
     var rng = RNG(55)
     var x = rng.uniform([2, 3, 4, 12], -1, 1, d)
@@ -246,6 +340,7 @@ def conditioning(d: Device) raises:
 
 def check(d: Device) raises:
     patches_and_masks(d)
+    rectangles(d)
     masking(d)
     shared_context(d, 10)
     shared_context(d, 12)
@@ -257,4 +352,7 @@ def check(d: Device) raises:
 def main() raises:
     check(Device())
     comptime if gpu_target_available():
-        check(Device.gpu())
+        var d = Device.gpu()
+        check(d)
+        if d.gpu_context().api() == "cuda" or d.gpu_context().api() == "hip":
+            replay_masks(d)

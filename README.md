@@ -652,6 +652,17 @@ keeps the original order of BF16 rounding and summation.
 The [block-count sweep](benchmarks/jepa.md#sharing-the-predictor-context)
 measures two, four and eight blocks at fixed patch counts.
 
+For a fresh mask each step, call `mask.resample_tubes(grid, height, rng)`
+before the forward pass or graph replay. This writes new indices into
+the four buffers shared by the student and teacher. The sampler divides
+the grid into equal horizontal bands, one per block, and draws one
+rectangle in each band. Each rectangle spans every frame. Its width
+follows from the existing number of targets per block, the frame count
+and the requested height. The visible complement stays in raster order.
+Keep the mask fixed through backward, which uses the same indices.
+Copies share storage, so construct a separate mask for an independent
+sequence of draws.
+
 Only the target rows of the **last** attention layer need queries, residuals
 and feed-forward outputs. All keys and values still participate. Pass
 `full=True` to `predict` and `targets` to compute all rows before selection.
@@ -688,6 +699,7 @@ def main() raises:
     var teacher = model.encoder.frozen()
     var opt = AdamW(model.parameters(), lr=1e-4)
     for _ in range(2):
+        mask.resample_tubes(grid, 4, rng)
         opt.zero_grad()
         var target = teacher.targets(patches, mask)
         var loss = smooth_l1_loss(model(patches), target)
@@ -699,8 +711,8 @@ def main() raises:
         print(model.encoder(patches).shape())
 ```
 
-The two 32×32 images each give 64 patches of 48 values. The mask hides
-two 4×4 quadrants per image. The final unmasked features have shape
+The two 32×32 images each give 64 patches of 48 values. Each step hides
+a 4×4 rectangle in each half of each image. The final unmasked features have shape
 `[2, 64, 128]`.
 
 The example defaults to FP32. To round both matrix operands to BF16,
