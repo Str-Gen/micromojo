@@ -394,6 +394,25 @@ CUDA_VISIBLE_DEVICES=1 taskset -c 17,37 python benchmarks/compare_jepa.py \
 python3 benchmarks/run_jepa.py benchmarks/results/blackwell-jepa-rows.csv.gz --report
 ```
 
+[PyTorch comparison](results/blackwell-jepa-panels-torch.csv.gz) · [Snapshot checks](results/blackwell-jepa-panels-torch.checks.csv)
+
+We repeated the comparison on GPU 0 with the [aligned copy path](blackwell.md#partial-rows-and-short-grids)
+restored (`67d5eed` versus `939a527`), this time including eager,
+CUDA graph and compiled PyTorch. The two-block run used the same batch
+and window sizes, at 64, 196 and 576 patches for all widths plus 1,024
+and 2,304 for width 128. At 768 channels and 196 patches, encoder time
+fell from 518.41 to 357.18 µs and training from 2,421.62 to 2,192.33 µs.
+The best PyTorch times were 420.17 and 2,341.76 µs respectively.
+PyTorch still led masked prediction at that shape, 454.34 versus 481.86 µs.
+
+Across all 11 shapes, replay beat the fastest measured PyTorch median
+in 11/11 training cases (geometric mean **1.400×**) and 16/22 inference
+cases (**1.129×**). Training and inference met the p95 target in 9/11
+and 11/22 cases. Against the previous Mojo build the ratios were 1.012×
+and 1.041×. All 5,187,678,648 FP32 comparisons passed, with maximum
+absolute error below `5.46e-6`. These include 1,045,913,688 bitwise
+comparisons of each Mojo build with its own eager execution.
+
 #### Sharing the predictor context
 
 | Target blocks | Prediction | Prediction p95 | Training | Training p95 | Windows and verification |
