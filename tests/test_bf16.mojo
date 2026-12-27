@@ -1,6 +1,7 @@
 """One Linear / cross-entropy / AdamW step with BF16 matrix operands."""
 
-from std.memory import bitcast
+from std.memory import ArcPointer, bitcast
+from max.gpu.host.info import default_accelerator
 from micromojo import gpu_target_available
 from std.testing import assert_equal, assert_raises, assert_true
 from micromojo import AdamW, Conv2d, Device, Linear, RNG, Tensor, cross_entropy
@@ -204,7 +205,46 @@ def check(device: Device) raises:
     print("PASS", device.name(), "BF16 loss", loss.item(), "FP32 loss", expected.item())
 
 
+def large_replay(d: Device) raises:
+    # The weight gradient reduces 1920 entries, ending partway through
+    # a four-stage ring. The weights and activations change after capture.
+    var rows, cols, depth = 1920, 1792, 2048
+    # Each dyadic weight is exactly representable. A small perturbation
+    # rounds away on conversion. Every subsequent sum fits in FP32.
+    def operand(m: Int, n: Int, step: Int) raises {imm} -> F32:
+        var data = [Float32(i * step % 31 - 15) / 32 for i in range(m * n)]
+        return F32(data, [m, n], d)
+
+    var a = operand(rows, depth, 7)
+    var b = operand(cols, depth, 11)
+    var g = operand(rows, cols, 13)
+    var bias = operand(1, cols, 3).reshape([cols])
+    var x = F32.full(a.shape(), 0, d, requires_grad=True)
+    var w = F32.full(b.shape(), 0, d, requires_grad=True)
+    var seed = g * 1.0009765625
+    var y = ArcPointer(List[F32]())
+
+    def compute() raises {imm}:
+        var out = x.matmul[.bfloat16](w, transpose_b=True, bias=bias.copy())
+        out.backward(seed)
+        y[].append(out.detach())
+
+    var graph = d.capture(compute)
+    for sign in [1.0, -1.0]:
+        x.assign(a * (sign * 1.0009765625))
+        w.assign(b * 1.0009765625)
+        graph.replay()
+        var pred = (a * sign).matmul(b, transpose_b=True) + bias
+        var dx = g @ b
+        var dw = g.matmul(a * sign, transpose_a=True)
+        for actual, expected in [(y[][0].copy(), pred^), (x.grad(), dx^), (w.grad(), dw^)]:
+            assert_equal(actual.shape(), expected.shape())
+            assert_equal((actual - expected).square().sum().item(), Float32(0))
+
+
 def main() raises:
     check(Device())
     comptime if gpu_target_available():
         check(Device.gpu())
+        comptime if default_accelerator()._is_sm_9x():
+            large_replay(Device.gpu())

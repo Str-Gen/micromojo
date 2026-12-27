@@ -7,6 +7,7 @@ from std.math import align_up, ceildiv
 from std.utils import StaticTuple
 from max.gpu import MAX_THREADS_PER_BLOCK_METADATA, WARP_SIZE, block_idx, grid_dim, lane_id, thread_idx
 from max.gpu.host import DeviceAttribute, DeviceBuffer, DeviceContext
+from max.gpu.host.info import default_accelerator
 from max.gpu.memory import external_memory
 from max.gpu.sync import barrier
 from layout import Coord, Idx, row_major, stack_allocation
@@ -194,8 +195,16 @@ def _product(
     ctx: DeviceContext[], pair: _Packed, c: DeviceBuffer[.float32],
     m: Int, n: Int, depth: Int, batches: Int, tile: Int, bias: Optional[_Packed] = None,
 ) raises:
+    from ._hopper import hopper
     var extra = bias.value().copy() if bias else pair.copy()
 
+    comptime if default_accelerator()._is_sm_9x():
+        # One warp group loads and two compute. Use whole output tiles
+        # only when they cover at least half the multiprocessors.
+        if (batches == 1 and depth >= 512 and m % 128 == 0 and n % 256 == 0
+            and 2 * (m // 128) * (n // 256) >= DeviceContext[].default_device_info.sm_count):
+            hopper(ctx, pair[], c, extra[], Bool(bias), m, n, depth, ceildiv(m, tile) * tile)
+            return
     # Keep the largest stage ring within 48 KiB of shared memory.
     comptime for side in range(32, 97, 32):
         if tile == side:

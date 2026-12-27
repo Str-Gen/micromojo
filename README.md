@@ -295,6 +295,13 @@ The scheduler uses 32×32 tiles for small grids. For larger grids it
 compares 64×64 and 96×96 tiles by rounding each block count up to a
 whole number of waves across the device's streaming multiprocessors.
 Packing zero-fills even the last partial tile of each matrix in a batch.
+For unpadded contiguous operands, each lane converts four FP32 values.
+On Hopper, [a separate schedule](micromojo/_hopper.mojo) handles large
+unbatched products with complete 128×256 output tiles. One warp group
+loads packed inputs through the Tensor Memory Accelerator. Two warp
+groups accumulate with WGMMA, iterating over four 64-element K slices
+at a time. Out-of-bounds TMA loads supply zero for the final partial
+group, so K can vary at runtime. The other shapes use the schedules above.
 For `Linear` and biased `matmul`, the kernel adds the bias before writing
 the output, including the final unpaired column of an odd-width matrix.
 For excessive padding, unsupported launch dimensions or other devices,
