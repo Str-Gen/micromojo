@@ -166,7 +166,7 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Boo
         comptime if backward:
             _load[size, d, threads](v if by_key else g, local, base, sources, outer - start)
         async_copy_commit_group()
-    var m, total = SIMD[.float32, r](0), SIMD[.float32, r](0)
+    var m, total = StaticTuple[Float32, r](fill=0), StaticTuple[Float32, r](fill=0)
     var acc, av = StaticTuple[_Vec, r](fill=0), StaticTuple[_Vec, r](fill=0)
     for copy in range(targets // sources if by_key else 1):
         def read(at: Int, slot: Int) {imm}:
@@ -244,29 +244,11 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Boo
                 dv.unsafe_offset(idx * d + lane * 4).unsafe_store[alignment=16](av[i])
 
 
-def _launch[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool](
-    q: F, k: F, v: F, y: F, g: F, dst: F, dv: F, stats: F, heads: Int,
-    write: Bool, second: Bool, group: Int, window: Int,
-) raises:
-    ref shape = q.node[].shape
-    var t, s = shape[1], k.node[].shape[1]
-    var kv = k.node[].shape[2] // d
-    var tiles = (ceildiv(s, size) * kv if by_key else ceildiv(t, size) * heads) * shape[0]
-    comptime for masked in range(2):
-        if Bool(group) == Bool(masked):
-            q.device().gpu_context().enqueue_function[_kernel[d, size, r, backward, by_key, Bool(masked)]](
-                q.node[].buf[], k.node[].buf[], v.node[].buf[], y.node[].buf[], g.node[].buf[], dst.node[].buf[],
-                dv.node[].buf[], stats.node[].buf[], Int64(t), Int64(s), Int64(heads), Int64(kv), Int32(write), Int32(second),
-                Int64(group), Int64(window),
-                grid_dim=tiles, block_dim=size // r * (d // 4), shared_mem_bytes=4 * 4 * d * (d + 4),
-            )
-
-
 def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
     q: F, k: F, v: F, y: F, g: F, dst: F, dv: F, stats: F, heads: Int, *,
     causal: Bool, window: Int, group: Int, write: Bool, second: Bool,
 ) raises -> Bool:
-    """Select the same score schedule for the forward pass and both VJPs.
+    """Select a row tile while keeping the score reduction order in both VJPs.
 
     write enables Y, dQ or dK. The second output is the saved normalizer
     in forward and dV in the key sweep. Unused buffers are never touched.
@@ -276,28 +258,65 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
     elif default_accelerator()._is_sm_8x_or_newer():
         if not q.node[].device.is_gpu or min(q.node[].shape[1], k.node[].shape[1]) < 128 or 0 < window < d:
             return False
-        # A block consumes 16 rows. Keep independent rows when there
-        # would be too little work to occupy the device.
         var gpu = q.device().gpu_context().device()
-        # At most 68 KiB for the two pairs plus 25 KiB of static
-        # storage for Q, dY and score exchange in a 32-row sweep.
+        # Two streamed pairs use 68 KiB. Q, dY and score exchange
+        # add 25 KiB at 32 rows, or 31.25 KiB at 40 rows on Hopper.
         comptime if d == 64:
-            if gpu.get_attribute(DeviceAttribute.MAX_SHARED_MEMORY_PER_BLOCK_OPTIN) < 93 * 1024:
+            comptime kib = 100 if default_accelerator()._is_sm_9x() else 93
+            if gpu.get_attribute(DeviceAttribute.MAX_SHARED_MEMORY_PER_BLOCK_OPTIN) < kib * 1024:
                 return False
         var sms = gpu.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
         var rows = q.numel() // d
         if rows < (8 if d == 64 else 16) * sms or not rows:
             return False
-        # A taller block amortizes the operand copies. For a triangle
-        # leave more independent blocks to balance unequal row lengths.
-        # Narrow heads use half as many lanes per row and need more
-        # blocks to keep the two backward sweeps busy.
-        var block = group if causal else 0
+        var t, s = q.node[].shape[1], k.node[].shape[1]
+        var kv = k.node[].shape[2] // d
+        var batch_heads = q.node[].shape[0] * (kv if by_key else heads)
+        var length = s if by_key else t
+
+        def tiles(size: Int) {imm} -> Int:
+            return ceildiv(length, size) * batch_heads
+
+        def launch[r: Int, masked: Bool = False]() raises {imm}:
+            # Eight independent teams, each covering r output rows.
+            comptime size = 8 * r
+            q.device().gpu_context().enqueue_function[_kernel[d, size, r, backward, by_key, masked]](
+                q.node[].buf[], k.node[].buf[], v.node[].buf[], y.node[].buf[], g.node[].buf[], dst.node[].buf[],
+                dv.node[].buf[], stats.node[].buf[], Int64(t), Int64(s), Int64(heads), Int64(kv), Int32(write), Int32(second),
+                Int64(group), Int64(window), grid_dim=tiles(size), block_dim=2 * d, shared_mem_bytes=16 * d * (d + 4),
+            )
+
+        comptime if default_accelerator()._is_sm_9x():
+            if not causal:
+                # The key sweep owns KV rows, which can differ from Q
+                # on both the sequence and head axes. On Hopper a pair
+                # of wide-head blocks fits beside each other on one SM.
+                rows = batch_heads * length
+                var waves = ceildiv(tiles(32), 2 * sms)
+                comptime if d == 64:
+                    # Add a row per team if fewer waves cover its cost.
+                    # Two 40-row blocks use at most 198.5 KiB.
+                    if 5 * ceildiv(tiles(40), 2 * sms) <= 4 * waves:
+                        launch[5]()
+                        return True
+                    if rows > 16 * sms and tiles(24) <= 2 * sms and (
+                        tiles(24) <= sms or rows > 32 * sms
+                    ):
+                        launch[3]()
+                        return True
+                elif not by_key:
+                    if ceildiv(tiles(24), 3 * sms) < waves:
+                        launch[3]()
+                        return True
+        # Triangles need more independent blocks to balance unequal
+        # row lengths. Narrow heads use half as many lanes per row.
         var triangle = causal and not window
         var threshold = 80 if triangle or (d == 32 and (backward or window)) else 32
-        if rows > threshold * sms and (d == 64 or not triangle):
-            _launch[d, 32, 4, backward, by_key](q, k, v, y, g, dst, dv, stats, heads, write, second, block, window)
-        else:
-            _launch[d, 16, 2, backward, by_key](q, k, v, y, g, dst, dv, stats, heads, write, second, block, window)
+        comptime for mask in range(2):
+            if causal == Bool(mask):
+                if rows > threshold * sms and (d == 64 or not triangle):
+                    launch[4, Bool(mask)]()
+                else:
+                    launch[2, Bool(mask)]()
         return True
     return False

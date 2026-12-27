@@ -142,6 +142,11 @@ def check(device: Device) raises:
         compare(device, 293, 199, 32, False, heads=4, kv=2)
         compare(device, 535, 271, 32, False, heads=4, kv=2)
         compare(device, 555, 257, 64, False, heads=4, kv=2)
+        # Partial 24- and 40-row tiles on Hopper. The key sweep counts
+        # its own heads and rows, including a much shorter KV axis.
+        compare(device, 273, 287, 64, False, heads=4, kv=4)
+        compare(device, 567, 153, 32, False, heads=8, kv=2)
+        compare(device, 577, 589, 64, False, heads=8, kv=8)
         # Tall backward tiles at high occupancy, including a partial
         # final tile, shared KV heads and unneeded output gradients.
         compare(device, 705, 177, 32, False, heads=8, kv=2)

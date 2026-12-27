@@ -346,9 +346,13 @@ One sweep writes dQ, the other writes dK and dV, summing over the query
 heads sharing a key. On NVIDIA Ampere and newer, sufficiently large
 problems with heads of width 32 or 64 use [shared tiles](micromojo/_tiled_attention.mojo).
 In both directions a block processes 16 or 32 output rows and prefetches
-the next pair of tiles while computing the current one. At width 32
-lanes exchange probabilities with warp shuffles. The width-64 schedule
-uses shared memory and requires a per-block limit of at least 93 KiB.
+the next pair of tiles while computing the current one. For full attention
+on Hopper, the scheduler also considers 24 and 40 rows to avoid a lightly
+occupied final wave of blocks. It counts query rows for the forward pass
+and query gradients, and key rows for the key and value gradients. At
+width 32 lanes exchange probabilities with warp shuffles. The width-64
+schedule uses shared memory and requires a per-block limit of at least
+93 KiB (100 KiB on Hopper).
 Causal tiles visit only the union of their rows' intervals and mask
 excluded scores before taking the maximum. Backward reverses those
 intervals for each key. Smaller problems and windows narrower than the
