@@ -13,11 +13,11 @@ from steps import COMPUTE, save, windows
 
 
 def sample(
-    d: Device, grid: PatchGrid, first: Int, stop: Int, total: Int, width: Int = 128,
+    d: Device, grid: PatchGrid, first: Int, stop: Int, total: Int, width: Int = 128, blocks: Int = 2,
 ) raises -> Tuple[F32, MaskedPrediction]:
     """Draw this shard's patches and start all weights at the same global RNG offset."""
     var hidden = [grid.quadrant(b % 4) + grid.quadrant(3 - b % 4) for b in range(first, stop)]
-    var mask = BlockMask(d, grid.size(), hidden, 2)
+    var mask = BlockMask(d, grid.size(), hidden, blocks)
     var rng = RNG(42)
     var stride = UInt64(grid.size() * 48) * RNG.STEP
     rng.state += UInt64(first) * stride
@@ -28,10 +28,11 @@ def sample(
 
 
 def measure(
-    d: Device, side: Int, batch: Int, mode: String, full: Bool, replay: Bool, reps: Int, output: String, width: Int = 128,
+    d: Device, side: Int, batch: Int, mode: String, full: Bool, replay: Bool, reps: Int, output: String,
+    width: Int = 128, blocks: Int = 2,
 ) raises:
     var grid = PatchGrid(1, side, side)
-    var x, model = sample(d, grid, 0, batch, batch, width)
+    var x, model = sample(d, grid, 0, batch, batch, width, blocks)
     ref mask = model.mask
     var train = mode == "train"
     var teacher = model.encoder.frozen() if train else model.encoder.copy()
@@ -44,7 +45,8 @@ def measure(
     var result = ArcPointer(List[F32]())
     var variant = "full" if full else "selected"
     var tag = "bf16-" if COMPUTE == DType.bfloat16 else ""
-    var label = String(t"{mode},{batch},{grid.size()},{tag}{variant}")
+    var group = "" if blocks == 2 else String(t"{blocks}x-")
+    var label = String(t"{mode},{batch},{grid.size()},{tag}{group}{variant}")
 
     def compute() raises {imm}:
         result[].clear()
@@ -123,15 +125,21 @@ def main() raises:
         raise Error("--width needs a positive multiple of 64")
     var width = Int(args[7]) if scaled else 128
     var path = 8 if scaled else 6
+    var blocks = 2
+    if len(args) > path and args[path] == "--blocks":
+        if len(args) == path + 1:
+            raise Error("--blocks needs a divisor of half the patch count")
+        blocks = Int(args[path + 1])
+        path += 2
     var output = String(args[path]) if len(args) > path else ""
     if (
         len(args) > path + 1 or target not in ["cpu", "gpu", "replay"] or min(reps, side, batch, width) < 1
-        or side % 2 or width % 64
+        or side % 2 or width % 64 or blocks < 1 or (side * side // 2) % blocks
         or variant not in ["both", "selected", "full"] or (output and variant == "both")
     ):
         raise Error(
             "usage: jepa-steps cpu|gpu|replay [reps] [even grid side] [batch] "
-            "[both|full|selected] [--width multiple-of-64] [snapshot dir]"
+            "[both|full|selected] [--width multiple-of-64] [--blocks count] [snapshot dir]"
         )
     var d = Device(gpu=target != "cpu", cache_bytes=256 << 20)
     for mode in ["encoder", "predict", "train"]:
@@ -141,4 +149,4 @@ def main() raises:
                 continue
             if variant != "both" and full != (variant == "full"):
                 continue
-            measure(d, side, batch, mode, full, target == "replay", reps, output, width)
+            measure(d, side, batch, mode, full, target == "replay", reps, output, width, blocks)

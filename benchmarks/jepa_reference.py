@@ -55,7 +55,8 @@ def measure(mode, full, *, loss_only=False):
     rows = torch.arange(b, device=device)[:, None]
     ids = torch.tensor(targets, device=device)
     ctx = torch.tensor(visible, device=device)
-    tgt = ids.reshape(2 * b, n // 4)
+    blocks = args.blocks
+    tgt = ids.reshape(blocks * b, n // (2 * blocks))
 
     def weight(i, j):
         return torch.tensor(uniform((i, j), 1 / np.sqrt(i)), device=device, requires_grad=train)
@@ -80,11 +81,11 @@ def measure(mode, full, *, loss_only=False):
             y = norm(block(z, teacher[1:], None if full else z[rows, ids], project=project))
             if full:
                 y = y[rows, ids]
-            y = y.reshape(2 * b, n // 4, width)
+            y = y.reshape(blocks * b, n // (2 * blocks), width)
         patches = project(x[rows, ctx], enc[0]) + pos[ctx]
         context = project(norm(block(patches, enc[1:], project=project)), proj) + pred_pos[ctx]
         queries = pred_pos[tgt] + token
-        inputs = torch.cat((context.repeat_interleave(2, dim=0), queries), dim=1)
+        inputs = torch.cat((context.repeat_interleave(blocks, dim=0), queries), dim=1)
         features = block(inputs, pred, None if full else queries, project=project)
         output = project(norm(features[:, n // 2:] if full else features), head)
         if not train:
@@ -125,7 +126,8 @@ def measure(mode, full, *, loss_only=False):
             if bad:
                 raise ValueError(f"{bad} values outside the FP32 tolerances")
 
-    label = f"{mode},{b},{n},{'bf16-' if args.bf16 else ''}{'full' if full else 'selected'}"
+    group = "" if blocks == 2 else f"{blocks}x-"
+    label = f"{mode},{b},{n},{'bf16-' if args.bf16 else ''}{group}{'full' if full else 'selected'}"
     run = step
     sync()
     start = time.perf_counter_ns()
@@ -178,6 +180,7 @@ if __name__ == "__main__":
     parser.add_argument("--side", type=int, default=14)
     parser.add_argument("--batch", type=int, default=4)
     parser.add_argument("--width", type=int, default=128)
+    parser.add_argument("--blocks", type=int, default=2)
     parser.add_argument("--full", action="store_true")
     parser.add_argument("--bf16", action="store_true", help="round only the projection products, including both adjoints")
     parser.add_argument("--verify", type=Path)
@@ -185,6 +188,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.width < 1 or args.width % 64:
         parser.error("--width must be a positive multiple of 64")
+    if args.blocks < 1 or args.side**2 // 2 % args.blocks:
+        parser.error("--blocks must divide half the patch count")
     if min(args.side, args.batch, args.reps) < 1 or args.side % 2 or (args.check and not args.verify):
         parser.error("use positive sizes, even side, and --verify with --check")
     if args.check and args.verify.resolve() == args.check.resolve():

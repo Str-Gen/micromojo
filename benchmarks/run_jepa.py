@@ -20,16 +20,18 @@ FIELDS = ["batch", "tokens", "width", "mode", "rows", "engine"]
 
 def runs(args, side, check=False):
     # The original 128-channel binaries predate the optional width argument.
-    width = ["--width", str(args.width)] if args.width != 128 else []
+    shape = ["--width", str(args.width)] if args.width != 128 else []
+    if args.blocks != 2:
+        shape.extend(["--blocks", str(args.blocks)])
     for name, binary in [("before", args.before), ("mojo", args.binary)]:
         if binary:
             for mode in (("cpu",) if args.cpu else ("gpu", "replay")):
                 for variant in (["selected", "full"] if check else ["both"]):
-                    cmd = [binary, mode, str(args.reps), str(side), str(args.batch), variant, *width]
+                    cmd = [binary, mode, str(args.reps), str(side), str(args.batch), variant, *shape]
                     yield f"{name}-{mode}", variant, cmd
     for engine in (("cpu",) if args.cpu else ("gpu", "graph", "compile-graph")):
         cmd = [sys.executable, "benchmarks/jepa_reference.py", engine, "--reps", str(args.reps),
-               "--batch", str(args.batch), "--side", str(side), *width]
+               "--batch", str(args.batch), "--side", str(side), *shape]
         if args.bf16:
             cmd.append("--bf16")
         yield f"torch-{engine}", "selected", cmd
@@ -53,7 +55,7 @@ def verify(args, side, checks):
             engine, variant = key
             if loss_only:
                 engine += "-loss"
-            prefix = [args.batch, side**2, args.width, engine, variant, *reference, int(exact)]
+            prefix = [args.batch, side**2, args.width, args.blocks, engine, variant, *reference, int(exact)]
             for file in SNAPSHOTS[2:] if loss_only else SNAPSHOTS:
                 actual = file.replace("train-", "train-loss-") if loss_only else file
                 with (paths[reference] / file).open("rb") as expected:
@@ -96,7 +98,7 @@ def cases_for(strategies):
     }
 
 
-def samples(data, batch, side, variant, *, bf16=False):
+def samples(data, batch, side, variant, *, bf16=False, blocks=2):
     rows = defaultdict(dict)
     for mode, b, tokens, how, key, value in csv.reader(data.splitlines()):
         if int(b) != batch or int(tokens) != side**2 or not math.isfinite(float(value)):
@@ -104,6 +106,11 @@ def samples(data, batch, side, variant, *, bf16=False):
         if how.startswith("bf16-") != bf16:
             raise ValueError("projection precision does not match the requested run")
         how = how.removeprefix("bf16-")
+        if blocks != 2:
+            prefix = f"{blocks}x-"
+            if not how.startswith(prefix):
+                raise ValueError("unexpected number of target blocks")
+            how = how.removeprefix(prefix)
         if how not in ("selected", "full") or (variant != "both" and how != variant):
             raise ValueError("unexpected query strategy")
         series = rows[mode, "unmasked" if mode == "encoder" else how]
@@ -131,7 +138,7 @@ def sweep(args):
                 list(samples(probe, 1, 2, "selected", bf16=True))
     with args.out.with_suffix("").with_suffix(".checks.csv").open("x", newline="") as file:
         checks = csv.writer(file, lineterminator="\n")
-        checks.writerow(["batch", "tokens", "width", "engine", "variant", "reference", "query_rows",
+        checks.writerow(["batch", "tokens", "width", "blocks", "engine", "variant", "reference", "query_rows",
                          "bitwise", "values", "outside", "max_abs", *(["precision", "file"] if args.bf16 else [])])
         for side in args.sides:
             print("Checking", side**2, "tokens", flush=True)
@@ -141,7 +148,7 @@ def sweep(args):
         return
     buf = io.StringIO()
     out = csv.writer(buf, lineterminator="\n")
-    out.writerow([*FIELDS, "trial", "reps", *METRICS, *precision])
+    out.writerow([*FIELDS, "blocks", "trial", "reps", *METRICS, *precision])
     for trial in range(1, args.trials + 1):
         for side in args.sides if trial % 2 else reversed(args.sides):
             jobs = list(runs(args, side))
@@ -153,8 +160,8 @@ def sweep(args):
             for engine, variant, cmd in jobs:
                 print("Timing", trial, side**2, engine, variant, flush=True)
                 data = subprocess.check_output(cmd, text=True)
-                for mode, how, values in samples(data, args.batch, side, variant, bf16=args.bf16):
-                    row = [args.batch, side**2, args.width, mode, how, engine, trial, args.reps, *values]
+                for mode, how, values in samples(data, args.batch, side, variant, bf16=args.bf16, blocks=args.blocks):
+                    row = [args.batch, side**2, args.width, mode, how, engine, args.blocks, trial, args.reps, *values]
                     out.writerow(row + (["bf16"] if args.bf16 else []))
     with args.out.open("xb") as file:
         file.write(gzip.compress(buf.getvalue().encode(), mtime=0))
@@ -164,13 +171,17 @@ def sweep(args):
 def summaries(path, *, matched=False):
     """Pool synchronized window averages. Never average precomputed ratios."""
     times, warm, trials = defaultdict(list), defaultdict(list), defaultdict(dict)
-    precision = None
+    precision = blocks = None
     with gzip.open(path, "rt") as file:
         for row in csv.DictReader(file):
             current = row.get("precision", "fp32")
             if current not in ("fp32", "bf16") or (precision and current != precision):
                 raise ValueError("cannot pool results with different projection precision")
             precision = current
+            groups = int(row.get("blocks", 2))
+            if groups < 1 or int(row["tokens"]) % (2 * groups) or (blocks and groups != blocks):
+                raise ValueError("invalid or inconsistent number of target blocks")
+            blocks = groups
             row.setdefault("width", "128")
             if int(row["width"]) <= 0 or int(row["width"]) % 64:
                 raise ValueError("invalid encoder width")
@@ -188,6 +199,8 @@ def summaries(path, *, matched=False):
             warm[key].append(warm_ms)
     if not times:
         raise ValueError("empty JEPA archive")
+    if blocks != 2:
+        print(f"{blocks} target blocks per sample", file=sys.stderr)
     if precision == "bf16" and matched:
         print("BF16 timing only. See the accompanying checks for FP32 tolerance crossings.", file=sys.stderr)
     if matched:
@@ -266,6 +279,7 @@ if __name__ == "__main__":
     parser.add_argument("--sides", type=int, nargs="+", default=[8, 14, 24, 32])
     parser.add_argument("--batch", type=int, default=4)
     parser.add_argument("--width", type=int, default=128, help="encoder channels, with 64 channels per head")
+    parser.add_argument("--blocks", type=int, default=2, help="split the hidden half into equal target blocks")
     parser.add_argument("--reps", type=int, default=32)
     parser.add_argument("--trials", type=int, default=3, help="zero only checks snapshots")
     options = parser.parse_args()
@@ -278,6 +292,8 @@ if __name__ == "__main__":
         options.binary = Path("build/jepa-steps-bf16" if options.bf16 else "build/jepa-steps")
     if options.width < 1 or options.width % 64:
         parser.error("--width must be a positive multiple of 64")
+    if options.blocks < 1 or any(n**2 // 2 % options.blocks for n in options.sides):
+        parser.error("--blocks must divide half the patch count for every side")
     if (options.trials < 0 or min(options.batch, options.reps, *options.sides) < 1
             or any(n % 2 for n in options.sides) or len(set(options.sides)) != len(options.sides)):
         parser.error("use positive sizes, distinct even sides and nonnegative trials")
