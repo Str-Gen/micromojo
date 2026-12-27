@@ -626,10 +626,10 @@ All other fields must match exactly.
 | 59 | I-JEPA, changing masks | Repeat probe 58 with the same initial weights and first step, then redraw the four strips |
 | 60 | Multi-crop LeJEPA | Add six local crops to probe 54 and train all eight views to predict the mean of the two global views |
 
-All 60 probes passed on the GPULab Xeon Silver 4108 and RTX 4090.
-Each ran 120 optimizer steps and 557 directional derivative checks.
-The first 59 passed on A100 PCIe and RTX PRO 4500 Blackwell, with
-118 steps and 546 checks.
+All 60 probes passed on the GPULab Xeon Silver 4108, RTX 4090,
+Xeon w5-3535X and RTX PRO 4500 Blackwell. Each ran 120 optimizer
+steps and 557 directional derivative checks.
+The first 59 passed on A100 PCIe with 118 steps and 546 checks.
 The first 57 probes also passed on H200 NVL with 114 steps
 and 514 checks. The earlier 45 probes ran on each of five
 targets with 90 optimizer steps and 307 checks per target. The worst
@@ -797,6 +797,9 @@ gradients against scalar FP64 quadrature on the full interval. The
 complete AdamW updates separately for 64, 256 and 1,024 directions.
 The [PyTorch comparison](benchmarks/lejepa.md#matching-pytorch-on-blackwell)
 checks both loss terms and the full AdamW state with identical draws.
+The [larger sweep](benchmarks/lejepa.md#two-and-eight-views-on-blackwell)
+includes probe 60, the scaling crossover and a first-step rounding
+disagreement at batch 4,096.
 The [two-GPU example](benchmarks/lejepa.md#two-gpu-training) exchanges
 either features or characteristic function means before computing
 the global penalty. It needs Flywheel only for the two-device run.

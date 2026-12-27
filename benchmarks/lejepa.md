@@ -441,3 +441,101 @@ for n in 32 128 512; do
         --torch --binary build/ljfusion --scratch /dev/shm --batch "$n"
 done
 ```
+
+## Two and eight views on Blackwell
+
+At `86e73a9`, the full FP32 update achieved a **1.43× speedup**
+over 15 two-view cases and **1.59×** over nine eight-view cases.
+These are geometric means of the fastest reference median divided by
+the Mojo median. Compiled CUDA graphs led PyTorch 2.8.0+cu128 in all
+24 cases. Mojo won all 24 medians and its p95 was below 90% of the
+winning reference p95 in every case.
+
+The GPULab host had two RTX PRO 4500 Blackwell cards, driver 615.71.09
+and a Xeon w5-3535X. The two-view runs used GPU 0 and CPUs 10,30. The
+eight-view runs used GPU 1 and CPUs 11,31. Compare engines within a row.
+The inputs, redraws, optimizer and three references follow the preceding
+section. Each of three processes per engine recorded seven synchronized
+windows of 16 full updates. Each cell below gives the **Mojo / compiled
+PyTorch median in µs**. Links include the other engines and every window.
+
+| Views | Batch | 64 directions | 256 | 1,024 | Raw data |
+|---:|---:|---:|---:|---:|---|
+| 2 | 32 | 197 / 354 | 197 / 356 | 221 / 370 | [Windows](results/blackwell-views-32.csv.gz) · [Checks](results/blackwell-views-32.checks.csv) |
+| 2 | 128 | 387 / 555 | 395 / 560 | 430 / 595 | [Windows](results/blackwell-views-128.csv.gz) · [Checks](results/blackwell-views-128.checks.csv) |
+| 2 | 512 | 1,030 / 1,489 | 1,108 / 1,528 | 1,207 / 1,697 | [Windows](results/blackwell-views-512.csv.gz) · [Checks](results/blackwell-views-512.checks.csv) |
+| 2 | 1,024 | 2,227 / 2,876 | 2,277 / 2,960 | 2,455 / 3,292 | [Windows](results/blackwell-views-1024.csv.gz) · [Checks](results/blackwell-views-1024.checks.csv) |
+| 2 | 2,048 | 4,692 / 6,009 | 4,795 / 6,193 | 5,097 / 6,886 | [Windows](results/blackwell-views-2048.csv.gz) · [Checks](results/blackwell-views-2048.checks.csv) |
+| 8 | 32 | 326 / 553 | 336 / 565 | 391 / 621 | [Windows](results/blackwell-crops-32.csv.gz) · [Checks](results/blackwell-crops-32.checks.csv) |
+| 8 | 128 | 681 / 1,034 | 735 / 1,071 | 859 / 1,258 | [Windows](results/blackwell-crops-128.csv.gz) · [Checks](results/blackwell-crops-128.checks.csv) |
+| 8 | 512 | 1,977 / 3,162 | 2,082 / 3,349 | 2,443 / 4,121 | [Windows](results/blackwell-crops-512.csv.gz) · [Checks](results/blackwell-crops-512.checks.csv) |
+
+All 117,006,768 comparisons passed the original FP32 bound. Maximum
+absolute error over gradients, Adam moments and weights was below
+`9.18e-6`. The unscaled penalty grows with batch size. Its maximum
+absolute error was `9.77e-4` rounded up. The implementation splits long
+sample sums across warp lanes, uses the equivalent sigmoid expression
+for cubic GELU and shares the same small-angle sine and cosine series
+between the forward and reverse passes.
+
+### Where the check stops
+
+At batch 4,096 with two views, [eager and graph](results/blackwell-views-4096.checks.csv)
+passed all 9,750,564 comparisons. The compiled check failed at 256
+directions. The harness stopped before timing this batch. The
+[diagnostic](lejepa_audit.py) repeated the same draws and found
+[one weight outside tolerance](results/blackwell-views-4096-engines.csv)
+on step one and 297 values on step two. Compiled PyTorch also differed
+from eager PyTorch at one and 292 values respectively.
+
+The [first projection weight at offset 3,901](results/blackwell-views-4096-weight.csv)
+in parameter 7 had first-step gradients of −8.85e-8 in the FP64
+recomputation, −8.87e-8 in Mojo, −7.96e-8 in eager PyTorch and +4.95e-8
+in compiled PyTorch. AdamW divides that first gradient by its magnitude
+plus 1e-8. Replaying the scalar update in FP64 with each observed
+gradient reproduces the resulting 0.000173 weight gap. This isolates the
+effect of the sign change. The compiled comparison remains a failure.
+
+### Fixed global batch on two GPUs
+
+The [small two-view](results/blackwell-views-pair.csv.gz) and
+[small eight-view](results/blackwell-crops-pair.csv.gz) runs covered
+5, 32, 128 and 512 images. The [large two-view](results/blackwell-views-scale.csv.gz)
+and [large eight-view](results/blackwell-crops-scale.csv.gz) runs covered
+512, 1,024, 2,048 and 4,096 images at 64 and 1,024 directions. Both
+message formats used pinned staging through Flywheel. MAX declined peer
+access. Each trial measured the full batch and split batch, with
+eight updates per window. These medians in µs use the moments exchange.
+
+| Views | Images | Directions | One GPU | Two GPUs | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 2 | 5 | 11 | 134.02 | 250.00 | 0.54× |
+| 2 | 128 | 1,024 | 420.76 | 422.39 | 1.00× |
+| 2 | 512 | 1,024 | 1,140.63 | 775.02 | 1.47× |
+| 2 | 4,096 | 1,024 | 10,805.66 | 5,199.96 | 2.08× |
+| 8 | 32 | 1,024 | 385.80 | 502.63 | 0.77× |
+| 8 | 128 | 1,024 | 817.49 | 745.08 | 1.10× |
+| 8 | 512 | 1,024 | 2,353.02 | 1,497.17 | 1.57× |
+| 8 | 4,096 | 1,024 | 20,673.01 | 9,840.19 | 2.10× |
+
+All 432 checked updates had bitwise matching replicas. Gradients and
+optimizer state differed from the unsplit computation by at most
+`2.31e-6` rounded up. Across both message types, two GPUs won 23 of
+40 small cases and 32 of 32 large cases. Halving the local batch changes
+the kernel shapes and working set. Ratios above two apply to these
+specific shapes.
+
+To reproduce, build the single and pair executables as above. Use
+`8c7a3cf` for the diagnostic. Repeat the single-device command with
+the batches in the table and add `--crops` for eight views. Drop
+`--batch-sweep` for the smaller pairs and use `--model lejepa` for two
+views. Set the affinity to match the available cores on the new host.
+
+```sh
+CUDA_VISIBLE_DEVICES=0 taskset -c 10,30 python benchmarks/run_lejepa.py build/views.csv.gz \
+    --binary build/lejepa-steps --torch --batch 2048 --reps 16 --scratch /dev/shm
+CUDA_VISIBLE_DEVICES=1 taskset -c 11,31 python benchmarks/lejepa_audit.py \
+    --batch 4096 --directions 256 --scratch /dev/shm
+taskset -c 10,30 python -S benchmarks/run_pair.py build/crops-scale.csv.gz \
+    --model lejepa-crops --batch-sweep --method auto --reps 8 --binaries build/lejepa-pair
+```
