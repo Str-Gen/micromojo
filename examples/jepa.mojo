@@ -6,6 +6,7 @@ The optional compute dtype only changes the matrix projections. Attention,
 normalization, residuals, training state and output features stay FP32.
 """
 
+from layout import Coord
 from std.math import cos, exp, log, sin, sqrt
 from micromojo import Device, RNG
 from micromojo.nn import gelu, layer_norm, scaled_dot_product_attention
@@ -249,6 +250,64 @@ struct PatchEncoder(Copyable):
         return params^
 
 
+def _blocks[back: Bool](data: F32, shape: List[Int]) raises -> F32:
+    """[B,C+K*T,D] to [B*K,C+T,D], or its adjoint in one pass."""
+    var compact = shape.copy() if back else data.shape()
+    var expanded = data.shape() if back else shape.copy()
+    if len(compact) != 3 or len(expanded) != 3 or compact[0] < 1 or compact[2] != expanded[2]:
+        raise Error("expected batched projections of equal width")
+    var groups, rem = divmod(expanded[0], compact[0])
+    if rem or groups < 2:
+        raise Error("each sample must have the same number of target blocks")
+    var tokens, extra = divmod(compact[1] - expanded[1], groups - 1)
+    if extra or not (0 < tokens < expanded[1]):
+        raise Error("each block needs a common prefix and a private suffix")
+    var long, short = compact[1] * shape[2], expanded[1] * shape[2]
+    var tail = tokens * shape[2]
+    var common = short - tail
+    var result = F32.unsafe_empty(data.device(), shape.copy())
+    var src, dest = data.unsafe_ptr(), result.unsafe_ptr()
+
+    def move[width: Int]() raises {imm}:
+        var suffix, prefix = tail // width, common // width
+        var short_step, long_step = short // width, long // width
+
+        def transfer[w: Int, al: Int = 1](start: Coord) {var}:
+            comptime for j in range(w):
+                var i = Int(start[0]) + j
+                var idx: Int
+                var copies = 1
+                comptime if back:
+                    # A unique writer sums the K context gradients in order.
+                    # Each target gradient skips one prefix per earlier block.
+                    var b, z = divmod(i, long_step)
+                    idx = b * groups * short_step + z
+                    if z < prefix:
+                        copies = groups
+                    else:
+                        idx += ((z - prefix) // suffix) * prefix
+                else:
+                    var batch_group, z = divmod(i, short_step)
+                    var b, g = divmod(batch_group, groups)
+                    idx = b * long_step + z + (g * suffix if z >= prefix else 0)
+                var value = src.unsafe_offset(idx * width).unsafe_load[width=width]()
+                comptime if back:
+                    for part in range(1, copies):
+                        value += src.unsafe_offset((idx + part * short_step) * width).unsafe_load[width=width]()
+                dest.unsafe_offset(i * width).unsafe_store(value)
+
+        data.device().launch(result.numel() // width, transfer)
+    if shape[2] % 4 == 0:
+        move[4]()
+    else:
+        move[1]()
+    return result^
+
+
+def _merge(y: F32, dy: F32, inputs: List[F32]) raises -> List[Optional[F32]]:
+    return [_blocks[True](dy, inputs[0].shape())]
+
+
 struct MaskedPrediction(Model):
     """Encode visible patches once, then predict each target block independently."""
 
@@ -284,9 +343,26 @@ struct MaskedPrediction(Model):
         var shape = context.shape()
         var b, c, d = shape[0], shape[1], shape[2]
         var k = self.mask.blocks
+        var queries = self.position.gather(self.mask.target_pos) + self.mask_token
+        # Sharing K,V pays for the separate gathers on larger block counts.
+        # In BF16, summing before the product would change where gradients round.
+        if compute == DType.float32 and k > 2 and not full:
+            var q = layer_norm(queries)
+            var h = F32.cat([layer_norm(context), q.reshape([b, -1, d])], axis=1)
+            var n = c + queries.shape()[1]
+
+            def project(w: F32) raises {imm} -> F32:
+                var kv = h.matmul[compute](w)
+                var repeated = _blocks[False](kv, [b * k, n, d])
+                return repeated.with_vjp([kv^], _merge)
+
+            var y = self.predictor.attend[compute](
+                queries, q.matmul[compute](self.predictor.q),
+                project(self.predictor.k), project(self.predictor.v),
+            )
+            return layer_norm(y).matmul[compute](self.head)
         if k > 1:
             context = context.reshape([b, 1, c, d]).expand([b, k, c, d]).reshape([b * k, c, d])
-        var queries = self.position.gather(self.mask.target_pos) + self.mask_token
         var tokens = F32.cat([context^, queries.copy()], axis=1)
         if full:
             var output = self.predictor[compute](tokens, tokens)

@@ -111,6 +111,39 @@ def masking(d: Device) raises:
         assert_true(not features.requires_grad())
 
 
+def shared_context(d: Device, hidden: Int) raises:
+    # Three disjoint pairs, nine visible patches. Compare both the scalar
+    # and four-lane projection copies with a fully repeated predictor.
+    var rng = RNG(999)
+    var grid = PatchGrid(1, 3, 5)
+    var mask = BlockMask(d, 15, [[11, 0, 7, 4, 3, 10], [3, 13, 11, 7, 4, 5]], 3)
+    var model = MaskedPrediction(grid, mask, 5, 12, hidden, d, rng)
+    var x = rng.uniform([2, 15, 5], -1, 1, d)
+    var y = model(x)
+    assert_equal(y.shape(), [6, 2, 12])
+    var seed = rng.uniform(y.shape(), -1, 1, d, requires_grad=False)
+    y.backward(seed)
+    var leaves = model.parameters()
+    leaves.append(x.copy())
+    var gradients = [p.grad() for p in leaves]
+    assert_equal(mask.select(x.grad()).square().sum().item(), Float32(0))
+    for p in leaves:
+        p.zero_grad()
+    var full = model.predict(x, full=True)
+    close(y, full)
+    full.backward(seed)
+    for i in range(len(leaves)):
+        close(gradients[i], leaves[i].grad(), 4e-5)
+    # Exchange individual targets between the last two blocks of sample 0.
+    # The first block and the entire second sample must remain unchanged.
+    model.mask = BlockMask(d, 15, [[11, 0, 3, 4, 7, 10], [3, 13, 11, 7, 4, 5]], 3)
+    with d.no_grad():
+        var changed = model(x)
+        close(changed.select(0, 0), y.select(0, 0), 0)
+        close(changed.narrow(0, 3, 3), y.narrow(0, 3, 3), 0)
+        assert_true((changed.select(0, 1) - y.select(0, 1)).square().sum().item() > 0)
+
+
 def step_equivalence(d: Device) raises:
     var rng = RNG(32)
     var x = rng.uniform([2, 16, 12], -1, 1, d, requires_grad=False)
@@ -214,6 +247,8 @@ def conditioning(d: Device) raises:
 def check(d: Device) raises:
     patches_and_masks(d)
     masking(d)
+    shared_context(d, 10)
+    shared_context(d, 12)
     step_equivalence(d)
     conditioning(d)
     print("JEPA patch order, masking, prediction gradients, AdamW and EMA PASS", d.name())
