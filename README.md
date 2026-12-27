@@ -11,12 +11,12 @@ pixi run --locked test-cpu          # explicit accelerator-free build
 pixi run --locked test-package      # isolated compiled consumers
 pixi run --locked ramp -- cpu
 pixi run --locked ramp -- gpu       # requires a GPU
-pixi run --locked ramp -- gpu jepa  # just the 12 visual prediction probes
+pixi run --locked ramp -- gpu jepa  # just the 13 visual prediction probes
 pixi run --locked bench-jepa -- replay 24 14 4 selected
 pixi run --locked bench-lejepa -- 8
 ```
 
-The lockfile pins Mojo 1.3.0 and MAX 26.8.0. The suite includes 57 small
+The lockfile pins Mojo 1.3.0 and MAX 26.8.0. The suite includes 58 small
 [training probes](#architecture-ramp). See the [JEPA measurements](benchmarks/jepa.md),
 [two-GPU results](benchmarks/data_parallel.md#image-prediction-on-two-h200-nvls),
 [complete GPULab steps](benchmarks/gpulab-steps.md),
@@ -606,8 +606,10 @@ needs a dataset or Python framework.
 | 55 | V-JEPA 2.1, dense prediction | Predict every tubelet and downweight visible rows far from a hidden patch |
 | 56 | Deeper video encoder | Stack four blocks, supervise the final features |
 | 57 | Multi-level prediction | Keep that encoder and supervise three intermediate levels as well |
+| 58 | I-JEPA, four strips | Split each target from probe 49 into two independent rows and share the context projections |
 
-The 57 probes ran on GPULab CPUs, H200 NVL, A100 PCIe and RTX PRO 4500
+The 58 probes passed 116 optimizer steps and 530 directional checks
+on the GPULab host CPU. The first 57 probes ran on GPULab CPUs, H200 NVL, A100 PCIe and RTX PRO 4500
 Blackwell with 114 optimizer steps and 514 directional derivative
 checks per device. The earlier 45 probes
 ran on each of five targets with 90 optimizer steps and
@@ -638,8 +640,14 @@ pixels. [I-JEPA](https://arxiv.org/abs/2301.08243) predicts representations
 of those patches instead. Following the [training loop](https://github.com/facebookresearch/ijepa/blob/main/src/train.py),
 the target encoder sees the entire input, normalizes its features, and
 stays frozen through backward and AdamW. Only then does `update_ema` move
-its weights toward the updated context encoder. Each target block receives
-its own copy of the encoded context and positional mask tokens.
+its weights toward the updated context encoder. Each target block can
+attend to the encoded context and its own positional mask tokens.
+
+With three or more blocks the FP32 predictor projects the shared
+context into keys and values once per sample. Each attention sequence
+then gets the same context prefix and a private target suffix. Backward
+sums the context gradients in block order. The mixed-precision path
+keeps the original order of BF16 rounding and summation.
 
 Only the target rows of the **last** attention layer need queries, residuals
 and feed-forward outputs. All keys and values still participate. Pass

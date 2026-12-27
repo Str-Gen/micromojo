@@ -123,9 +123,10 @@ def run_jepa(device: Device) raises:
         "I-JEPA / one target block + smooth L1",
         MaskedPrediction(grid, single, 12, 12, 8, device, features), x, smooth_l1_loss[.float32],
     )
-    var multi = BlockMask(
-        device, grid.size(), [grid.quadrant(0) + grid.quadrant(3), grid.quadrant(2) + grid.quadrant(1)], 2,
-    )
+    var rectangles: List[List[Int]] = [grid.quadrant(0) + grid.quadrant(3), grid.quadrant(2) + grid.quadrant(1)]
+    var multi = BlockMask(device, grid.size(), rectangles, 2)
+    var four = RNG()
+    four.state = rng.state
     _feature_probe(
         "I-JEPA / two predictions from shared context",
         MaskedPrediction(grid, multi, 12, 12, 8, device, rng), x, smooth_l1_loss[.float32],
@@ -165,3 +166,11 @@ def run_jepa(device: Device) raises:
         )
     _views(device)
     _dense_video(device, video, space_time)
+
+    # Split each rectangle into two rows. Match probe 49's inputs, target
+    # order and initialization while changing only the attention boundaries.
+    var strips = BlockMask(device, grid.size(), rectangles, 4)
+    _feature_probe(
+        "I-JEPA / four target strips with shared key and value projections",
+        MaskedPrediction(grid, strips, 12, 12, 8, device, four), x, smooth_l1_loss[.float32],
+    )
