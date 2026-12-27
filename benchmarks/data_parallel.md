@@ -185,6 +185,44 @@ do
 done
 ```
 
+## Image prediction across PCIe on Blackwell
+
+[Raw windows and checks](results/blackwell-jepa-pair.csv.gz)
+
+GPULab cluster 104, two RTX PRO 4500 Blackwell cards, driver 615.71.09,
+Xeon w5-3535X, logical CPUs 16 and 36. Mojo 1.3.0 and MAX 26.8.0 built
+the benchmark from `3ee6b78`. MAX reported peer access unavailable on
+this pair, so automatic transport used pinned host staging throughout.
+
+Each cell is **median / p95 µs** across 21 synchronized windows. Run
+`taskset -c 16,36 build/jepa-pair auto SIDE BATCH 10 WIDTH` three
+times per shape, reversing shape order on trial two. Each process
+alternates one and two GPUs. The archive prefixes each benchmark line
+with trial and executable name.
+
+| Width | Patches | Images per GPU | One GPU | Two, staged | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 64 | 4 + 4 | 215 / 216 | 259 / 261 | 0.83× |
+| 128 | 196 | 2 + 3 | 305 / 306 | 326 / 328 | 0.94× |
+| 128 | 196 | 4 + 4 | 405 / 406 | 355 / 357 | 1.14× |
+| 128 | 576 | 4 + 4 | 722 / 725 | 536 / 537 | 1.35× |
+| 128 | 1,024 | 4 + 4 | 1,413 / 1,477 | 919 / 940 | 1.54× |
+| 128 | 2,304 | 4 + 4 | 4,580 / 4,613 | 2,511 / 2,523 | 1.82× |
+| 384 | 64 | 4 + 4 | 517 / 518 | 595 / 597 | 0.87× |
+| 384 | 196 | 4 + 4 | 1,394 / 1,449 | 1,058 / 1,071 | 1.32× |
+| 384 | 576 | 4 + 4 | 2,786 / 2,810 | 1,762 / 1,774 | 1.58× |
+| 768 | 64 | 4 + 4 | 1,347 / 1,349 | 1,854 / 1,885 | 0.73× |
+| 768 | 196 | 4 + 4 | 3,770 / 3,792 | 3,244 / 3,261 | 1.16× |
+| 768 | 576 | 4 + 4 | 6,930 / 7,112 | 4,792 / 4,864 | 1.45× |
+
+With eight images, one GPU won at 64 patches and two GPUs won at
+196 and 576 patches for all widths. Moving from 128 to 384 and 768
+channels increased the gradient payload from 1,491,456 to 13,125,120
+and 52,202,496 bytes per step. The largest case required two exchanges,
+64 MiB total device scratch and 32 MiB of pinned memory. All 72 checked
+updates passed with exact replica agreement and a maximum difference
+of `2.75e-6` rounded up from the unsplit computation.
+
 ## Earlier H200 SXM measurements
 
 The original measurements used Flywheel from mojopps at
