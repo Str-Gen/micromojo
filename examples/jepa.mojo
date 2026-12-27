@@ -178,8 +178,8 @@ struct VisionBlock(Copyable):
             q, k, v, heads=self.heads,
             causal=causal_block > 0, causal_block_size=max(causal_block, 1),
         )
-        var z = residual + context @ self.out_proj
-        return z + gelu(layer_norm(z) @ self.up) @ self.down
+        var z = context.matmul(self.out_proj, bias=residual.copy())
+        return gelu(layer_norm(z) @ self.up).matmul(self.down, bias=z.copy())
 
     def parameters(self) -> List[F32]:
         return [self.q.copy(), self.k.copy(), self.v.copy(), self.out_proj.copy(), self.up.copy(), self.down.copy()]
@@ -216,7 +216,7 @@ struct PatchEncoder(Copyable):
         if mask.tokens != self.position.shape()[0]:
             raise Error("mask must match the encoder grid")
         var x = mask.select(patches, visible=True)
-        var z = x @ self.projection + self.position.gather(mask.context_pos)
+        var z = x.matmul(self.projection, bias=self.position.gather(mask.context_pos))
         return layer_norm(self.block(z, z))
 
     def targets(self, patches: F32, mask: BlockMask, *, full: Bool = False) raises -> F32:
@@ -265,8 +265,9 @@ struct MaskedPrediction(Model):
         return self.predict(patches)
 
     def predict(self, patches: F32, *, full: Bool = False) raises -> F32:
-        var context = self.encoder.visible(patches, self.mask) @ self.project
-        context = context + self.position.gather(self.mask.context_pos)
+        var context = self.encoder.visible(patches, self.mask).matmul(
+            self.project, bias=self.position.gather(self.mask.context_pos)
+        )
         var shape = context.shape()
         var b, c, d = shape[0], shape[1], shape[2]
         var k = self.mask.blocks
