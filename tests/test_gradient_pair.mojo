@@ -60,6 +60,23 @@ def check_buckets(a: Device, b: Device, method: StringSpan, pack: Bool) raises:
     assert_equal(prior.item(), 5)
 
 
+def check_window(a: Device, b: Device, method: StringSpan) raises:
+    # One device bucket spans a full rotation and a partial final slot.
+    var n = (2 << 20) + 3
+    var x, y = parameter(a, n), parameter(b, n)
+    var pair = GradientPair([x.copy()], [y.copy()], method=method)
+    var seed = [Float32(i % 37) for i in range(n)]
+    x.backward(F(seed, [n], a))
+    y.backward(F.full([n], -4, b))
+    pair.average(1, 3)
+    assert_equal(pair.exchanges(), 1)
+    assert_equal(pair.staged_bytes(), 0 if pair.uses_peer() else 12 << 20)
+    var left, right = x.grad().values(), y.grad().values()
+    for i in range(n):
+        assert_equal(left[i], seed[i] * 0.25 - 3)
+        assert_equal(left[i], right[i])
+
+
 def check_many(a: Device, b: Device, method: StringSpan) raises:
     # One vectorized group, a ragged group and a split at an unaligned
     # offset in the last weight. Test the final partial group too.
@@ -225,6 +242,7 @@ def main() raises:
     check_recording(a, b, method)
     check_buckets(a, b, method, False)
     check_buckets(a, b, method, True)
+    check_window(a, b, method)
     check_many(a, b, method)
     train[False](a, b, method)
     train[True](a, b, method)

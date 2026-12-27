@@ -66,6 +66,12 @@ second.step()
   requested scratch across both replicas, `staged_bytes()` counts retained
   host storage, `transfer_bytes()` counts useful bytes in both directions
   per reduction and `exchanges()` counts the synchronous exchanges.
+- Staging retains at most 6 MiB of pinned memory per direction, even for
+  16 MiB device buckets. Flywheel rotates through three slots of up to
+  2 MiB each. Larger transfers reuse these slots. The regression test
+  sends 8 MiB plus 12 bytes in a single exchange, checks the entire
+  weighted result on both streams and checks the retained allocation.
+  Peer transfers need no pinned memory.
 
 ## Build and validate
 

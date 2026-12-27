@@ -125,8 +125,11 @@ struct GradientPair(Movable):
             raise Error("A bucket must hold at least one FP32 element")
         var a = _device(left)
         var b = _device(right)
+        # Flywheel rotates three chunks of at most 2 MiB per direction.
+        # A larger device bucket can reuse these pinned slots.
         var link = _Link(
-            a.gpu_context(), b.gpu_context(), method=LinkMethod.parse(method)
+            a.gpu_context(), b.gpu_context(), method=LinkMethod.parse(method),
+            window_bytes=6 << 20,
         )
         var capacity = bucket_bytes // _Bytes
         var pieces = List[_Piece]()
