@@ -812,6 +812,19 @@ taskset -c 33,81 python benchmarks/run_jepa.py build/widths.csv.gz \
 python -S benchmarks/run_jepa.py build/widths.csv.gz --score
 ```
 
+To compare two or more Mojo builds at batch four, use the same
+`--width` flags with [compare_jepa.py](compare_jepa.py). Each build
+runs the selected queries and checks its replay against eager execution.
+Replay also has to agree with the first build within FP32 tolerance.
+The default widths are 128, 384 and 768. For a finer sweep, build
+both binaries with the width-aware harness and run, for example,
+
+```sh
+python benchmarks/compare_jepa.py build/intermediate.csv.gz \
+    --binaries build/control build/candidate --scratch /dev/shm \
+    --sides 8 14 24 --width 192 --width 256 --width 320
+```
+
 For [Blackwell](#rtx-pro-4500-blackwell) use logical CPUs `16,36` on
 the Xeon w5-3535X, GPU 0, PyTorch 2.8.0+cu128 and the batch-four
 command with `--reps 24`. Build the control with `3648193`.

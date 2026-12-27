@@ -44,7 +44,10 @@ def check(args, width, side, writer):
 
 def sweep(args):
     # The longest grids fit the compact encoder. Use --sides to override.
-    shapes = [(w, n) for w in (128, 384, 768)
+    widths = args.widths or (128, 384, 768)
+    if any(w < 1 or w % 64 for w in widths) or len(set(widths)) != len(widths):
+        raise ValueError("use distinct positive multiples of 64 for --width")
+    shapes = [(w, n) for w in widths
               for n in (args.sides or ([8, 14, 24, 32, 48] if w == 128 else [8, 14, 24]))]
     if (args.reps < 1 or args.blocks < 1 or len(shapes) != len(set(shapes))
             or any(n < 2 or n % 2 or n**2 // 2 % args.blocks for _, n in shapes)):
@@ -84,6 +87,8 @@ if __name__ == "__main__":
     parser.add_argument("--binaries", type=Path, nargs="+", required=True, help="first is the baseline")
     parser.add_argument("--scratch", type=Path)
     parser.add_argument("--sides", type=int, nargs="+")
+    parser.add_argument("--width", dest="widths", type=int, action="append",
+                        help="repeat to select encoder widths (defaults to 128, 384 and 768)")
     parser.add_argument("--blocks", type=int, default=2)
     parser.add_argument("--reps", type=int, default=16)
     sweep(parser.parse_args())
