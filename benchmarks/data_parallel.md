@@ -202,6 +202,7 @@ pixi run --locked bench-jepa-pair -- auto 14 5 0
 pixi run --locked bench-lejepa-pair -- auto moments 5 11 0
 python3 -S benchmarks/run_pair.py build/images.csv.gz
 python3 -S benchmarks/run_pair.py build/sketches.csv.gz --model lejepa
+python3 -S benchmarks/run_pair.py build/crops.csv.gz --model lejepa-crops
 python3 -S benchmarks/run_pair.py benchmarks/results/blackwell-jepa-pair-tiled.csv.gz --report
 python3 -S benchmarks/run_pair.py benchmarks/results/blackwell-lejepa-fused-pair.csv.gz --report
 ```
@@ -210,6 +211,12 @@ Use `--method peer` or `--method staged` to require one transport.
 Pass `--binaries` followed by multiple builds of the same benchmark to
 rotate their order within each shape. The older H200 NVL archive below
 uses a separate table format.
+
+`--model lejepa-crops` uses the same binary and grids as `lejepa`.
+All views of an image go to the same shard. With eight views each
+loss message grows by a factor of four while the parameters and
+gradient volume stay fixed. The reader checks the message size against
+the [two exchange formulas](lejepa.md#two-gpu-training) for both models.
 
 Use `--batch-sweep` to increase the work between gradient exchanges.
 The image run tests widths 128, 384 and 768 at batches 8, 16, 32, 64

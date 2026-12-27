@@ -22,7 +22,7 @@ def cases(model, batch_sweep=False):
         # Width, patch count, global batch. Keep the uneven split.
         return [(w, s * s, 8) for w in (128, 384, 768)
                 for s in ((8, 14, 24, 32, 48) if w == 128 else (8, 14, 24))] + [(128, 196, 5)]
-    if model == "lejepa":
+    if model in ("lejepa", "lejepa-crops"):
         if batch_sweep:
             sizes = [(n, k) for n in (512, 1024, 2048, 4096) for k in (64, 1024)]
         else:
@@ -37,6 +37,8 @@ def run(model, method, binaries, reps, batch_sweep=False):
         for i, (x, y, z) in enumerate(shapes[::1 if trial % 2 else -1]):
             args = [math.isqrt(y), z, reps, x] if model == "jepa" else [x, y, z, reps]
             title = [y, z, reps, x] if model == "jepa" else args
+            if model == "lejepa-crops":
+                args = [*args, "crops"]
             start = (i + trial - 1) % len(binaries)
             for binary in binaries[start:] + binaries[:start]:
                 print("Timing", trial, binary.name, method, *args, file=sys.stderr, flush=True)
@@ -116,8 +118,16 @@ def report(rows, batch_sweep=False):
         actual = "peer" if peer else "staged"
         if (peer not in (0, 1) or method not in ("auto", actual) or min(exchanges, volume, scratch) <= 0
                 or min(staged, host) < 0 or (staged == 0) != bool(peer)
-                or (model == "lejepa" and (loss <= 0 or (host == 0) != bool(peer)))):
+                or (model != "jepa" and (loss <= 0 or (host == 0) != bool(peer)))):
             raise ValueError(f"unexpected transfer path for {key}")
+        if model != "jepa":
+            message, batch, directions = shape
+            # Features cover both shards together. Each device sends a
+            # real and imaginary mean at all 17 knots in the other mode.
+            views = 8 if model == "lejepa-crops" else 2
+            values = batch * 128 if message == "features" else 2 * 2 * directions * 17
+            if loss != 4 * views * values:
+                raise ValueError(f"wrong loss message volume for {key}")
         stats = []
         for variant in (0, 1):
             samples = sorted(t for (_, v, _), t in times[key].items() if v == variant)
@@ -130,7 +140,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--report", action="store_true")
-    parser.add_argument("--model", choices=("jepa", "lejepa"), default="jepa")
+    parser.add_argument("--model", choices=("jepa", "lejepa", "lejepa-crops"), default="jepa")
     parser.add_argument("--batch-sweep", action="store_true",
                         help="run or report increasing global batch sizes at fixed gradient volume")
     parser.add_argument("--method", choices=("auto", "peer", "staged"), default="auto")
@@ -141,7 +151,7 @@ if __name__ == "__main__":
         with gzip.open(args.archive, "rt") as file:
             report(csv.reader(file), args.batch_sweep)
     else:
-        paths = args.binaries or [Path(f"build/{args.model}-pair")]
+        paths = args.binaries or [Path(f"build/{args.model.removesuffix('-crops')}-pair")]
         if args.archive.exists() or not args.archive.name.endswith(".csv.gz"):
             parser.error("choose a new .csv.gz archive")
         if len(set(p.name for p in paths)) != len(paths) or (args.reps is not None and args.reps <= 0):

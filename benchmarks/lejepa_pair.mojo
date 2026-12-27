@@ -10,7 +10,7 @@ from data_parallel import blocks, report
 from gradient_pair import GradientPair
 from jepa import PatchGrid, patchify
 from jepa_pair import compare
-from lejepa import LeJEPA
+from lejepa import LeJEPA, local_crops
 from sketch_pair import SketchShard, exchange, resample
 from ramp_common import F32, I32
 
@@ -28,10 +28,12 @@ def main() raises:
     var batch = Int(args[3]) if len(args) > 3 else 32
     var sketches = Int(args[4]) if len(args) > 4 else 256
     var reps = Int(args[5]) if len(args) > 5 else 8
-    if len(args) > 6 or policy not in ["moments", "features"] or batch < 2 or sketches < 1 or reps < 0:
+    var multi = len(args) == 7 and args[6] == "crops"
+    if ((len(args) > 6 and not multi) or policy not in ["moments", "features"]
+        or batch < 2 or sketches < 1 or reps < 0):
         raise Error(
             "usage: lejepa-pair [auto|peer|staged] [moments|features] "
-            "[global batch >= 2] [directions] [reps, 0 to verify]"
+            "[global batch >= 2] [directions] [reps, 0 to verify] [crops]"
         )
     var a = Device.gpu(0, cache_bytes=256 << 20)
     var b = Device.gpu(1, cache_bytes=256 << 20)
@@ -46,11 +48,17 @@ def main() raises:
     var student_a = network(a, sketches, rng.state)
     var student_b = network(b, sketches, rng.state)
     var whole = LeJEPA(PatchGrid(1, 4, 4), 48, 128, 128, sketches, a, rng)
+    var crops = local_crops(images, 4) if multi else views.copy()
+    var ca = crops.narrow(1, 0, n) if multi else xa.copy()
+    var cb = crops.narrow(1, n, batch - n).to(b) if multi else xb.copy()
+    var pa = PatchGrid(1, 2, 2).positions(128, a) if multi else whole.encoder.position.copy()
+    var pb = pa.to(b) if multi else student_b.encoder.position.copy()
     var split_rng = RNG()
     split_rng.state = rng.state
     var moments = policy == "moments"
-    var left = SketchShard(student_a.regularizer, n, batch - n, first=True, moments=moments)
-    var right = SketchShard(student_b.regularizer, batch - n, n, first=False, moments=moments)
+    var count = 8 if multi else 2
+    var left = SketchShard(student_a.regularizer, n, batch - n, first=True, moments=moments, views=count, global_views=2)
+    var right = SketchShard(student_b.regularizer, batch - n, n, first=False, moments=moments, views=count, global_views=2)
     var link = DeviceLink[.float32](a.gpu_context(), b.gpu_context(), method=LinkMethod.parse(method))
     var opt = AdamW(whole.parameters(), lr=1e-4)
     var first = AdamW(student_a.parameters(), lr=1e-4)
@@ -60,15 +68,15 @@ def main() raises:
     var result = ArcPointer(List[F32]())
 
     def full() raises {imm}:
-        var terms = whole(views)
+        var terms = whole.loss(whole.project_crops(views, crops, pa), 2) if multi else whole(views)
         result[].append(terms.detach())
         terms.backward(weights)
 
     def send_a() raises {imm}:
-        left.prepare(student_a.project(xa))
+        left.prepare(student_a.project_crops(xa, ca, pa) if multi else student_a.project(xa))
 
     def send_b() raises {imm}:
-        right.prepare(student_b.project(xb))
+        right.prepare(student_b.project_crops(xb, cb, pb) if multi else student_b.project(xb))
 
     def finish_a() raises {imm}:
         left.backward()
@@ -98,7 +106,8 @@ def main() raises:
             all_graph.replay()
             opt.step()
 
-    var title = String(t"lejepa,{method},{policy},{batch},{sketches},{reps}")
+    var model = "lejepa-crops" if multi else "lejepa"
+    var title = String(t"{model},{method},{policy},{batch},{sketches},{reps}")
     for update in range(1, 3):
         step(0)
         step(1)
