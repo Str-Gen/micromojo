@@ -305,6 +305,39 @@ Use that diagnostic on CPU or CUDA. In MAX 26.7 on this Mac, enabling
 allocator logging for Metal failed during teardown even for an isolated
 four-byte buffer. Keep logging off for ordinary runs.
 
+### CUDA graph timings in the GPULab image
+
+The PyTorch 2.8 CUDA 12.6 image already has CUPTI. For a kernel trace
+without installing Nsight Systems, compile the optional
+[activity collector](cupti.c) on that worker. It uses CUDA 12.6's
+`CUpti_ActivityKernel9` layout and reports dropped records as an error.
+The [CUDA profiler entry point](https://forums.developer.nvidia.com/t/cupti-profiler-api-on-large-program/167859)
+applies only to the benchmark command below. Use a fresh output path.
+
+```sh
+nv=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/nvidia
+cc -O2 -shared -fPIC -I "$nv/cuda_runtime/include" -I "$nv/cuda_cupti/include" \
+    -I "$nv/../triton/backends/nvidia/include" benchmarks/cupti.c \
+    -L "$nv/cuda_cupti/lib" -Wl,-rpath,"$nv/cuda_cupti/lib" -l:libcupti.so.12 -o build/cupti.so
+MICROMOJO_KERNEL_TRACE=build/encoder.tsv CUDA_INJECTION64_PATH="$PWD/build/cupti.so" \
+    build/jepa-steps replay 2 14 4 selected --width 768
+python -S benchmarks/graph_trace.py build/encoder.tsv --replays 18
+python -S benchmarks/graph_trace.py build/encoder.tsv --replays 18 --nodes
+```
+
+The [report](graph_trace.py) requires a stable sequence of kernels on a
+single stream per graph. For this command, the graphs in launch order
+are encoder, prediction and training. Each runs four warmups and seven
+windows of two replays. The span covers the first kernel start through
+the last kernel end. The other duration columns sum kernel times per
+replay, then take medians. GEMM includes kernels with the `_gemm` and
+`_mma` module prefixes. Tiled attention excludes the fallback row
+kernels, which share a generic device-launch name. The optimizer and
+teacher updates are outside these graphs. Use separate, unprofiled
+windows for complete step times.
+
+### Launch traces and hardware counters
+
 For a launch trace use `nsys profile --trace=cuda -o build/chain build/fusion gpu fused 33554432 once`.
 To count DRAM bytes in backward, repeat with `eager`. Skip two fills and
 12 forward launches in eager, or two fills and one forward in fused. Check
