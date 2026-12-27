@@ -502,9 +502,11 @@ def gpu_gemm[ta: Bool, tb: Bool](
         # Split the last partial wave. Larger blocks use more registers per SM.
         comptime span = max(size, _threads[size, vec, ta, wide] // 2)
         var slots = sms if size == 128 and not wide else (256 // span) * sms
-        var local = size == 16 or size == 64 or (
-            size == _TILE and (vec or (k <= 256 and default_accelerator()._is_sm_8x_or_newer()))
-        )
+        # On SM120 the regular tile can keep a ragged reduction local
+        # once at least half the SMs have their own output block.
+        var short = k <= 256 and default_accelerator()._is_sm_8x_or_newer()
+        var regular = vec or short or (sm120 and k <= 1024 and 2 * blocks > sms)
+        var local = size == 16 or size == 64 or (size == _TILE and regular)
         var splits = 1 if local else _tail_splits(blocks, slots, k, 3 * span // 2)
         comptime step = _depth[size, vec]
         var k_chunk = max(step, ceildiv(ceildiv(k, splits), step) * step)
@@ -564,7 +566,8 @@ def gpu_gemm[ta: Bool, tb: Bool](
         var full = m % _height[64] == n % 64 == k % _depth[64, True] == 0
         var short = k <= 256 or (k <= 512 and (not tb or panels > 4 * sms))
         var filled = panels <= 2 * sms or (not tb and 7 * sms <= 2 * panels <= 8 * sms)
-        if full and 7 * sms <= 4 * panels <= 24 * sms and 32 <= k <= 1024 and (short or filled):
+        comptime minimum = 6 if sm120 else 7
+        if full and minimum * sms <= 4 * panels <= 24 * sms and 32 <= k <= 1024 and (short or filled):
             return launch[True, 64]()
         if k and (tiles > 4 * sms or (k > 1024 and tiles > sms)):
             if k % _depth[128, True] == m % (4 if ta else 128) == n % (128 if tb else 4) == 0:
@@ -594,7 +597,7 @@ def gpu_gemm[ta: Bool, tb: Bool](
                 return launch[True, _TILE]()
         # A partial wave of ragged products can expose four times as
         # many blocks without a separate split-K reduction.
-        if tiles <= sms and 32 <= k <= 512:
+        if tiles <= (sms // 2 if sm120 else sms) and 32 <= k <= (1024 if sm120 else 512):
             return launch[False, 16]()
     return launch[False, _TILE]()
 

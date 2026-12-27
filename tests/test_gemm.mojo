@@ -106,6 +106,12 @@ def run(device: Device) raises:
     assert_equal(tail.values(), [Float32(i % 76) + 36 for i in range(2 * 69 * 76)])
     # Two local slices on a partial tile, alone and within a longer split.
     check[True, False](device, 513, 257, 127, 1, -0.5)
+    if device.is_gpu:
+        # Both sides of the SM120 handoff between 16 and 32 rows,
+        # and a complete wave of rectangular panels with a nonunit alpha.
+        check[False, False](device, 127, 257, 513, 1, 0.25)
+        check[False, True](device, 127, 513, 257, 1, -0.5)
+        check[False, False](device, 1024, 256, 128, 1, -0.25, 0.75)
     check[True, True](device, 53, 117, 401, 2, 0.25)
     check[True, False](device, 67, 65, 3, 1, 0)
     check[True, False](device, 129, 35, 177, 1, 0)
