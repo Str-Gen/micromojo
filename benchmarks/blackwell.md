@@ -418,6 +418,119 @@ CUDA_VISIBLE_DEVICES=1 taskset -c 17,37 python3 -S benchmarks/short_attention.py
     build/single.csv.gz --sms 82 --binaries build/shortbase build/boundary
 ```
 
+## Local crops and long weight gradients
+
+The multi-crop encoder runs at two resolutions. Six local crops of
+four patches and two global views of 16 patches at batch 512 create
+3,072 and 1,024 independent sequences. Their weight gradients reduce
+12,288 and 16,384 activation rows respectively.
+
+These FP32 measurements used GPU 0 on GPULab 104B, an RTX PRO 4500
+Blackwell with 82 SMs, driver 615.71.09 and a Xeon w5-3535X. The runner
+used CPUs 10 and 30. Each build ran three times in alternating order,
+with seven synchronized windows per process after warmup. Ratios divide
+the control latency by the candidate latency for each shape and take
+the geometric mean. The timings here isolate operators.
+
+### Attention within one crop
+
+At `563cb51` one warp handles all four rows of an unmasked head of
+width 32 or 64. Width 32 also fits eight rows. Group r holds the
+query, key and value at position r. In round i it visits key r XOR i.
+The same exchange sends the softmax derivative back to the owner of the
+key. That owner accumulates dK and dV while the query owner accumulates
+dQ. The reverse pass recomputes probabilities in registers and saves
+neither scores nor row statistics. Longer short sequences can share a
+16-key panel across queries once there are enough independent rows.
+Grouped heads, causal masks and partial cache prefixes keep their
+existing schedules.
+
+[Raw replay windows and checksums](results/blackwell-attention-crops.csv.gz)
+compare `sstock` at `fbede19` with `sws2` at `563cb51`. Each window
+averages 16 calls. The full grid includes unequal lengths and partial
+tiles from 3 to 32 tokens at nine batch sizes. The last column times
+the forward pass and all three input gradients together.
+
+| Head width | Tokens | Cases | Forward | Forward + VJP |
+|---:|---:|---:|---:|---:|
+| 32 | 4 | 9 | 3.03× | 3.82× |
+| 32 | 8 | 9 | 2.46× | 2.50× |
+| 32 | 16 | 9 | 2.50× | 2.37× |
+| 64 | 4 | 9 | 2.15× | 2.40× |
+| 64 | 8 | 9 | 1.25× | 1.22× |
+| 64 | 16 | 9 | 1.62× | 1.70× |
+| Both | All | 234 | 1.476× | 1.527× |
+
+Forward won 205 of 234 medians and the paired pass won 208. The p95
+ratios were 1.469× and 1.523×. The lowest median ratios were 0.985×
+and 0.957×. The sweep checks mean squares for each output and each
+input gradient. [Dense tests](../tests/test_attention.mojo) compare
+elements, including partial gradients and repeated backward calls.
+
+Two control runs on the 448 longer shapes and 330 shapes near the SM
+cutoffs gave geometric means between 0.9976× and 1.0017×. Some individual
+latencies varied much more. At 72 queries, 72 keys, 16 heads of width
+32 and batch one, the forward medians were 4.25 and 6.20 µs in the
+first run. Reversing the initial order gave 4.25 µs for both. One
+forward case in the longer grid and one VJP case in each grid fell
+below 0.95× in both runs. These lengths use the same dispatch as before.
+To repeat the controls, replace `--crops` below with `--sms 82` or
+`--boundary --sms 82` and choose a new archive each time.
+
+### Weight gradients across crops
+
+At `7c5a3f7` the transposed-left FP32 product can reuse both inputs
+across a 64² or 128² output tile and split the sample axis to fill the
+device. One block per SM sets the split budget. The last K slice and
+partial output panels keep four-wide transfers with bounds checks.
+The dispatch counts K elements per SM across the original 32² tiles.
+It requires at least 640 for a 64² tile or 4,608 for a 128² tile, and
+at least 75% or 87.5% useful output area respectively.
+
+Each window covers 28 products, including any scratch allocation,
+partial writes and merge. `vrbctrl` uses the product implementation
+before `7c5a3f7`. `vrtna` includes the new split policy. The inputs
+are dyadic fractions whose partial sums fit exactly in FP32. Every
+trial checked all 274,384,128 outputs per build against cuBLAS.
+
+| Grid and raw data | Shapes | Median | p95 | Wins | Shapes switching kernels | Median on those shapes |
+|---|---:|---:|---:|---:|---:|---:|
+| [Up to 131,072 samples](results/blackwell-reduction-long.csv.gz) | 336 | 1.369× | 1.368× | 294 | 253 | 1.518× |
+| [Shorter reductions](results/blackwell-reduction.csv.gz) | 288 | 1.030× | 1.030× | 131 | 38 | 1.257× |
+| [Output edges](results/blackwell-reduction-edges.csv.gz) | 288 | 1.039× | 1.038× | 166 | 42 | 1.298× |
+
+All 333 products switching kernels were faster. The other 579 include
+the slowest relative median, 0.975× at 128 × 256 × 1,536. The
+[GEMM tests](../tests/test_gemm.mojo) also check batched partial
+panels, scaling and bias. Both the attention and GEMM tests passed
+Compute Sanitizer memcheck with full leak checking, initcheck and
+synccheck with the MAX pool disabled as in [sanitize.sh](sanitize.sh).
+
+Use the harnesses at `7c5a3f7` with the locked toolchain. The control
+package at `fbede19` has the same GEMM as `563cb51`.
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+for rev in fbede19 563cb51 7c5a3f7; do
+    mkdir -p build/"$rev"
+    git archive "$rev" micromojo | tar -xf - -C build/"$rev"
+done
+for pair in fbede19/sstock 563cb51/sws2; do
+    pixi run --locked mojo build -O3 -I build/"${pair%/*}" -I examples -I benchmarks \
+        benchmarks/attention.mojo -o build/"${pair#*/}"
+done
+taskset -c 10,30 python3 -S benchmarks/short_attention.py build/crops.csv.gz \
+    --crops --binaries build/sstock build/sws2
+for pair in fbede19/vrbctrl 7c5a3f7/vrtna; do
+    pixi run --locked mojo build -O3 -I build/"${pair%/*}" -I examples -I benchmarks \
+        benchmarks/rectangles.mojo -o build/"${pair#*/}"
+done
+for grid in reduction-long reductions reduction-edges; do
+    taskset -c 10,30 python3 -S benchmarks/run_rectangles.py build/"$grid".csv.gz \
+        --"$grid" --binaries build/vrbctrl build/vrtna
+done
+```
+
 ## Repeat checks after the image optimizations
 
 [Five workloads](results/blackwell-classic-repeat.csv.gz) · [Square products](results/blackwell-products-repeat.csv.gz)
