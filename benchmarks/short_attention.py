@@ -26,25 +26,35 @@ def boundary_shapes(sms):
     return shapes
 
 
-def sweep(path, binaries, boundary, sms=None):
+def crop_shapes():
+    pairs = [(n, n) for n in (3, 4, 5, 8, 9, 12, 15, 16, 17)]
+    pairs.extend([(4, 16), (8, 16), (12, 16), (16, 32)])
+    return {(b, q, k, 128 // d, d) for d in (32, 64) for q, k in pairs
+            for b in (2, 16, 64, 192, 256, 768, 1024, 3072, 4096)}
+
+
+def sweep(path, binaries, boundary, sms=None, crops=False):
+    if crops:
+        cases = [(None, ["crops"])]
+    elif boundary:
+        cases = [(1, ["boundary", str(sms or 82)])]
+    else:
+        cases = [(batch, ["short", "32", str(batch)]) for batch in (1, 4)]
     with gzip.open(path, "xt") as file:
         writer = csv.writer(file, lineterminator="\n")
         writer.writerow(HEADER)
         for trial, order in enumerate((binaries, reversed(binaries), binaries), 1):
             for exe in order:
-                for batch in ((1,) if boundary else (1, 4)):
-                    print("Timing", trial, exe.name, batch, flush=True)
-                    args = ["boundary"] if boundary else ["short", "32", str(batch)]
-                    if boundary and sms is not None:
-                        args.append(str(sms))
+                for batch, args in cases:
+                    print("Timing", trial, exe.name, batch or "crops", flush=True)
                     out = subprocess.check_output([exe.resolve(), *args], text=True)
                     for row in csv.reader(out.splitlines()):
-                        if int(row[0]) != batch:
+                        if batch is not None and int(row[0]) != batch:
                             raise ValueError(f"wrong batch from {exe}")
                         writer.writerow([trial, exe.name, *row])
 
 
-def report(path, sms=None, boundary=False, control=None):
+def report(path, sms=None, boundary=False, control=None, crops=False):
     runs = defaultdict(lambda: defaultdict(dict))
     with gzip.open(path, "rt") as file:
         reader = csv.reader(file)
@@ -68,7 +78,12 @@ def report(path, sms=None, boundary=False, control=None):
     shapes = {shape for shape, _ in runs[control]}
     expected = {(shape, mode) for shape in shapes for mode in ("infer", "vjp")}
     count = 448
-    if boundary:
+    if crops:
+        grid = crop_shapes()
+        if shapes != grid:
+            raise ValueError(f"expected {len(grid)} crop shapes")
+        count = len(grid)
+    elif boundary:
         sms = sms or 82
         grid = boundary_shapes(sms)
         if shapes != grid:
@@ -94,7 +109,11 @@ def report(path, sms=None, boundary=False, control=None):
                 raise ValueError(f"checksum mismatch for {shape} {mode} {signal}")
         groups = ["all"]
         b, q, k, h, d = shape
-        if boundary:
+        if crops:
+            groups.append(f"d{d}")
+            if q == k and q in (4, 8, 16):
+                groups.append(f"d{d}-t{q}")
+        elif boundary:
             groups.append(f"d{d}")
             if d == 32:
                 blocks = b * h * ((q + 15) // 16)
@@ -122,7 +141,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--sms", type=int, help="group by equivalent 64-channel query rows per SM")
-    parser.add_argument("--boundary", action="store_true", help="sweep grids close to the cutoff (default 82 SMs)")
+    grid = parser.add_mutually_exclusive_group()
+    grid.add_argument("--boundary", action="store_true", help="sweep grids close to the cutoff (default 82 SMs)")
+    grid.add_argument("--crops", action="store_true", help="vary batch size on short crop sequences and nearby lengths")
     parser.add_argument("--control", help="compare against this build (default is the first in the archive)")
     parser.add_argument("--binaries", type=Path, nargs="+", help="measure these builds before reporting")
     args = parser.parse_args()
@@ -133,5 +154,5 @@ if __name__ == "__main__":
     if args.binaries:
         if len(args.binaries) < 2 or len(set(p.name for p in args.binaries)) != len(args.binaries):
             parser.error("use at least two binaries with distinct names")
-        sweep(args.archive, args.binaries, args.boundary, args.sms)
-    report(args.archive, args.sms, args.boundary, args.control)
+        sweep(args.archive, args.binaries, args.boundary, args.sms, args.crops)
+    report(args.archive, args.sms, args.boundary, args.control, args.crops)

@@ -94,6 +94,22 @@ def replay(
 def main() raises:
     var args = argv()
     var methods = ["dense", "online", "causal", "window"]
+    if len(args) > 1 and args[1] == "crops":
+        var reps = Int(args[2]) if len(args) > 2 else 16
+        if len(args) > 3 or reps < 1:
+            raise Error("usage: attention crops [positive reps]")
+        var device = Device.gpu(cache_bytes=512 << 20)
+        # Two global views of 16 patches and six local views of four
+        # patches. Also cover uneven tiles and selected-query attention.
+        for width in [32, 64]:
+            for batch in [2, 16, 64, 192, 256, 768, 1024, 3072, 4096]:
+                for t, s in [
+                    (3, 3), (4, 4), (5, 5), (8, 8), (9, 9), (12, 12), (15, 15), (16, 16), (17, 17),
+                    (4, 16), (8, 16), (12, 16), (16, 32),
+                ]:
+                    for train in [False, True]:
+                        replay(device, t, width, 0, 0, train, reps, batch=batch, heads=128 // width, keys=s)
+        return
     if len(args) > 1 and args[1] == "boundary":
         var sms = Int(args[2]) if len(args) > 2 else 82
         if len(args) > 3 or sms <= 0 or sms > Int.max // 16:
