@@ -51,15 +51,26 @@ struct SIGReg(Copyable):
         var s = self.directions.shape()
         self.directions.assign(_directions(s[0], s[1], self.directions.device(), rng))
 
-    def __call__(self, z: F32) raises -> F32:
+    def moments(self, z: F32) raises -> Tuple[F32, F32]:
+        """Real and imaginary means across samples, before squaring."""
         var s = z.shape()
         if len(s) != 3 or min(s[0], s[1]) < 1 or s[2] != self.directions.shape()[0]:
             raise Error("expected nonempty [views, batch, features] matching the sketch")
         var scores = (z @ self.directions).reshape([s[0], s[1], -1, 1])
         var angle = scores * self.frequency
-        var real = fused[_cosine](angle).mean(1) - self.gaussian
-        var imag = fused[_sine](angle).mean(1)
-        return ((real.square() + imag.square()) @ self.weights).mean() * Float64(s[1])
+        return fused[_cosine](angle).mean(1), fused[_sine](angle).mean(1)
+
+    def penalty(self, real: F32, imag: F32, batch: Int) raises -> F32:
+        var error = (real - self.gaussian).square() + imag.square()
+        return (error @ self.weights).mean() * Float64(batch)
+
+    def __call__(self, z: F32) raises -> F32:
+        var real, imag = self.moments(z)
+        return self.penalty(real, imag, z.shape()[1])
+
+
+def consistency(z: F32) raises -> F32:
+    return (z - z.mean(0, keepdim=True)).square().mean()
 
 
 struct LeJEPA(Model):
@@ -88,8 +99,7 @@ struct LeJEPA(Model):
 
     def __call__(self, views: F32) raises -> F32:
         var z = self.project(views)
-        var consistency = (z - z.mean(0, keepdim=True)).square().mean()
-        return F32.stack([consistency^, self.regularizer(z)])
+        return F32.stack([consistency(z), self.regularizer(z)])
 
     def parameters(self) -> List[F32]:
         return self.encoder.parameters() + self.up.parameters() + self.down.parameters()
