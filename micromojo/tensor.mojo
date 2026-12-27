@@ -6,10 +6,10 @@ contiguous. Movement operations copy through strided or indexed offsets.
 
 from std.atomic import Atomic, Ordering
 from std.collections import Set
-from std.math import ceildiv, exp, expm1, log, log1p, sqrt, tanh
+from std.math import ceildiv, copysign, exp, expm1, log, log1p, sqrt, tanh
 from std.memory import ArcPointer, unsafe_memcpy
 from std.sys import simd_width_of, size_of
-from std.sys.info import is_gpu
+from std.sys.info import is_gpu, is_nvidia_gpu
 from max.gpu.host.info import default_accelerator
 from .device import gpu_target_available
 from max.gpu.host import DeviceBuffer
@@ -42,6 +42,18 @@ comptime VJP[dt: DType] = def(
 
 
 @inline(.always)
+def _tanh[dt: DType, w: Int](x: SIMD[dt, w]) -> SIMD[dt, w] where dt.is_floating_point():
+    # Mojo 1.3 targets PTX 6.3 on Turing, but tanh.approx requires PTX 7.0.
+    # The nonpositive argument avoids overflow and expm1 retains small inputs.
+    comptime if is_nvidia_gpu() and not default_accelerator()._is_sm_8x_or_newer() and dt != .float64:
+        var a = x.cast[.float32]()
+        var e = expm1(-2 * abs(a))
+        return copysign(-e / (e + 2), a).cast[dt]()
+    else:
+        return tanh(x)
+
+
+@inline(.always)
 def _apply_unary[op: Int, dt: DType, w: Int](
     a: SIMD[dt, w], s: Scalar[dt], t: Scalar[dt]
 ) -> SIMD[dt, w]:
@@ -62,7 +74,7 @@ def _apply_unary[op: Int, dt: DType, w: Int](
         elif op == SOFTPLUS:
             return max(a, SIMD[dt, w](0)) + log1p(exp(-abs(a)))
         elif op == TANH:
-            return tanh(a)
+            return _tanh(a)
         else:
             comptime assert op == SQRT
             return sqrt(a)

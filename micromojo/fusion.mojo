@@ -1,8 +1,8 @@
 """Fuse one- and two-input expressions with their partial derivatives at compile time."""
 
-from std.math import ceildiv, exp, log1p, tanh
+from std.math import ceildiv, exp, log1p
 from layout import Coord
-from .tensor import CUSTOM, MUL, SUM, Tensor, _bias, _row_fold
+from .tensor import CUSTOM, MUL, SUM, Tensor, _bias, _row_fold, _tanh
 
 
 @fieldwise_init
@@ -44,7 +44,7 @@ struct Dual[dt: DType, w: Int](TrivialRegisterPassable):
 
     def tanh(self) -> Self:
         comptime assert Self.dt.is_floating_point()
-        var y = tanh(self.value)
+        var y = _tanh(self.value)
         return Self(y, self.slope * (1 - y * y))
 
     def sigmoid(self) -> Self:
