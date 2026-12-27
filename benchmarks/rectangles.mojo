@@ -15,7 +15,9 @@ def measure[ta: Bool, tb: Bool, mixed: Bool = False](d: Device, m: Int, n: Int, 
     # Both dyadic inputs are exact in BF16 and every partial sum fits
     # in FP32. The FP32 cuBLAS result is an exact oracle for both paths.
     var x = F([Float32(i * 3 % 31 - 15) / 32 for i in range(m * k)], [m, k], d)
-    var y = F([Float32(i * 7 % 37 - 18) / 32 for i in range(n * k)], [k, n], d)
+    # Even at K=131072, 15 * 8 * K is below 2^24.
+    var radius = 8 if k > 32768 else 18
+    var y = F([Float32(i * 7 % (2 * radius + 1) - radius) / 32 for i in range(n * k)], [k, n], d)
     ref a = x.node[].buf[]
     ref b = y.node[].buf[]
     var c = d.alloc[.float32](m * n)
@@ -49,7 +51,7 @@ def main() raises:
     var group = String(args[2]) if len(args) > 2 else "partial"
     var mixed = group in ["bf16-partial", "bf16-aligned", "bf16-odd"]
     var patches = group in ["fp32-partial", "fp32-aligned", "fp32-odd"]
-    var reduction = group in ["reduction", "reduction-edges"]
+    var reduction = group in ["reduction", "reduction-edges", "reduction-long"]
     var general = group in ["partial", "aligned", "narrow", "ragged"]
     if len(args) > 3 or reps < 1 or not (mixed or patches or reduction or general):
         raise Error("expected positive reps and a group from run_rectangles.py")
@@ -77,6 +79,17 @@ def main() raises:
             axes = [
                 (128, 128), (192, 256), (192, 320), (192, 384), (288, 224), (384, 160),
                 (456, 248), (388, 644), (592, 704), (1280, 1152), (1536, 1536), (384, 48),
+            ]
+        elif group == "reduction-long":
+            # Activation rows from local and global crops, plus nearby
+            # incomplete K slices and grids on either side of one wave.
+            rows = [
+                896, 1024, 1025, 1176, 1536, 1960, 2048, 2049, 3072, 3456, 4096, 4237,
+                6144, 8127, 8192, 9216, 12288, 16384, 19456, 32768, 49159, 65536, 98304, 131072,
+            ]
+            axes = [
+                (64, 64), (128, 128), (128, 256), (256, 128), (256, 256), (128, 384), (384, 128),
+                (128, 192), (192, 320), (64, 512), (192, 384), (128, 640), (256, 384), (192, 252),
             ]
     elif mixed or patches:
         rows = [196, 392, 588, 784, 1176, 1568, 2352, 3136]
