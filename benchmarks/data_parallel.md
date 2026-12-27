@@ -129,6 +129,33 @@ For a loss that depends on the entire batch, see the
 [LeJEPA example](lejepa.md#two-gpu-training). It combines statistics
 before differentiating and uses the same gradient exchange afterwards.
 
+On GPULab cluster 5, two RTX 4090s passed the gradient, image and
+LeJEPA tests at `e6e978a`. Automatic transport used pinned host staging.
+The image test included the six-strip redraw. The LeJEPA test compared
+feature and moment exchange on a split of two samples and three samples.
+Compute Sanitizer 2025.3.1.0 reported zero errors for all nine runs
+below. All three full leak checks reported zero bytes with the
+[MAX pool disabled](reproduce.md).
+
+```bash
+pixi run --locked test-gradient-pair -- 1 auto
+pixi run --locked test-jepa-pair -- auto
+pixi run --locked test-lejepa-pair -- auto
+for target in gradient jepa lejepa
+do
+    args=(auto)
+    if [[ $target == gradient ]]; then args=(1 auto); fi
+    for tool in memcheck synccheck initcheck
+    do
+        flags=()
+        if [[ $tool == memcheck ]]; then flags=(--leak-check full); fi
+        MODULAR_DEVICE_CONTEXT_MEMORY_MANAGER_SIZE=0 compute-sanitizer \
+            --tool "$tool" --error-exitcode 21 "${flags[@]}" \
+            "build/test-$target-pair" "${args[@]}"
+    done
+done
+```
+
 For a larger [JEPA comparison](jepa_pair.mojo), use the same import roots
 and run the following commands on a pair of CUDA GPUs.
 
