@@ -300,3 +300,39 @@ for n in 32 128 512; do
     build/ljfusion 0 "" "$n"
 done
 ```
+
+### Scaling after fusion
+
+[Raw windows and checks](results/blackwell-lejepa-fused-pair.csv.gz)
+
+The previous two-GPU table used the unfused single-GPU control. Repeating
+the [same experiment](#two-rtx-pro-4500-blackwell-gpus) with `d9442e9`
+on **both** sides gives the following medians / p95 in µs. The
+single-GPU column and the speedup use the moments run's control
+on GPU 0. Feature exchange has a separate control in the archive.
+
+| Batch | Directions | One GPU | Two, features | Two, moments | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 5 | 11 | 138 / 138 | 228 / 229 | 227 / 229 | 0.61× |
+| 32 | 64 | 208 / 209 | 270 / 272 | 271 / 272 | 0.77× |
+| 32 | 256 | 208 / 208 | 271 / 280 | 268 / 270 | 0.78× |
+| 32 | 1,024 | 231 / 232 | 292 / 294 | 296 / 298 | 0.78× |
+| 128 | 64 | 446 / 447 | 404 / 405 | 404 / 406 | 1.10× |
+| 128 | 256 | 451 / 453 | 406 / 408 | 404 / 406 | 1.12× |
+| 128 | 1,024 | 484 / 485 | 436 / 438 | 435 / 437 | 1.11× |
+| 512 | 64 | 1,344 / 1,383 | 843 / 853 | 828 / 838 | 1.62× |
+| 512 | 256 | 1,353 / 1,411 | 853 / 863 | 832 / 846 | 1.63× |
+| 512 | 1,024 | 1,421 / 1,488 | 922 / 940 | 884 / 896 | 1.61× |
+
+At 512 images and 1,024 directions the two-device moments step
+dropped from 2,071 to 884 µs. The faster single-GPU control reduced
+the speedup from 2.15× to 1.61×. At 128 images the transport choices
+came within 2 µs of each other. At 32 images the single GPU still won
+at every sketch size.
+
+Across the 120 checked updates, both replicas again matched exactly.
+The largest differences from the full batch were `5.83e-11` in
+consistency, `3.06e-5` in the penalty and `6.49e-7` in gradients and
+optimizer state, rounded up. Both the three-view derivative test
+and a separate 16+17 split passed with automatic and explicit staged
+transfers.
