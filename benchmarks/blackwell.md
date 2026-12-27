@@ -148,10 +148,19 @@ as in [the sanitizer script](sanitize.sh).
 | [Mixed image prediction](jepa_steps.mojo) | `757a7a9` | `replay 1 14 2 selected --width 384` |
 
 Both attention and GEMM also passed `synccheck`. The full attention
-`racecheck` exceeded a 125-second limit. A narrower check of the first
-six tiled attention launches for the 509 × 239 case reported no hazards.
-Running all three partial-tile cases under instrumentation exceeded the
-remaining time on this worker.
+`racecheck` exceeded a 125-second limit. On a second reservation of the
+same host, an unfiltered `racecheck` ran all three new partial-tile
+cases to completion. It reported zero hazards, errors and warnings.
+To repeat that narrower run, import `compare` from
+[`test_attention`](../tests/test_attention.mojo) with `-I tests` and
+call it on a GPU with the three configurations below. Each call checks
+both forwards and two reverse passes against the dense oracle.
+
+| Queries | Keys | Head width | Query heads | KV heads | Causal |
+|---:|---:|---:|---:|---:|---|
+| 509 | 239 | 64 | 4 | 2 | No |
+| 1,021 | 287 | 64 | 4 | 2 | No |
+| 223 | 753 | 64 | 8 | 4 | No |
 
 ## Reproduce
 
