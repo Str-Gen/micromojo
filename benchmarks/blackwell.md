@@ -501,6 +501,20 @@ helper as above with noncausal attention and one KV head per query head.
 | 98 | 98 | 64 | 4 |
 | 98 | 196 | 64 | 4 |
 
+After the one-query change at `f2dd84f` the full CPU, GPU and
+CPU-only builds passed again with the same counts and maximum
+derivative errors. The complete attention tests passed `memcheck`
+(zero leaked bytes), `initcheck` and `synccheck`. A separate
+`racecheck` on all three new dense comparisons reported zero
+hazards, errors and warnings. These use batch two, width 32,
+one KV head per query head and no mask.
+
+| Queries | Keys | Heads |
+|---:|---:|---:|
+| 121 | 363 | 3 |
+| 112 | 1,024 | 3 |
+| 98 | 1,024 | 4 |
+
 ## Reproduce
 
 Use the [locked GPU environment](reproduce.md#gpulab-storage), the
