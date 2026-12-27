@@ -228,8 +228,9 @@ def test_invalid_state(device: Device) raises:
 
 
 def test_groups(device: Device) raises:
-    # Cross the group limit, skip empty segments and end on partial vectors.
-    var counts = [32, 0, 4096, 48, 16, 512, 16, 32, 16, 7, 31, 1, 0, 257]
+    # Two groups of eight then four on GPU. Cross empty segments and
+    # ragged boundaries in both the second group and the short tail.
+    var counts = [32, 0, 4096, 48, 16, 512, 16, 32, 16, 7, 31, 1, 0, 257, 3, 5, 9, 0, 256, 11]
     var params = [F32.full([n], 0.125, device, requires_grad=True) for n in counts]
     var opt = AdamW(params, lr=0.01, weight_decay=0.025)
     for step in range(2):

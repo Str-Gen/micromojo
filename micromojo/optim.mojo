@@ -315,7 +315,14 @@ struct LAMB(Movable, Optimizer):
         while i < len(self.params):
             ref p = self.params[i]
             if self.adam:
-                i = self._moments[8](i, p) if i + 1 < len(self.params) else self._moments[1](i, p)
+                # Short lists need fewer pointer arguments and segment checks.
+                var count = len(self.params) - i
+                if count > 4:
+                    i = self._moments[8](i, p)
+                elif count > 1:
+                    i = self._moments[4](i, p)
+                else:
+                    i = self._moments[1](i, p)
             else:
                 var up = F32.unsafe_empty(p.device(), p.shape())
                 i = self._moments[1](i, up)
