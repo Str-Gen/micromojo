@@ -65,6 +65,40 @@ captures forward and backward, then runs AdamW and the teacher update
 on the same stream for every replay. The CPU comparison uses eager PyTorch.
 Inference scores weight the encoder and masked prediction equally.
 
+### Xeon Platinum 8168
+
+[Raw windows](results/xeon-jepa.csv.gz) · [Snapshot checks](results/xeon-jepa.checks.csv)
+
+The CPU run at `48c5055` used three physical cores, batch one and eight
+iterations per window. Each cell gives the **median µs** for the first
+JEPA implementation, the updated one with selected queries and the fastest
+eager PyTorch reference, in that order. The last column also gives the
+updated training p95.
+
+| Patches | Encoder | Predict | Train | Train p95 |
+|---:|---:|---:|---:|---:|
+| 64 | 403 / 357 / 497 | 923 / 815 / 703 | 2,932 / 2,388 / 5,322 | 2,925 |
+| 196 | 737 / 738 / 726 | 1,670 / 1,589 / 1,100 | 4,346 / 4,242 / 6,905 | 4,379 |
+| 576 | 3,806 / 1,980 / 1,851 | 3,375 / 2,486 / 1,822 | 13,717 / 8,973 / 10,455 | 9,295 |
+| 1,024 | 9,047 / 5,464 / 4,325 | 7,603 / 4,464 / 3,319 | 37,852 / 18,628 / 16,950 | 19,299 |
+
+Training improved **1.41×** by geometric mean against the first version
+and **1.40×** against eager PyTorch. PyTorch trained faster at 1,024 patches.
+Inference improved 1.33× over the first version and reached 0.87× the
+PyTorch rate. Only one of eight inference medians won. At 64 patches,
+the relative median absolute deviations were 12–15% for inference and
+the full predictor ran faster at 621 µs. At 1,024 patches the selected
+training step took 18.63 ms versus 30.14 ms for full queries. All
+47,381,040 FP32 comparisons passed with maximum absolute error `1.85e-6`
+rounded up.
+
+The [CPU attention path](../micromojo/_attention.mojo) transposes groups
+of 16 tokens in temporary storage on wide SIMD hosts. The
+[allocation probe](results/xeon-live.csv) compares this change in isolation
+with direct loads. At batch four and 1,024 patches, selected training peak
+grew from 44,917,512 to 46,883,592 live tensor bytes. The two inference
+peaks were unchanged. The temporary scales linearly with the token count.
+
 ### Reproducing the image runs
 
 Use the locked environment for Mojo and a Python environment with NumPy
@@ -92,6 +126,16 @@ taskset -c 33,81 python benchmarks/run_jepa.py build/b4.csv.gz --before build/je
     --scratch /dev/shm --sides 8 14 24 32 48 --batch 4 --reps 32 --trials 3
 taskset -c 33,81 python benchmarks/run_jepa.py build/b1.csv.gz --before build/jepa-baseline \
     --scratch /dev/shm --sides 8 14 24 32 --batch 1 --reps 32 --trials 3
+```
+
+For the Xeon build, use one logical CPU per physical core. The job had
+logical CPUs 35–37 and their siblings 83–85.
+
+```sh
+export OMP_NUM_THREADS=3 MKL_NUM_THREADS=3 OPENBLAS_NUM_THREADS=3
+export MODULAR_ENABLE_AFFINITY=true MODULAR_THREAD_BUSY_WAIT_US=2000
+taskset -c 35-37 python benchmarks/run_jepa.py build/xeon.csv.gz --cpu --before build/jepa-baseline \
+    --scratch /dev/shm --sides 8 14 24 32 --batch 1 --reps 8 --trials 3
 ```
 
 Use `python3 benchmarks/run_jepa.py --report build/b4.csv.gz` for all
