@@ -1,4 +1,4 @@
-"""Count static SASS instructions in a Mojo benchmark's embedded CUDA objects."""
+"""Inspect embedded CUDA objects or assemble a cross-build's PTX without a GPU."""
 
 import argparse
 import csv
@@ -49,12 +49,35 @@ def inspect(binary, tool, match):
                 yield [name, *(len(re.findall(rf"\b{op}\b", section)) for op in OPCODES)]
 
 
+def check_ptx(binary, target):
+    """Assemble every LLVM PTX module in a driverless Mojo build."""
+    data = binary.read_bytes()
+    pattern = rb"(?m)^\.version [\d.]+\n\.target (sm_\w+)\n\.address_size 64\n[^\0]+(?=\0)"
+    modules = entries = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / "kernel.ptx"
+        for module in re.finditer(pattern, data):
+            if module[1].decode() != target:
+                raise ValueError(f"expected {target}, found {module[1].decode()}")
+            source.write_bytes(module[0])
+            subprocess.run(["ptxas", f"-arch={target}", source, "-o", source.with_suffix(".cubin")], check=True)
+            modules += 1
+            entries += module[0].count(b".entry ")
+    if not entries or entries != data.count(b".entry "):
+        raise ValueError(f"missing or incomplete PTX for {target}")
+    print(f"{target}: assembled {modules} PTX modules containing {entries} kernels")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--cuobjdump", default="cuobjdump")
     parser.add_argument("--match", default="micromojo", help="substring of the embedded function name")
+    parser.add_argument("--check-ptx", metavar="TARGET", help="assemble all embedded PTX for e.g. sm_75 and exit")
     args = parser.parse_args()
+    if args.check_ptx:
+        check_ptx(args.binary, args.check_ptx)
+        sys.exit()
     rows = list(inspect(args.binary, args.cuobjdump, args.match))
     if not rows:
         parser.error("no matching CUDA functions")
