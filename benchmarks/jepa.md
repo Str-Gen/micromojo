@@ -157,28 +157,39 @@ nsys export -t sqlite -o build/je-trace.sqlite build/je-trace.nsys-rep
 
 [Raw windows](results/xeon-jepa.csv.gz) · [Snapshot checks](results/xeon-jepa.checks.csv)
 
-The CPU run at `b6df2ed` used three physical cores, batch one and eight
-iterations per window. Each cell gives the **median µs** for the first
+The CPU runs at `b6df2ed` used three physical cores. Each window contains
+eight iterations at batch one or two iterations at batch four.
+Each cell gives the **median µs** for the first
 JEPA implementation, the updated one with selected queries and the fastest
 eager PyTorch reference, in that order. The last column also gives the
 updated training p95.
 
-| Patches | Encoder | Predict | Train | Train p95 |
-|---:|---:|---:|---:|---:|
-| 64 | 375 / 332 / 457 | 899 / 372 / 715 | 2,727 / 1,795 / 5,406 | 1,852 |
-| 196 | 750 / 709 / 714 | 1,650 / 759 / 1,097 | 4,378 / 3,489 / 6,891 | 3,691 |
-| 576 | 3,767 / 1,539 / 1,787 | 3,216 / 1,445 / 1,801 | 13,294 / 6,558 / 10,620 | 7,256 |
-| 1,024 | 9,682 / 4,385 / 4,402 | 7,836 / 2,852 / 3,289 | 38,551 / 13,985 / 17,339 | 14,325 |
+| Batch | Patches | Encoder | Predict | Train | Train p95 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 64 | 375 / 332 / 457 | 899 / 372 / 715 | 2,727 / 1,795 / 5,406 | 1,852 |
+| 1 | 196 | 750 / 709 / 714 | 1,650 / 759 / 1,097 | 4,378 / 3,489 / 6,891 | 3,691 |
+| 1 | 576 | 3,767 / 1,539 / 1,787 | 3,216 / 1,445 / 1,801 | 13,294 / 6,558 / 10,620 | 7,256 |
+| 1 | 1,024 | 9,682 / 4,385 / 4,402 | 7,836 / 2,852 / 3,289 | 38,551 / 13,985 / 17,339 | 14,325 |
+| 4 | 64 | 1,016 / 722 / 985 | 1,281 / 742 / 1,061 | 4,539 / 3,440 / 6,757 | 3,555 |
+| 4 | 196 | 3,364 / 2,242 / 1,933 | 2,638 / 1,973 / 1,925 | 11,589 / 9,562 / 10,391 | 10,034 |
+| 4 | 576 | 16,440 / 6,046 / 10,575 | 10,726 / 4,531 / 5,044 | 52,054 / 23,709 / 22,697 | 26,050 |
+| 4 | 1,024 | 38,690 / 17,319 / 23,293 | 27,174 / 9,873 / 11,168 | 147,164 / 58,642 / 44,896 | 65,245 |
 
-Training improved **1.81×** by geometric mean against the first version
+At batch one training improved **1.81×** by geometric mean against the first version
 and **1.86×** against eager PyTorch. Inference improved **1.95×** and
 **1.26×** respectively. All 12 medians were lower, though the encoder
 leads at 196 and 1,024 patches were smaller than 1%, within the observed
 variation. Relative median absolute deviation reached 5.63% on the
 64-patch encoder. At 1,024 patches the selected training step took
-13.98 ms versus 22.07 ms for full queries. All
-47,381,040 FP32 comparisons passed with maximum absolute error `1.85e-6`
-rounded up.
+13.98 ms versus 22.07 ms for full queries.
+
+At batch four training reached **1.72×** the initial rate and **1.12×**
+the PyTorch rate. Inference reached **1.93×** and **1.22×** respectively.
+PyTorch led both inference tasks at 196 patches and training at 576 and
+1,024 patches. The 1,024-patch training step dropped from 92.50 to
+58.64 ms with selected queries, still above PyTorch's 44.90 ms.
+Across both batches all 109,761,120 FP32 comparisons passed, with
+maximum absolute error `1.85e-6` rounded up.
 
 Masked prediction also spends time gathering the visible features and
 positions. At 1,024 patches, a separate timing of the three stages that
@@ -234,6 +245,8 @@ export OMP_NUM_THREADS=3 MKL_NUM_THREADS=3 OPENBLAS_NUM_THREADS=3
 export MODULAR_ENABLE_AFFINITY=true MODULAR_THREAD_BUSY_WAIT_US=2000
 taskset -c 35-37 python benchmarks/run_jepa.py build/xeon.csv.gz --cpu --before build/jepa-baseline \
     --scratch /dev/shm --sides 8 14 24 32 --batch 1 --reps 8 --trials 3
+taskset -c 35-37 python benchmarks/run_jepa.py build/xeon-b4.csv.gz --cpu --before build/jepa-baseline \
+    --scratch /dev/shm --sides 8 14 24 32 --batch 4 --reps 2 --trials 3
 ```
 
 Use `python3 benchmarks/run_jepa.py --report build/b4.csv.gz` for all
