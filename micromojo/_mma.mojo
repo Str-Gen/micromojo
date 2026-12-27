@@ -220,12 +220,16 @@ def _direct[ta: Bool, tb: Bool](
             c.unsafe_offset(index * n + s).unsafe_store[alignment=8](y)
 
 
-def _tile(m: Int, n: Int, batches: Int) -> Int:
+def _tile(m: Int, n: Int, batches: Int, *, allow_large: Bool = True) -> Int:
     """Compare the work per SM including the last, possibly incomplete wave."""
     comptime sms = DeviceContext[].default_device_info.sm_count
     var tiles = ceildiv(m, 64) * ceildiv(n, 64) * batches
     if 2 * tiles <= sms:
         return 32
+    # Keep both operands unpadded for the optional 128² kernel.
+    comptime if default_accelerator()._is_sm_120x():
+        if allow_large and m % 128 == n % 128 == 0:
+            return 64
     var wide = ceildiv(m, 96) * ceildiv(n, 96) * batches
     return 96 if 9 * ceildiv(wide, sms) <= 4 * ceildiv(tiles, sms) else 64
 
@@ -269,7 +273,9 @@ def _product(
             return
 
     def issue[side: Int, whole: Bool]() raises {imm}:
-        comptime chunk, stages = (32, 4) if side >= 96 else (_K, _STAGES)
+        # Two three-stage 128² blocks use 96 KiB of a 100 KiB SM.
+        comptime wide_stages = 3 if side == 128 and default_accelerator()._is_sm_120x() else 4
+        comptime chunk, stages = (32, wide_stages) if side >= 96 else (_K, _STAGES)
         ctx.enqueue_function[_mma[side, chunk, stages, whole]](
             pair[], extra[], stride, c, Int64(m), Int64(n), Int64(depth),
             grid_dim=(ceildiv(n, side), ceildiv(m, side), batches), block_dim=_THREADS,
@@ -290,6 +296,11 @@ def _product(
             var blocks = m // 128 * (n // 128) * batches
             if (depth >= 1024 and 2 * blocks >= 3 * info.sm_count) or (depth >= 512 and blocks >= 5 * info.sm_count):
                 return issue[128, True]()
+    elif default_accelerator()._is_sm_120x():
+        if depth >= 512 and m % 128 == n % 128 == 0:
+            var blocks = m // 128 * (n // 128) * batches
+            if 2 * blocks >= ctx.device().get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT):
+                return issue[128, True]()
     comptime for side in range(32, 97, 32):
         if tile == side:
             return launch[side]()
@@ -300,7 +311,8 @@ def bf16_gemm[ta: Bool, tb: Bool](
     m: Int, n: Int, k: Int, batches: Int, bias: Optional[_Packed] = None,
 ) raises -> Bool:
     """Return False if padding or the launch grid makes this schedule unsuitable."""
-    var tile, depth = _tile(m, n, batches), max((_STAGES - 1) * _K, align_up(k, _K))
+    var depth = max((_STAGES - 1) * _K, align_up(k, _K))
+    var tile = _tile(m, n, batches, allow_large=depth >= 512)
     var rows = (ceildiv(m, tile) + ceildiv(n, tile)) * tile
     if batches * depth * rows > max(1 << 20, 4 * batches * k * (m + n)):
         return False

@@ -288,7 +288,7 @@ def large_replay(d: Device) raises:
             assert_equal(actual.shape(), expected.shape())
             assert_equal((actual - expected).square().sum().item(), Float32(0))
 
-    comptime if default_accelerator()._is_sm_8x():
+    comptime if default_accelerator()._is_sm_8x() or default_accelerator()._is_sm_120x():
         # Two complete grids of 128² outputs with padding only along K.
         # Distinct batches expose incorrect offsets into either packed input.
         var left = operand(2 * 1280, 1031, 3).reshape([2, 1280, 1031])
@@ -301,5 +301,6 @@ def main() raises:
     check(Device())
     comptime if gpu_target_available():
         check(Device.gpu())
-        comptime if default_accelerator()._is_sm_9x() or default_accelerator()._is_sm_8x():
+        comptime gpu = default_accelerator()
+        comptime if gpu._is_sm_9x() or gpu._is_sm_8x() or gpu._is_sm_120x():
             large_replay(Device.gpu())
