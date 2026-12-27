@@ -13,6 +13,7 @@ CASES = {"partial": 360, "aligned": 297, "narrow": 203}
 MIXED = {"bf16-partial": 240, "bf16-aligned": 240, "bf16-odd": 120}
 PATCHES = {name.replace("bf16", "fp32"): count for name, count in MIXED.items()}
 REDUCTIONS = {"reduction": 288}
+EDGES = {"reduction-edges": 288}
 HEADER = ["trial", "build", "group", "m", "n", "k", "layout", "window", "us"]
 
 
@@ -42,7 +43,7 @@ def report(path):
             slot = int(trial), int(window)
             samples = timings[build][key]
             us = float(value)
-            if (layout not in ("NN", "NT", "TN") or (group in REDUCTIONS and layout != "TN")
+            if (layout not in ("NN", "NT", "TN") or (group.startswith("reduction") and layout != "TN")
                     or min(key[1:4]) < 1 or slot in samples
                     or not (1 <= slot[0] <= 3 and 1 <= slot[1] <= 7) or not math.isfinite(us) or us <= 0):
                 raise ValueError(f"invalid sample for {build} {key} {slot}")
@@ -52,7 +53,7 @@ def report(path):
     first, *rest = timings
     cases = timings[first].keys()
     counts = Counter(key[0] for key in cases)
-    if counts not in (CASES, MIXED, PATCHES, REDUCTIONS):
+    if counts not in (CASES, MIXED, PATCHES, REDUCTIONS, EDGES):
         raise ValueError("missing or unexpected shapes")
     summary = {}
     for build, rows in timings.items():
@@ -81,6 +82,8 @@ if __name__ == "__main__":
                       help="measure the same patch projections in FP32")
     grid.add_argument("--reductions", dest="groups", action="store_const", const=REDUCTIONS,
                       help="measure FP32 weight gradients with varying reduction lengths")
+    grid.add_argument("--reduction-edges", dest="groups", action="store_const", const=EDGES,
+                      help="measure FP32 weight gradients with small, large and partial output grids")
     args = parser.parse_args()
     if args.binaries:
         if len(args.binaries) < 2 or len({p.name for p in args.binaries}) != len(args.binaries):

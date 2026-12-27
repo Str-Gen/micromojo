@@ -49,9 +49,9 @@ def main() raises:
     var group = String(args[2]) if len(args) > 2 else "partial"
     var mixed = group in ["bf16-partial", "bf16-aligned", "bf16-odd"]
     var patches = group in ["fp32-partial", "fp32-aligned", "fp32-odd"]
-    var reduction = group == "reduction"
+    var reduction = group in ["reduction", "reduction-edges"]
     if len(args) > 3 or reps < 1 or (not mixed and not patches and not reduction and group not in ["partial", "aligned", "narrow"]):
-        raise Error("use positive reps and partial|aligned|narrow|reduction or (fp32|bf16)-(partial|aligned|odd)")
+        raise Error("use positive reps and partial|aligned|narrow|reduction|reduction-edges or (fp32|bf16)-(partial|aligned|odd)")
     var rows: List[Int] = [207, 253, 301, 345, 434, 492, 575, 721, 831, 1001, 1287, 1667, 1899, 2111, 2753]
     var axes: List[Tuple[Int, Int]] = [(256, 256), (320, 640), (640, 320)]
     if group == "aligned":
@@ -66,6 +66,11 @@ def main() raises:
             (256, 256), (256, 512), (320, 640), (384, 384), (384, 768), (768, 384),
             (768, 768), (1536, 768), (768, 1536), (1024, 1024), (644, 388), (704, 592),
         ]
+        if group == "reduction-edges":
+            axes = [
+                (128, 128), (192, 256), (192, 320), (192, 384), (288, 224), (384, 160),
+                (456, 248), (388, 644), (592, 704), (1280, 1152), (1536, 1536), (384, 48),
+            ]
     elif mixed or patches:
         rows = [196, 392, 588, 784, 1176, 1568, 2352, 3136]
         if group in ["bf16-aligned", "fp32-aligned"]:
