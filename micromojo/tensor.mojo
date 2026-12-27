@@ -660,8 +660,9 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         var po, pa, pb = res.unsafe_ptr(), ptr(a.buf), ptr(b.buf)
         var n, repeat = res.numel(), other.numel()
         var flat_a, flat_b = self.numel() == n, repeat == n
-        if flat_a and (flat_b or repeat == 1 or (other.ndim() == 1 and repeat > 0)):
-            # Contiguous operands or a single repeated bias vector.
+        if flat_a and (flat_b or repeat == 1 or shape[len(shape) - len(b.shape):] == b.shape[:]):
+            # A matching suffix repeats contiguously, including a whole
+            # position table broadcast over a batch.
             def dense[w: Int, al: Int = 1](c: Coord) {var}:
                 var i = Int(c[0])
                 var b = pb.unsafe_offset(i).unsafe_load[width=w]() if flat_b else _bias[w](pb, i, repeat)
@@ -829,6 +830,17 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
 
             return self.node[].device._chunks(n // run, run + 8, rows)
 
+        if self.node[].device.is_gpu and shape[MAX_RANK - 1] % 4 == 0 and strides[MAX_RANK - 1] == 1:
+            # One offset per four consecutive elements. Slices may start
+            # at unaligned addresses, even if the inner run is a multiple of four.
+            def vector[w: Int, al: Int = 1](c: Coord) {var}:
+                var i = Int(c[0])
+                var j = offset(i, shape, strides)
+                var value = src.unsafe_offset(i if write else j).unsafe_load[width=w]()
+                dst.unsafe_offset(j if write else i).unsafe_store(value if write else value * scale)
+
+            return self.node[].device.launch[Self.dtype, gpu_width=4](n, vector)
+
         def body[w: Int, al: Int = 1](c: Coord) {var}:
             var start = Int(c[0])
             comptime if not write:
@@ -983,23 +995,31 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         var ids = indices.unsafe_ptr()
         var src, dst = self.unsafe_ptr(), res.unsafe_ptr()
 
+        def transfer[width: Int](i: Int) {var}:
+            var row, column = divmod(i, inner)
+            # SAFETY: empty blocks never launch. Check IDs before forming
+            # offsets. Vectors are contained in a single contiguous row.
+            var k = Int(ids[unsafe_offset=row % count])
+            if k < 0 or k >= extent:
+                comptime if not scatter:
+                    dst.unsafe_offset(i).unsafe_store(SIMD[Self.dtype, width](0))
+                return
+            var j = (row // count * extent + k) * inner + column
+            comptime if scatter:
+                _ = Atomic[Self.S].fetch_add[ordering=Ordering.relaxed](dst.unsafe_offset(j), src[unsafe_offset=i])
+            else:
+                dst.unsafe_offset(i).unsafe_store(src.unsafe_offset(j).unsafe_load[width=width]())
+
         def body[w: Int, al: Int = 1](c: Coord) {var}:
             comptime for l in range(w):
-                var i = Int(c[0]) + l
-                var row = i // inner
-                # SAFETY: empty blocks never launch. Check the ID before forming its offset.
-                var k = Int(ids[unsafe_offset=row % count])
-                if k < 0 or k >= extent:
-                    comptime if not scatter:
-                        dst[unsafe_offset=i] = 0
-                    continue
-                var j = (row // count * extent + k) * inner + i % inner
-                comptime if scatter:
-                    _ = Atomic[Self.S].fetch_add[ordering=Ordering.relaxed](dst.unsafe_offset(j), src[unsafe_offset=i])
-                else:
-                    dst[unsafe_offset=i] = src[unsafe_offset=j]
+                transfer[1](Int(c[0]) + l)
 
-        self.node[].device.launch[Self.dtype](self.numel() if scatter else res.numel(), body)
+        if not scatter and self.node[].device.is_gpu and inner % 4 == 0:
+            def vector[w: Int, al: Int = 1](c: Coord) {var}:
+                transfer[w](Int(c[0]))
+            self.node[].device.launch[Self.dtype, gpu_width=4](res.numel(), vector)
+        else:
+            self.node[].device.launch[Self.dtype](self.numel() if scatter else res.numel(), body)
         return self._result(res^, SCATTER if scatter else GATHER, [self.copy()], [a], indices=indices.node.copy())
 
     def permute(self, order: List[Int]) raises -> Self:
