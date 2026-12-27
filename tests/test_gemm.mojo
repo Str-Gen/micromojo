@@ -47,9 +47,10 @@ def run(device: Device) raises:
             check[Bool(ta), Bool(tb)](device, 64, 48, 128, 2, -0.5)
             check[Bool(ta), Bool(tb)](device, 128, 64, 128, 2, 0)
             check[Bool(ta), Bool(tb)](device, 96, 64, 224, 2, 0.25)
-            # Both axes have partial tiles. K fills whole teams, including
-            # the last two slices when it is not divisible by 32.
+            # Both axes have partial tiles. The last team can have one
+            # fewer 16-deep slice, including after the ring wraps around.
             check[Bool(ta), Bool(tb)](device, 68, 68, 144, 2, -0.5)
+            check[Bool(ta), Bool(tb)](device, 156, 524, 272, 1, 0.25)
             check[Bool(ta), Bool(tb)](device, 76, 84, 128, 1, 0.25)
             check[Bool(ta), Bool(tb)](device, 73, 92, 48, 1, -0.25)
             # A second K panel, the last column panel and partial six-row tile.

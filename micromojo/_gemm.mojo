@@ -35,11 +35,13 @@ comptime _Vec = SIMD[.float32, 4]
 # 32² block has one 4×4 register tile per thread.
 comptime BK = 8
 comptime _TILE = 32
-# Deeper slices amortize barriers across the 128² product. Tail splits
-# and the vector dispatcher must use exactly this K granularity.
-comptime _depth[size: Int, vec: Bool] = 16 if size == 128 and vec else BK
+# Both teams in a 32² block can keep three 16-deep slices in flight.
+# Tail splits and the vector dispatcher must use the same granularity.
+comptime _depth[size: Int, vec: Bool] = 16 if (
+    (size == 128 and vec) or (size == _TILE and default_accelerator()._is_sm_8x_or_newer())
+) else BK
 comptime _threads[size: Int, vec: Bool, ta: Bool] = (
-    (128 if vec or ta else 64) if size <= _TILE else (size // 8) ** 2
+    (128 if vec or ta or default_accelerator()._is_sm_8x_or_newer() else 64) if size <= _TILE else (size // 8) ** 2
 )
 
 
@@ -181,7 +183,7 @@ def _multiply_tile[transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size
     comptime pipelined = default_accelerator()._is_sm_8x_or_newer()
     comptime threads = (size // edge) ** 2
     comptime groups = _threads[size, vec, transpose_a] // threads
-    comptime stages = (4 if pipelined else 1) if size == _TILE else (2 if size == 128 else 3)
+    comptime stages = (2 if size == 128 else 3) if pipelined else 1
     var part, tid = divmod(thread_idx.x, threads)
     var tiles = ceildiv(k_stop - k_start, step * groups)
     k_start += part * tiles * step
@@ -191,9 +193,8 @@ def _multiply_tile[transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size
     var a_off = tid // (size // 4) * 4 if small else warp // (size // 32) * 64 + lane_r * 4
     var b_off = tid % (size // 4) * 4 if small else warp % (size // 32) * 32 + lane_c * 4
 
-    # Shift successive K rows by one vector for the deeper, transposing
-    # copies of row-major A. This spreads their stores across shared banks.
-    comptime pitch = size + (4 if step == 16 and not transpose_a else 8)
+    # Shift successive K rows to spread stores across shared banks.
+    comptime pitch = size + (4 if step == 16 and (small or not transpose_a) else 8)
     comptime slice_size = step * pitch
     comptime plane = stages * slice_size
     var shared = stack_allocation[2 * groups * plane, Float32, address_space=.shared, alignment=16]()
@@ -222,9 +223,13 @@ def _multiply_tile[transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size
             var x = src.unsafe_offset(outer * row_step + inner * k_step)
             var y = dst.unsafe_offset(inner * pitch + outer)
             var fits = start + outer < extent
-            # Small vector tiles can end partway through either outer axis.
-            # K always spans complete groups of slices on the vector paths.
-            var valid = (fits or (along_k and not small)) if vec else (fits and k_start + tile * step + inner < k_stop)
+            # The last team of a 32² block can have one less K slice.
+            # On vector paths the slices themselves are always complete.
+            var valid = fits or (along_k and not small)
+            comptime if not vec:
+                valid = fits and k_start + tile * step + inner < k_stop
+            elif size == _TILE:
+                valid = fits and k_start + tile * step < k_stop
             comptime if pipelined:
                 async_copy[4 * width, fill=Float32(0)](x, y, src_size=Int32(4 * width) if valid else Int32(0))
             else:
@@ -464,7 +469,8 @@ def gpu_gemm[ta: Bool, tb: Bool](
         # Split the last partial wave. Larger blocks use more registers per SM.
         comptime span = max(size, _threads[size, vec, ta] // 2)
         var slots = sms if size == 128 else (256 // span) * sms
-        var splits = 1 if size <= _TILE and vec else _tail_splits(blocks, slots, k, 3 * span // 2)
+        var local = size <= _TILE and (vec or (k <= 256 and default_accelerator()._is_sm_8x_or_newer()))
+        var splits = 1 if local else _tail_splits(blocks, slots, k, 3 * span // 2)
         comptime step = _depth[size, vec]
         var k_chunk = max(step, ceildiv(ceildiv(k, splits), step) * step)
         splits = ceildiv(k, k_chunk)
@@ -520,15 +526,15 @@ def gpu_gemm[ta: Bool, tb: Bool](
             if aligned[128]():
                 return launch[True, 128]()
             return launch[False, 128]()
-        # Reuse operands across a wider tile once there is enough work per SM.
-        if aligned[64]() and tiles * k >= 768 * sms:
-            return launch[True, 64]()
-        # Only vector loads and stores need four-element alignment. The
-        # two (32²) or eight (16²) teams each consume whole BK slices.
-        if 32 <= k <= 256 and k % (2 * BK) == m % (4 if ta else 1) == n % 4 == 0:
-            if k % (8 * BK) == 0 and 2 * tiles <= sms:
+        # A half wave of 32² blocks can handle the reduction locally.
+        # The smaller 16² blocks need eight complete slices per iteration.
+        var limit = 1024 if 2 * tiles > sms else 256
+        if 32 <= k <= limit and k % _depth[_TILE, True] == m % (4 if ta else 1) == n % 4 == 0:
+            if 2 * tiles <= sms and k % (8 * BK) == 0:
                 return launch[True, 16]()
             return launch[True, _TILE]()
+        if aligned[64]() and tiles * k >= 768 * sms:
+            return launch[True, 64]()
     return launch[False, _TILE]()
 
 
