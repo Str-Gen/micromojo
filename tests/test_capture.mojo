@@ -8,6 +8,10 @@ from micromojo.nn import gelu
 comptime F = Tensor[.float32]
 
 
+def increment(x: MutPointer[Float32, MutUntrackedOrigin]):
+    x[] += 1
+
+
 def check[dt: DType](device: Device) raises:
     var rng = RNG(80)
     var x = rng.uniform([67, 769], -1, 1, device, requires_grad=False)
@@ -72,6 +76,18 @@ def main() raises:
 
         with assert_raises():
             _ = d.capture(host_read)
+        # A saved context still refers to the original stream. Look up
+        # the active context in the closure and overwrite any earlier result.
+        var cell = F.full([], 0, d)
+
+        def custom() raises {imm}:
+            d.gpu_context().enqueue_function[increment](cell.node[].buf[], grid_dim=1, block_dim=1)
+
+        var record = d.capture(custom)
+        cell.assign(F.full([], 17, d))
+        record.replay()
+        record.replay()
+        assert_equal(cell.item(), Float32(19))
         # Also exercise natural destruction of the graph and device cache.
         check[.float32](d)
         check[.bfloat16](d)

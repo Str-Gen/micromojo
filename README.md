@@ -399,6 +399,9 @@ shapes and addresses. `recording.replay()` resubmits that work. The
 recording retains the closure and its allocations. Use an exclusive stream
 and overwrite inputs in place. Host reads and synchronization during capture
 raise. Host control flow, scalar arguments and random seeds are fixed.
+For a custom MAX kernel, call `device.gpu_context()` **inside** the recorded
+body. A context saved before capture still launches on the original stream.
+To check replay, change an input or clear the output between calls.
 [The replay benchmark](benchmarks/replay.mojo) records forward and backward
 with empty gradient slots, so each replay overwrites gradients. It calls
 `opt.step()` outside capture to advance bias correction on every update.
