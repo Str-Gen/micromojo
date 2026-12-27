@@ -170,11 +170,15 @@ struct VisionBlock(Copyable):
         # still participates, and the residual follows the query order.
         var h = layer_norm(x)
         var q = h.copy() if queries.is_same(x) else layer_norm(queries)
+        return self.attend(queries, q @ self.q, h @ self.k, h @ self.v, causal_block=causal_block)
+
+    def attend(self, residual: F32, q: F32, k: F32, v: F32, *, causal_block: Int = 0) raises -> F32:
+        """Finish a block from projected heads, including any earlier keys and values."""
         var context = scaled_dot_product_attention(
-            q @ self.q, h @ self.k, h @ self.v, heads=self.heads,
+            q, k, v, heads=self.heads,
             causal=causal_block > 0, causal_block_size=max(causal_block, 1),
         )
-        var z = queries + context @ self.out_proj
+        var z = residual + context @ self.out_proj
         return z + gelu(layer_norm(z) @ self.up) @ self.down
 
     def parameters(self) -> List[F32]:

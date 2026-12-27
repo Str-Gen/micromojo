@@ -58,18 +58,39 @@ struct ActionPredictor(Model):
         var y = self.block(x, x, causal_block=step).reshape([b, t, step, hidden])
         return layer_norm(y.narrow(2, 2, self.patches)) @ self.head
 
+    def _rollout(self, first: F32) raises -> F32:
+        """Project each step once. Preserve all gradient paths through the prefix."""
+        var conditions = F32.stack([self.actions @ self.action_proj, self.states @ self.state_proj], 2)
+        var frame = first.select(1, 0)
+        var keys: Optional[F32] = None
+        var values: Optional[F32] = None
+        var predictions = List[F32]()
+        for t in range(self.actions.shape()[1]):
+            var tokens = F32.cat([conditions.select(1, t), frame @ self.visual_proj], 1)
+            var x = tokens + self.position.select(0, t)
+            var h = layer_norm(x)
+            var k = h @ self.block.k
+            var v = h @ self.block.v
+            if t:
+                # Functional appends keep earlier buffers alive for backward.
+                k = F32.cat([keys.value().copy(), k^], 1)
+                v = F32.cat([values.value().copy(), v^], 1)
+            # Every key in the prefix is visible to the last frame. Only
+            # its visual queries contribute to the next prediction.
+            var q = h.narrow(1, 2, self.patches) @ self.block.q
+            var y = self.block.attend(x.narrow(1, 2, self.patches), q, k, v)
+            frame = layer_norm(y) @ self.head
+            predictions.append(frame.copy())
+            keys = k^
+            values = v^
+        return F32.stack(predictions, 1)
+
     def __call__(self, x: F32) raises -> F32:
         var b, steps = self.actions.shape()[0], self.actions.shape()[1]
         var length = 1 if self.rollout else steps
         if x.shape() != [b, length, self.patches, self.visual_proj.shape()[0]]:
             raise Error("expected the first frame for a rollout or one input frame per action")
-        if not self.rollout:
-            return self._predict(x)
-        var history = x.copy()
-        for t in range(steps):
-            var prediction = self._predict(history).narrow(1, t, 1)
-            history = F32.cat([history.copy(), prediction^], axis=1)
-        return history.narrow(1, 1, steps)
+        return self._rollout(x) if self.rollout else self._predict(x)
 
     def parameters(self) -> List[F32]:
         var params: List[F32] = [self.action_proj.copy(), self.state_proj.copy(), self.visual_proj.copy()]

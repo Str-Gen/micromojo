@@ -184,6 +184,26 @@ def conditioning(d: Device) raises:
     model(history.detach()).select(1, 2).sum().backward()
     assert_true((last_grad - actions.grad()).square().sum().item() > 0, "detached rollout")
     close(last_grad.select(1, 2), actions.grad().select(1, 2))
+
+    # Compare against a differentiable rollout recomputing every prefix
+    # with a time-block causal mask, including all future feedback paths.
+    var leaves = model.parameters() + [x.copy(), actions.copy(), states.copy()]
+    for leaf in leaves:
+        leaf.zero_grad()
+    var seed = rng.uniform(rolled.shape(), -1, 1, d, requires_grad=False)
+    rolled.backward(seed)
+    var gradients = [leaf.grad() for leaf in leaves]
+    for leaf in leaves:
+        leaf.zero_grad()
+    var prefix = first.copy()
+    for t in range(3):
+        var prediction = model._predict(prefix).narrow(1, t, 1)
+        prefix = F32.cat([prefix.copy(), prediction^], 1)
+    var dense = prefix.narrow(1, 1, 3)
+    close(rolled, dense)
+    dense.backward(seed)
+    for i in range(len(leaves)):
+        close(gradients[i], leaves[i].grad(), 2e-5)
     with assert_raises():
         _ = ActionPredictor(actions, states.narrow(1, 0, 2), 4, 12, 8, d, rng)
 
