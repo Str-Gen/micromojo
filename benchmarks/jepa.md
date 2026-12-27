@@ -276,6 +276,35 @@ snapshots. Use `python benchmarks/jepa_reference.py gpu --batch 4 --side SIDE --
 to check that output, and `python -S benchmarks/run_jepa.py --report benchmarks/results/a100-jepa-panels.csv.gz`
 for medians and p95.
 
+#### A100 kernel trace at 196 patches
+
+[Original trace](results/a100-graph-base.tsv.gz) · [Short attention](results/a100-graph-attention.tsv.gz) ·
+[Updated tiles](results/a100-graph-tiles.tsv.gz) · [CUPTI setup](reproduce.md#cuda-graph-timings-in-the-gpulab-image)
+
+With four images and width 768, we profiled the original schedule
+at `9fe4d68`, then the [short attention schedule](a100.md#short-attention)
+alone, then that schedule together with the [FP32 panel changes](a100.md#partial-rows-in-fp32).
+All three used selected queries. Times are **median µs inside each graph**,
+from first kernel start to last kernel end over 18 launches. The last
+column sums GEMM kernel time inside the training graph. The optimizer
+and teacher updates run outside capture.
+
+| Schedule | Encoder | Predict | Training graph | Training kernels | Training GEMM |
+|---|---:|---:|---:|---:|---:|
+| Original | 699.7 | 713.5 | 2,926.5 | 117 | 2,204.1 |
+| Short attention | 699.2 | 657.2 | 2,665.3 | 117 | 2,205.0 |
+| Both changes | 689.2 | 654.8 | 2,421.7 | 113 | 1,978.0 |
+
+Short attention saved 261 µs in the training graph with the same
+kernel count. The projection changes saved another 244 µs and removed
+four launches. Matrix products still accounted for 82% of that graph.
+The encoder already tiled its full-length queries and spent 590 µs
+on GEMM after both changes. Its span fell by only 1.5%.
+
+```sh
+python -S benchmarks/graph_trace.py benchmarks/results/a100-graph-*.tsv.gz --replays 18
+```
+
 ### RTX PRO 4500 Blackwell
 
 [Raw windows](results/blackwell-jepa.csv.gz) · [Snapshot checks](results/blackwell-jepa.checks.csv) ·
