@@ -199,6 +199,36 @@ The new schedule brought both medians below the PyTorch times. At
 2,304 patches the encoder fell from 1,305.9 to 1,121.9 µs, still above
 the reference at 818.9 µs. Scores from the two runs are kept separate.
 
+#### Wider encoders
+
+[Raw windows](results/a100-jepa-wide.csv.gz) · [Snapshot checks](results/a100-jepa-wide.checks.csv)
+
+The same batch of four now has six or twelve heads per block. The encoder
+keeps 64 channels per head and the predictor keeps 32. Each window has 16
+iterations. The columns again show **control / updated / fastest PyTorch**
+in µs and the updated training p95.
+
+| Width | Patches | Encoder | Predict | Train | Train p95 |
+|---:|---:|---:|---:|---:|---:|
+| 384 | 64 | 154.7 / 119.9 / 109.6 | 226.8 / 176.8 / 179.4 | 812.6 / 652.0 / 753.7 | 652.2 |
+| 384 | 196 | 381.7 / 261.6 / 216.8 | 379.2 / 323.5 / 266.2 | 1,487.7 / 1,305.0 / 1,174.3 | 1,305.6 |
+| 384 | 576 | 1,094.2 / 567.9 / 478.6 | 893.0 / 654.8 / 497.7 | 3,528.3 / 2,512.6 / 2,106.5 | 2,515.6 |
+| 768 | 64 | 335.3 / 309.7 / 259.9 | 400.0 / 327.8 / 301.7 | 1,585.1 / 1,309.5 / 1,253.9 | 1,310.2 |
+| 768 | 196 | 1,015.4 / 875.7 / 574.7 | 911.3 / 796.9 / 584.4 | 3,551.1 / 3,319.8 / 2,399.6 | 3,320.4 |
+| 768 | 576 | 2,789.2 / 1,636.1 / 1,515.7 | 1,990.9 / 1,509.0 / 1,314.0 | 7,887.4 / 5,792.4 / 5,368.6 | 5,797.6 |
+
+At width 384, replay reached 1.26× the control for training and 1.40×
+for inference. Against PyTorch those ratios were 0.96× and 0.86×. Only
+prediction and training at 64 patches won on median latency. Only that
+training case met the p95 target. At width 768 the ratios were 1.21×
+and 1.26× against the control, 0.86× and 0.82× against PyTorch. PyTorch
+won all nine cases. The largest relative gap was the 196-patch encoder.
+
+All 4,876,775,664 compared values passed. Of those, 980,748,336 were
+checked bit for bit. Maximum absolute error was below `6.26e-6` and the
+largest relative median absolute deviation for updated selected-query
+replay or full-image encoding was 0.074% rounded up.
+
 ### Xeon Platinum 8168
 
 [Raw windows](results/xeon-jepa.csv.gz) · [Snapshot checks](results/xeon-jepa.checks.csv)
@@ -295,6 +325,13 @@ For the [A100](#a100-pcie) use CPU affinity `43,91` on this worker,
 To reproduce the width-128 schedule on its original package, extract
 `d5e6454` and replace just `micromojo/_tiled_attention.mojo` with
 the file from `bc02567`.
+
+For the wider runs, build the `c559807` package and examples with the
+width-aware `benchmarks/jepa_steps.mojo` from `bb1bb77`. Use `b4e80c5`
+for the updated executable and Python runner. The model and package in
+that tree are from `d92baa2`. Change the batch-four options to
+`--sides 8 14 24 --batch 4 --reps 16 --trials 3` and run once for each
+of `--width 384` and `--width 768`, using separate output paths.
 
 For the Xeon build, use one logical CPU per physical core. The job had
 logical CPUs 35–37 and their siblings 83–85.
