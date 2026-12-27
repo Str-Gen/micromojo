@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Two-GPU example. Keep the optional transport out of the core module.
+# Flywheel examples. Keep the optional transport out of the core module.
 set -euo pipefail
 
 src=${FLYWHEEL_SRC:-../../flywheel/src}
@@ -30,6 +30,11 @@ case ${1:-} in
         mojo build -O3 "${includes[@]}" benchmarks/jepa_pair.mojo -o build/jepa-pair
         build/jepa-pair "$@"
         ;;
+    stream)
+        shift
+        mojo build -O3 "${includes[@]}" benchmarks/jepa_stream.mojo -o build/jepa-stream
+        build/jepa-stream "$@"
+        ;;
     package)
         shift
         tmp=$(mktemp -d)
@@ -44,7 +49,7 @@ case ${1:-} in
         mojo build -O3 "${includes[@]}" benchmarks/data_parallel.mojo -o build/data-parallel
         ;;
     *)
-        echo "Expected test, jepa, bench-jepa, package or build" >&2
+        echo "Expected test, jepa, bench-jepa, stream, package or build" >&2
         exit 1
         ;;
 esac

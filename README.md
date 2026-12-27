@@ -565,7 +565,7 @@ needs a dataset or Python framework.
 | 56 | Deeper video encoder | Stack four blocks, supervise the final features |
 | 57 | Multi-level prediction | Keep that encoder and supervise three intermediate levels as well |
 
-The 57 probes ran on a GPULab CPU and an H200 NVL with 114 optimizer steps
+The 57 probes ran on a GPULab CPU, H200 NVL and A100 PCIe with 114 optimizer steps
 and 514 directional derivative checks per device. The earlier 45 probes
 ran on each of five targets with 90 optimizer steps and
 307 directional derivative checks per target. The worst accepted absolute
@@ -605,6 +605,12 @@ For unmasked inference use `model.encoder(patches)` inside `with device.no_grad(
 `pixi run --locked test-jepa` checks both paths through two updates, hidden
 pixel isolation and gradients. The [two-GPU check](benchmarks/data_parallel.md)
 also compares unequal shards with a joint batch.
+
+For changing inputs, the [Flywheel example](benchmarks/jepa-stream.md)
+streams raw RGB batches to a GPU. It normalizes the bytes and forms
+non-overlapping patches in one kernel before replaying the encoder or
+the complete training step. Only this optional input path and the
+two-device example need Flywheel and io_uring on the import path.
 
 For a two-step training example, save this as `train_image.mojo` in the
 repository root and run `pixi run --locked mojo run -I . -I examples train_image.mojo`.
