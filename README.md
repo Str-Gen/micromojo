@@ -308,9 +308,11 @@ round its inputs and add the FP32 bias or matching residual directly.
 On NVIDIA SM 8.x or newer, products with a single input row and a
 non-transposed right operand can round both inputs as they load them.
 Lanes split the reduction and read adjacent output columns, skipping
-the packing launch. Short two-row products can use the same path.
-Small aligned products convert inputs in
-registers and split the work of each 16×16 tile across eight warps.
+the packing launch. On aligned matrices a lane can load four columns
+at once. Short products of up to eight rows can use the same path
+when the right operand is small enough to reread.
+Other small aligned products convert inputs in registers and split
+the work of each 16×16 tile across eight warps.
 Each warp uses MAX's `mma` primitive with the
 [m16n8k16 fragment layout](https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-fragment-mma-16816-float).
 Larger or ragged products pack both operands in one launch and use

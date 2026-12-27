@@ -218,6 +218,9 @@ def check(device: Device) raises:
     products(device, 1, 13, 65)
     products(device, 1, 513, 255)
     products(device, 2, 97, 257)
+    products(device, 1, 260, 131)
+    products(device, 4, 516, 255)
+    products(device, 8, 128, 256)
     # Short aligned products leave some warps idle in the final K iteration.
     products(device, 16, 32, 16)
     products(device, 32, 144, 48)
