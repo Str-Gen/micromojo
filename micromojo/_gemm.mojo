@@ -387,13 +387,15 @@ def gpu_gemm[ta: Bool, tb: Bool](
 ) raises -> Bool:
     """Return whether the kernel included the requested addend."""
     var ctx = device.gpu_context()
-    comptime if not ta and default_accelerator()._is_sm_8x() and (
+    comptime sm120 = default_accelerator()._is_sm_120x()
+    comptime large_ampere = default_accelerator()._is_sm_8x() and (
         DeviceContext[].default_device_info.shared_memory_per_multiprocessor >= 128 * 1024
-    ):
+    )
+    comptime if not ta and (large_ampere or sm120):
         # Each panel sees the same K-contiguous input many times. Pack it
         # once so both loaders can issue 16-byte copies to shared memory.
         var workspace = k * (m + n if tb else m)
-        if (batches == 1 and workspace <= device._state[].capacity and min(m, n) >= 1024
+        if (batches == 1 and workspace <= device._state[].capacity and min(m, n) >= (2048 if sm120 else 1024)
             and 128 <= k <= min(m, n) and m % 128 == n % 128 == k % _PACK == 0):
             var left = _pack_pair[.float32](device, a, b, True, False, k, 0, m, m, 1, _PACK)
             comptime if tb:
@@ -548,9 +550,7 @@ def gpu_gemm[ta: Bool, tb: Bool](
         return Bool(bias)
 
     comptime if default_accelerator()._is_sm_8x_or_newer():
-        comptime if default_accelerator()._is_sm_8x() and (
-            DeviceContext[].default_device_info.shared_memory_per_multiprocessor >= 128 * 1024
-        ):
+        comptime if large_ampere:
             # At most six 32² blocks per SM, or two waves when the
             # 128² path would need scalar copies for the last rows.
             var partial = not ta and m % 128 != 0
@@ -568,7 +568,9 @@ def gpu_gemm[ta: Bool, tb: Bool](
             return launch[True, 64]()
         if k and (tiles > 4 * sms or (k > 1024 and tiles > sms)):
             if k % _depth[128, True] == m % (4 if ta else 128) == n % (128 if tb else 4) == 0:
-                comptime if not tb:
+                # On SM120, transposed left panels stay faster with
+                # the regular tile, including the freshly packed inputs.
+                comptime if not tb and not (sm120 and ta):
                     # The 8×16 register tile needs two blocks per SM.
                     # Fill at least 7/8 of the last wave, or split a
                     # smaller tail when K can pay for its partials.

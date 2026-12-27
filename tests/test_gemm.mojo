@@ -4,6 +4,7 @@ from micromojo import gpu_target_available
 from std.testing import assert_equal
 from micromojo import Device, Tensor
 from micromojo._gemm import gemm, gpu_gemm
+from max.gpu.host.info import default_accelerator
 
 
 def check[ta: Bool, tb: Bool](
@@ -182,5 +183,6 @@ def main() raises:
         run(d)
         # Reorienting K-contiguous inputs must preserve the nonunit
         # product scale, the prior output and both rectangular strides.
-        check[False, True](d, 1024, 1152, 128, 1, -0.5)
-        check[False, False](d, 1152, 1024, 160, 1, 0.25)
+        comptime side = 2048 if default_accelerator()._is_sm_120x() else 1024
+        check[False, True](d, side, side + 128, 128, 1, -0.5)
+        check[False, False](d, side + 128, side, 160, 1, 0.25)
