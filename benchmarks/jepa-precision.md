@@ -195,3 +195,49 @@ changed some BF16 inputs at the first layer normalization (2, 15 and
 103 values at the three sizes). The final encoder outputs had 1,032,
 36,795 and 326,324 values outside the FP32 band. The largest absolute
 difference was below 0.00243.
+
+### After changing the attention schedule
+
+[Windows](results/blackwell-jepa-tiled.csv.gz) · [Precision checks](results/blackwell-jepa-tiled.checks.csv) ·
+[Stage audit](results/blackwell-jepa-tiled-audit.csv) · [Change between builds](results/blackwell-jepa-tiled-change.csv)
+
+For this run, build both precisions at `757a7a9`. Use the default
+`jepa_precision.py` sweep with GPU 0 and CPUs 16 and 36. Each cell
+contains **FP32 / mixed** median µs, followed by mixed training p95.
+These are new paired measurements, separate from the earlier GPU 1
+product and precision sweeps.
+
+| Width | Patches | Encoder | Predict | Train | Train p95 |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 64 | 30.96 / 27.36 | 57.79 / 47.22 | 195.13 / 164.00 | 164.13 |
+| 128 | 196 | 49.39 / 41.93 | 76.07 / 76.05 | 289.14 / 276.83 | 276.92 |
+| 128 | 576 | 94.40 / 76.04 | 106.49 / 96.47 | 432.34 / 414.98 | 416.94 |
+| 384 | 64 | 83.41 / 48.06 | 105.27 / 82.15 | 373.26 / 287.17 | 287.32 |
+| 384 | 196 | 175.98 / 82.54 | 195.13 / 142.37 | 832.52 / 576.96 | 579.87 |
+| 384 | 576 | 416.33 / 245.16 | 340.62 / 209.56 | 1,516.93 / 937.81 | 957.08 |
+| 768 | 64 | 182.19 / 94.06 | 203.98 / 112.94 | 987.24 / 707.94 | 708.68 |
+| 768 | 196 | 518.87 / 193.48 | 544.28 / 304.84 | 2,432.47 / 1,410.96 | 1,437.82 |
+| 768 | 576 | 1,042.93 / 508.30 | 917.18 / 446.27 | 3,957.55 / 2,171.02 | 2,185.95 |
+
+The geometric mean speedups for mixed operands were **1.372×** in
+training and **1.555×** in inference. Both precisions gave bitwise
+eager versus replay agreement across 251,982,866 values. Across
+precisions, 14,048,453 values crossed the FP32 band. The largest
+absolute change was below 0.009868 and the largest loss change
+was below 0.000166.
+
+The FP32 attention kernel can now visit keys in panels of a different
+size. That changes reduction order and can change which BF16 numbers
+the next projection receives. Comparing mixed replay snapshots against
+the [earlier product build](blackwell.md) with
+`jepa_precision.difference(new, old)` gave 2,500,584 crossings of
+the same band, maximum absolute change below 0.005173. This comparison
+uses the four selected-query files written by each build for each
+shape. The FP32 rows in the change file compare the timed attention
+build to the committed schedule as described in the
+[FP32 results](jepa.md#rtx-pro-4500-blackwell).
+
+The new stage audit again passed all 30,132,480 values with matched
+inputs, maximum error below `5.61e-6`. With each framework using
+its own preceding outputs, 1,032, 36,932 and 328,242 final encoder
+values exceeded the FP32 bound, with maximum change below 0.00243.
