@@ -269,11 +269,12 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
         if not q.node[].device.is_gpu or 0 < window < d:
             return False
         comptime sm120 = default_accelerator()._is_sm_120x()
+        comptime large_ampere = _large_ampere()
         var kv = k.node[].shape[2] // d
         # A short noncausal grid can still fill the device across images
         # and heads. Require enough rows to reuse a shared panel.
         var short = min(t, s) < 128
-        if short and not (sm120 and not causal and heads == kv and 24 <= t <= s and s >= 32):
+        if short and not ((sm120 or large_ampere) and not causal and heads == kv and 24 <= t <= s and s >= 32):
             return False
         var gpu = q.device().gpu_context().device()
         # Bound local tiles, both streamed pairs and the score
@@ -286,7 +287,12 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
         var rows = q.numel() // d
         var min_rows = 8 if d == 64 else 16
         if short:
-            min_rows //= 2
+            comptime if large_ampere:
+                # With fewer than 64 keys, width-64 rows cannot
+                # amortize the shared panel on a sparse grid.
+                min_rows = 10 if d == 32 else 6 if s >= 64 else 8
+            else:
+                min_rows //= 2
         comptime if default_accelerator()._is_sm_9x():
             # Full, unshared heads fill tiles earlier when K is at
             # least as long as Q. Long width-64 rows already reuse
@@ -312,7 +318,7 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
                 shared_mem_bytes=16 * depth * (d + 4) + 4 * exchange,
             )
 
-        comptime if sm120 and d == 32 and not backward:
+        comptime if (sm120 or large_ampere) and d == 32 and not backward:
             # One query per team exposes more independent blocks. Keep
             # two queries per team if the smaller tiles add a wave.
             if short and tiles(16) <= sms:
@@ -359,7 +365,6 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
                     if ceildiv(tiles(24), 3 * sms) < waves:
                         launch[3]()
                         return True
-        comptime large_ampere = _large_ampere()
         comptime if large_ampere or sm120:
             def waves(size: Int) {imm} -> Int:
                 return ceildiv(tiles(size), sms)

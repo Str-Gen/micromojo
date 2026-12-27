@@ -195,6 +195,11 @@ def check(device: Device) raises:
     compare(device, 64, 192, 32, False, heads=6, kv=6)
     compare(device, 98, 98, 64, False, heads=4, kv=4)
     compare(device, 98, 196, 64, False, heads=4, kv=4)
+    # Straddle the 10 and 6 rows per SM cutoffs on a 108-SM A100.
+    for t in range(89, 91):
+        compare(device, t, 257, 32, False, heads=6, kv=6)
+    for t in range(64, 66):
+        compare(device, t, 194, 64, False, heads=5, kv=5)
     compare(device, 121, 363, 32, False, heads=3, kv=3)
     compare(device, 112, 1024, 32, False, heads=3, kv=3)
     compare(device, 98, 1024, 32, False, heads=4, kv=4)
