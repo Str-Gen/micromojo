@@ -71,7 +71,9 @@ struct RNG(Movable):
                 var u = (RNG.at[w](seed, i) >> 11).cast[DType.float64]() * scale
                 p.unsafe_offset(i).unsafe_store((u * span + low).cast[DType.float32]())
 
-            target.launch[.float64, gpu_width=2](n, fill)
+            # Keep short CPU fills on one worker. Waking a second worker
+            # can cost more than generating the entire tensor.
+            target.launch[.float64, gpu_width=2](n, fill, cost=0 if n < 65536 else 1)
             self.state += UInt64(n) * Self.STEP
         result.node[].tracked = track
         return result.to(device)
