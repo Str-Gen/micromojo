@@ -24,8 +24,13 @@ Use mounted project storage for datasets and large tool caches. Check
 worker, `/dev/shm` was a separate, non-executable tmpfs. It held package
 downloads, traces and short-lived numerical snapshots. Binaries and
 compiler caches that load shared objects need an executable filesystem.
-The [JEPA runner](jepa.md#reproducing-the-image-runs) takes a scratch
-directory and removes each grid's snapshots before starting the next one.
+Point `--scratch` at a mounted scratch directory or at `/dev/shm` if
+the allocation has enough spare RAM. The [JEPA runner](jepa.md#reproducing-the-image-runs)
+retains at most four snapshot directories at once, down from 14 with
+two builds and all six PyTorch variants. The [Mojo comparison](compare_jepa.py)
+retains at most three, regardless of the number of builds. Both release
+the entire grid before starting the next one. Comparison uses file
+mappings with temporary arrays for up to 1,048,576 values at a time.
 
 On the [Blackwell worker](blackwell.md) we used
 `pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime`. The two GPUs shared

@@ -5,6 +5,7 @@ import csv
 import gzip
 import io
 import math
+import shutil
 import statistics
 import subprocess
 import sys
@@ -25,8 +26,9 @@ def runs(args, side, check=False):
         shape.extend(["--blocks", str(args.blocks)])
     for name, binary in [("before", args.before), ("mojo", args.binary)]:
         if binary:
-            for mode in (("cpu",) if args.cpu else ("gpu", "replay")):
-                for variant in (["selected", "full"] if check else ["both"]):
+            # Compare eager and replay back to back for each query strategy.
+            for variant in (["selected", "full"] if check else ["both"]):
+                for mode in (("cpu",) if args.cpu else ("gpu", "replay")):
                     cmd = [binary, mode, str(args.reps), str(side), str(args.batch), variant, *shape]
                     yield f"{name}-{mode}", variant, cmd
     for engine in (("cpu",) if args.cpu else ("gpu", "graph", "compile-graph")):
@@ -44,11 +46,6 @@ def verify(args, side, checks):
 
     with tempfile.TemporaryDirectory(dir=args.scratch) as root:
         paths = {}
-        for engine, variant, cmd in runs(args, side, check=True):
-            path = paths[engine, variant] = Path(root) / f"{engine}-{variant}"
-            path.mkdir()
-            extra = ["--verify", path] if engine.startswith("torch") else [path]
-            subprocess.run([*cmd, *extra], check=True)
 
         def validate(key, reference, exact=False, loss_only=False):
             count, bad, worst = 0, 0, 0
@@ -80,15 +77,30 @@ def verify(args, side, checks):
                 raise ValueError(f"{key} vs {reference} at {side**2} tokens failed for {bad} values")
 
         reference = ("torch-cpu" if args.cpu else "torch-gpu", "selected")
-        for key in paths:
-            engine, variant = key
-            if key != reference:
-                validate(key, reference)
+        candidate = "mojo-cpu" if args.cpu else "mojo-replay"
+        # Start with the eager reference. Retain at most four directories
+        # even with both builds and six PyTorch variants. Each wide model
+        # writes hundreds of MiB of weights, gradients and optimizer state.
+        jobs = sorted(runs(args, side, check=True), key=lambda job: not job[0].startswith("torch-"))
+        for engine, variant, cmd in jobs:
+            key = engine, variant
+            path = paths[key] = Path(root) / f"{engine}-{variant}"
+            path.mkdir()
+            extra = ["--verify", path] if engine.startswith("torch") else [path]
+            subprocess.run([*cmd, *extra], check=True)
+            if key == reference:
+                continue
+            validate(key, reference)
             if engine == "torch-compile-graph":
                 validate(key, reference, loss_only=True)
             if engine.endswith("-replay"):
-                validate(key, (engine.replace("-replay", "-gpu"), variant), exact=True)
-        candidate = "mojo-cpu" if args.cpu else "mojo-replay"
+                eager = engine.replace("-replay", "-gpu"), variant
+                validate(key, eager, exact=True)
+                shutil.rmtree(paths.pop(eager))
+            elif engine in ("before-gpu", "mojo-gpu"):
+                continue  # Still needed for the bitwise replay comparison.
+            if engine != candidate:
+                shutil.rmtree(paths.pop(key))
         validate((candidate, "selected"), (candidate, "full"))
 
 

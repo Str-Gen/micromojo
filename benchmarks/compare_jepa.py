@@ -3,6 +3,7 @@
 import argparse
 import csv
 import gzip
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -35,8 +36,10 @@ def check(args, width, side, writer):
                 dest.mkdir()
                 subprocess.run([*command(args, binary, engine, width, side), dest], check=True)
             verify((binary.name, "replay"), (binary.name, "gpu"), True)
+            shutil.rmtree(paths.pop((binary.name, "gpu")))
             if binary != args.binaries[0]:
                 verify((binary.name, "replay"), (args.binaries[0].name, "replay"), False)
+                shutil.rmtree(paths.pop((binary.name, "replay")))
 
 
 def sweep(args):
