@@ -8,7 +8,9 @@ with an A100 80 GB PCIe and driver 615.71.09. The CPU measurements use
 a Xeon Platinum 8168 on cluster 103. All masks, inputs and model parameters
 are already on the device. Process startup and ahead-of-time compilation
 are outside the timed regions. A [separate experiment](jepa-stream.md)
-measures input overhead with a stream of RGB images.
+measures input overhead with a stream of RGB images. The
+[LeJEPA run](lejepa.md) times the teacher-free objective with a
+fresh random projection on every update.
 
 Each median and nearest-rank p95 pools 21 synchronized window averages
 from three processes. The [two-GPU experiment](data_parallel.md#image-prediction-on-two-h200-nvls)

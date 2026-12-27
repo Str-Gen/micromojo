@@ -726,7 +726,9 @@ FP64 draws, keeping them fixed through finite differences. For a captured
 step, call `model.regularizer.resample(rng)` before each replay. This
 changes the projection values at the same address.
 `pixi run --locked test-lejepa` checks the value and
-gradients against scalar FP64 quadrature on the full interval.
+gradients against scalar FP64 quadrature on the full interval. The
+[LeJEPA benchmark](benchmarks/lejepa.md) times fresh directions and
+complete AdamW updates separately for 64, 256 and 1,024 directions.
 
 The [dense video example](examples/dense_jepa.mojo) follows the
 [V-JEPA 2.1 dense loss](https://arxiv.org/html/2603.14482v1#S2.SS3).
