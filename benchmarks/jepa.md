@@ -87,14 +87,14 @@ and excludes the frozen image encoder.
 Each cell is **median / p95 µs per rollout**. Each window contains 16
 replays. Before timing, the first replay of both implementations at the
 same weights must agree on every predicted value, loss and parameter
-gradient. The largest absolute difference was `9.54e-7` rounded up.
+gradient. The largest absolute difference was `8.72e-7` rounded up.
 
 | Steps | Infer, recompute | Infer, reuse | Train, recompute | Train, reuse |
 |---:|---:|---:|---:|---:|
-| 2 | 120 / 120 | 114 / 114 | 348 / 348 | 336 / 336 |
-| 4 | 264 / 264 | 230 / 230 | 798 / 799 | 679 / 680 |
-| 8 | 600 / 603 | 454 / 455 | 1,969 / 1,971 | 1,432 / 1,434 |
-| 12 | 1,034 / 1,041 | 694 / 695 | 3,431 / 3,435 | 2,243 / 2,245 |
+| 2 | 114 / 114 | 108 / 108 | 335 / 335 | 322 / 322 |
+| 4 | 249 / 249 | 213 / 213 | 771 / 773 | 649 / 649 |
+| 8 | 573 / 575 | 427 / 428 | 1,913 / 1,916 | 1,372 / 1,374 |
+| 12 | 988 / 998 | 654 / 654 | 3,344 / 3,347 | 2,149 / 2,151 |
 
 Recomputing a full causal prefix at every step repeats the projections
 and takes cubic attention work in the number of steps. Reusing the keys
@@ -103,7 +103,7 @@ work down to quadratic. The model appends each new key and value tensor
 without detaching earlier predictions. These functional concatenations
 still copy a growing prefix and can retain quadratic storage for backward.
 
-To reproduce the measurements from `af10242`, choose the CPUs local to
+To reproduce the measurements from `e2c061c`, choose the CPUs local to
 the device. This job had CPUs 33 and 81 on the GPU's NUMA node.
 
 ```sh
