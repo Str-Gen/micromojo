@@ -1,4 +1,4 @@
-"""Verify matching CUDA updates and alternate seven-window JEPA measurements."""
+"""Verify matching updates and alternate seven-window JEPA measurements."""
 
 import argparse
 import csv
@@ -23,15 +23,15 @@ SNAPSHOTS = ["encoder-1.bin", "predict-1.bin", "train-1.bin", "train-2.bin"]
 def runs(args, side, check=False):
     for name, binary in [("before", args.before), ("mojo", args.binary)]:
         if binary:
-            for mode in ("gpu", "replay"):
+            for mode in (("cpu",) if args.cpu else ("gpu", "replay")):
                 for variant in (["selected", "full"] if check else ["both"]):
                     yield f"{name}-{mode}", variant, [binary, mode, str(args.reps), str(side), str(args.batch), variant]
-    for engine in ("gpu", "graph", "compile-graph"):
+    for engine in (("cpu",) if args.cpu else ("gpu", "graph", "compile-graph")):
         cmd = [sys.executable, "benchmarks/jepa_reference.py", engine, "--reps", str(args.reps),
                "--batch", str(args.batch), "--side", str(side)]
         yield f"torch-{engine}", "selected", cmd
-        if engine == "graph":
-            yield "torch-graph", "full", [*cmd, "--full"]
+        if engine in ("cpu", "graph"):
+            yield f"torch-{engine}", "full", [*cmd, "--full"]
 
 
 def verify(args, side, checks):
@@ -55,13 +55,15 @@ def verify(args, side, checks):
             if bad:
                 raise ValueError(f"{key} vs {reference} at {side**2} tokens failed for {bad} values")
 
+        reference = ("torch-cpu" if args.cpu else "torch-gpu", "selected")
         for key in paths:
             engine, variant = key
-            if key != ("torch-gpu", "selected"):
-                validate(key, ("torch-gpu", "selected"))
+            if key != reference:
+                validate(key, reference)
             if engine.endswith("-replay"):
                 validate(key, (engine.replace("-replay", "-gpu"), variant), exact=True)
-        validate(("mojo-replay", "selected"), ("mojo-replay", "full"))
+        candidate = "mojo-cpu" if args.cpu else "mojo-replay"
+        validate((candidate, "selected"), (candidate, "full"))
 
 
 def samples(data, batch, side, variant):
@@ -79,7 +81,7 @@ def samples(data, batch, side, variant):
     if expected != rows.keys() or any(len(row) != len(METRICS) for row in rows.values()):
         raise ValueError("incomplete JEPA measurements")
     for (mode, method), series in rows.items():
-        # Both invocations of the PyTorch graph run the same unmasked encoder.
+        # Both variants run the same unmasked encoder.
         if mode == "encoder" and variant == "full":
             continue
         yield mode, method, [series[k] for k in METRICS]
@@ -128,6 +130,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path, help="new .csv.gz path for timings and adjacent verification CSV")
     parser.add_argument("--binary", type=Path, default=Path("build/jepa-steps"))
+    parser.add_argument("--cpu", action="store_true", help="compare host implementations without graph replay")
     parser.add_argument("--before", type=Path, help="optional pre-optimization jepa-steps executable")
     parser.add_argument("--scratch", type=Path, help="temporary directory for binary snapshots")
     parser.add_argument("--sides", type=int, nargs="+", default=[8, 14, 24, 32])
