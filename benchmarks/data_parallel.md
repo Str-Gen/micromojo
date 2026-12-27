@@ -106,14 +106,25 @@ with two contexts. Peer, staged and automatic modes passed on two H200s.
 The isolated precompiled consumer passed on both hosts.
 
 The [JEPA check](../tests/test_jepa_pair.mojo) splits three images into
-shards of one and two, each with two target blocks per image. Two steps
-use different inputs. The local means are weighted by image count, since
+shards of one and two. The local means are weighted by image count, since
 all images have the same number of targets. The two replicas must agree
 exactly on gradients, AdamW moments, student parameters and momentum
 encoder weights. Each is also compared to a single full-query batch
-(`atol=2e-5`, `rtol=2e-4`). Automatic, peer and staged transport passed
-on two H200 NVLs on GPULab cluster 11. Automatic selected peer transfer.
-Each reduction exchanged 93,312 bytes across both directions.
+(`atol=2e-5`, `rtol=2e-4`). Each reduction exchanged 93,312 bytes
+across both directions.
+
+On two H200 NVLs on GPULab cluster 11, two steps with different inputs
+and two fixed target blocks passed with automatic, peer and staged
+transport. Automatic selected peer transfer.
+
+On two RTX PRO 4500 Blackwell GPUs on cluster 104, the extended check
+passed with automatic and explicit staging. We tested two quadrants
+and six strips per image. With six strips the predictor shares context
+projections. After two steps with fixed masks, two more steps redraw
+the targets. Consuming the same random stream in shard order must
+match a single draw for all three images, including every target ID.
+Automatic transport used pinned host staging on this pair.
+
 For a loss that depends on the entire batch, see the
 [LeJEPA example](lejepa.md#two-gpu-training). It combines statistics
 before differentiating and uses the same gradient exchange afterwards.
