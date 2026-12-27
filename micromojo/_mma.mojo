@@ -24,7 +24,7 @@ comptime _Packed = ArcPointer[DeviceBuffer[.float32]]
 
 
 @inline(.always)
-def _pack[dt: DType](
+def _pack[dt: DType, whole: Bool](
     src: _Input, dst: MutPointer[Scalar[dt], MutUntrackedOrigin],
     r: Int, k: Int, stride: Int, i: Int, transpose: Bool, padded: Int,
 ):
@@ -32,18 +32,29 @@ def _pack[dt: DType](
     var j = block_idx.x * _PACK
     var x, y = thread_idx.x, thread_idx.y
     var base = block_idx.z * r * k
+    # Extra column keeps transposed reads in distinct shared memory banks.
+    var tile = stack_allocation[dtype=.float32, address_space=.shared](row_major[_PACK, _PACK + 1]())
+    comptime if whole:
+        if transpose:
+            # Eight lanes move a row. Both axes are multiples of 32,
+            # including at batch boundaries, so all vectors stay aligned.
+            var row, col = y * 4 + x // 8, x % 8 * 4
+            var v = src.unsafe_offset(base + (j + row) * r + i + col).unsafe_load[width=4, alignment=16]()
+            comptime for p in range(4):
+                tile[row, col + p] = v[p]
+            barrier()
+            comptime for p in range(4):
+                v[p] = tile[col + p, row]
+            dst.unsafe_offset(base + (i + row) * k + j + col).unsafe_store[alignment=8](v.cast[dt]())
+            return
     comptime if dt == _BF:
-        if not transpose and k == stride and r == padded:
-            # With no padding the whole operand is contiguous. A 32x32
-            # tile becomes four adjacent elements per thread. The second
-            # operand starts its own block numbering at i == 0.
+        if whole or (not transpose and k == stride and r == padded):
+            # Without a transpose the whole operand is contiguous.
             var block = i // _PACK * grid_dim.x + block_idx.x
             var off = base + block * (_PACK * _PACK) + (y * _PACK + x) * 4
             var v = src.unsafe_offset(off).unsafe_load[width=4, alignment=16]()
             dst.unsafe_offset(off).unsafe_store[alignment=8](v.cast[dt]())
             return
-    # Extra column keeps transposed reads in distinct shared memory banks.
-    var tile = stack_allocation[dtype=.float32, address_space=.shared](row_major[_PACK, _PACK + 1]())
     if transpose:
         comptime for t in range(0, _PACK, 8):
             var value: Float32 = 0
@@ -64,7 +75,7 @@ def _pack[dt: DType](
 
 
 @__llvm_metadata(MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](256))
-def _operands[dt: DType](
+def _operands[dt: DType, whole: Bool](
     a: _Input, b: _Input, scratch: MutPointer[Float32, MutUntrackedOrigin],
     m: Int64, n: Int64, k: Int64, stride: Int64, ta: Int32, tb: Int32, padded: Int64,
 ):
@@ -73,10 +84,10 @@ def _operands[dt: DType](
     # SAFETY: both padded spans fit in the shared FP32 allocation.
     var x = scratch.unsafe_bitcast[Scalar[dt]]()
     if i < split:
-        _pack(a, x, Int(m), Int(k), Int(stride), i, Bool(ta), split)
+        _pack[dt, whole](a, x, Int(m), Int(k), Int(stride), i, Bool(ta), split)
     else:
         var y = x.unsafe_offset(grid_dim.z * split * Int(stride))
-        _pack(b, y, Int(n), Int(k), Int(stride), i - split, not Bool(tb), grid_dim.y * _PACK - split)
+        _pack[dt, whole](b, y, Int(n), Int(k), Int(stride), i - split, not Bool(tb), grid_dim.y * _PACK - split)
 
 
 @__llvm_metadata(MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(_THREADS)))
@@ -184,10 +195,17 @@ def _pack_pair[dt: DType = _BF](
     comptime assert dt == _BF or dt == .float32
     comptime slots = 2 if dt == _BF else 1
     var pair = d._storage[.float32](batches * (rows + cols) * depth // slots)
-    d.gpu_context().enqueue_function[_operands[dt]](
-        a, b, pair[], Int64(m), Int64(n), Int64(k), Int64(depth), Int32(ta), Int32(tb), Int64(rows),
-        grid_dim=(depth // _PACK, (rows + cols) // _PACK, batches), block_dim=(_PACK, 8),
-    )
+    # Specialize once per pair to keep the masked path's registers out
+    # of the unpadded kernel.
+    def enqueue[whole: Bool]() raises {imm}:
+        d.gpu_context().enqueue_function[_operands[dt, whole]](
+            a, b, pair[], Int64(m), Int64(n), Int64(k), Int64(depth), Int32(ta), Int32(tb), Int64(rows),
+            grid_dim=(depth // _PACK, (rows + cols) // _PACK, batches), block_dim=(_PACK, 8),
+        )
+    if dt == _BF and m == rows and n == cols and k == depth:
+        enqueue[True]()
+    else:
+        enqueue[False]()
     return pair^
 
 

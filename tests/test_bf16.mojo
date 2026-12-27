@@ -220,6 +220,8 @@ def check(device: Device) raises:
     products(device, 128, 128, 128)
     products(device, 67, 65, 101)
     products(device, 64, 128, 256)
+    # Whole 32×32 packing tiles, distinct dimensions and two batch offsets.
+    products(device, 128, 256, 320)
     products(device, 73, 99, 193)
     products(device, 421, 387, 193)
     # Independently padded batch strides on the wider Tensor Core tiles.
