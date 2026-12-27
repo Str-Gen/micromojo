@@ -79,19 +79,26 @@ def scores(rows, detail):
             start, gains, errors = [], [], []
             passed = 0
             baseline = engines.get("before-default" if engine == "default" else "before")
+            if engine == "replay" and "before-replay" in engines:
+                baseline = engines["before-replay"]
             for label, obs in engines[engine].items():
-                fast = min((v[label] for v in refs.values() if label in v), key=lambda r: r["median_ms"])
                 t = obs["median_ms"]
-                gains.append(fast["median_ms"] / t)
-                passed += obs["p95_ms"] <= 0.9 * fast["p95_ms"]
                 if baseline:
                     start.append(baseline[label]["median_ms"] / t)
-                errors.extend(abs(v[label]["loss"] - obs["loss"]) for v in refs.values() if label in v)
+                matched = [v[label] for v in refs.values() if label in v]
+                if not matched:
+                    if detail:
+                        print(" ", *label, f"{t:.5f} ms", "no reference")
+                    continue
+                fast = min(matched, key=lambda r: r["median_ms"])
+                gains.append(fast["median_ms"] / t)
+                passed += obs["p95_ms"] <= 0.9 * fast["p95_ms"]
+                errors.extend(abs(r["loss"] - obs["loss"]) for r in matched)
                 if detail:
                     print(" ", *label, f"{t:.5f} ms", fast["engine"], f"{gains[-1]:.3f}x")
             base = f"{stats.geometric_mean(start):.3f} {min(start):.3f}" if start else "n/a n/a"
-            print(*key, engine, base, f"{stats.geometric_mean(gains):.3f}", f"{passed}/{len(gains)}",
-                  f"{max(errors):.3g}")
+            ref = f"{stats.geometric_mean(gains):.3f}" if len(gains) == len(engines[engine]) else "n/a"
+            print(*key, engine, base, ref, f"{passed}/{len(gains)}", f"{max(errors):.3g}" if errors else "n/a")
 
 
 if __name__ == "__main__":

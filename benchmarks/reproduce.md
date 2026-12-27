@@ -137,9 +137,19 @@ python3 benchmarks/score.py build/steps.csv.gz --collect build/raw --summary bui
 python3 benchmarks/score.py --detail     # score the published raw windows
 ```
 
+For an existing CUDA environment use `cuda` in place of `rtx`. This profile
+uses the toolkit on `PATH`, the runtime on `LD_LIBRARY_PATH`, `DEV` for
+tinygrad (default `CUDA`) and `OMP_NUM_THREADS` for PyTorch (default 8).
+Point `--bin` at a directory containing `steps`, `replay` and `steps-before`.
+Pass `--replay-before path/to/old/replay` to score replay against a captured
+baseline. Without that option the historical score uses `steps-before` for
+both modes. With `--bf16`, use `steps-bf16` and `replay-bf16` and supply a
+mixed-precision replay baseline. Set `--reps` to change the number of calls
+per window for **every** engine in the run.
+
 The [runner](run_steps.py) fixes the tested thread counts, optimizer
 variants and affinity settings. It reverses then rotates program order.
-Each program runs four warm calls plus seven synchronized windows of two
+By default each program runs four warm calls plus seven synchronized windows of two
 calls, 18 updates total per training case. `warm_ms` includes all four calls
 and graph setup or lazy compilation. It excludes process start, ahead-of-time
 build, parameter creation and I/O. Framework caches can persist between runs.

@@ -7,8 +7,9 @@ import sys
 from pathlib import Path
 
 
-def schedule(profile, binaries, mixed):
-    gpu = profile in ("rtx", "metal")
+def schedule(profile, binaries, mixed, replay_before=None):
+    cuda = profile in ("rtx", "cuda")
+    gpu = cuda or profile == "metal"
     target = "gpu" if gpu else "cpu"
     suffix = "-bf16" if mixed else ""
     steps = binaries / ("steps" + suffix)
@@ -21,7 +22,9 @@ def schedule(profile, binaries, mixed):
     if not mixed:
         yield "before", [binaries / "steps-before", target], settings
     yield "eager", [steps, target], settings
-    if profile == "rtx":
+    if cuda:
+        if replay_before:
+            yield "before-replay", [replay_before], {}
         yield "replay", [binaries / ("replay" + suffix)], {}
 
     def reference(engine, opt, threads):
@@ -36,14 +39,18 @@ def schedule(profile, binaries, mixed):
         if profile == "rtx":
             runtime = Path(".pixi/envs/bench").resolve()
             env.update(LD_LIBRARY_PATH=str(runtime / "lib"), PATH=f"{runtime / 'bin'}:{os.environ['PATH']}")
+        elif profile == "cuda":
+            # Use the caller's CUDA toolkit, including its tinygrad backend.
+            env.update(DEV=os.getenv("DEV", "CUDA"))
         for opt in ("auto", "fused"):
             yield f"tinygrad-{opt}", [sys.executable, "benchmarks/reference.py", "tinygrad",
                                      target, "--optimizer", opt], env
-    if profile == "rtx":
+    if cuda:
+        threads = int(os.getenv("OMP_NUM_THREADS", "8")) if profile == "cuda" else 8
         for kind in ("graph", "torch", "compile", "compile-graph"):
             for opt in ("auto", "fused", "foreach"):
                 if opt != "foreach" or kind.endswith("graph"):
-                    yield reference(kind, opt, 8)
+                    yield reference(kind, opt, threads)
     elif profile == "metal":
         for opt in ("auto", "foreach", "fused"):
             yield reference("torch", opt, 4)
@@ -60,22 +67,27 @@ def schedule(profile, binaries, mixed):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("profile", choices=["ryzen", "intel", "m2cpu", "rtx", "metal"])
+    parser.add_argument("profile", choices=["ryzen", "intel", "m2cpu", "rtx", "cuda", "metal"])
     parser.add_argument("out", type=Path)
     parser.add_argument("--bin", type=Path, default=Path("build"))
     parser.add_argument("--trials", type=int, default=1)
+    parser.add_argument("--reps", type=int, default=2, help="steps per synchronized window")
+    parser.add_argument("--replay-before", type=Path, help="optional CUDA replay baseline executable")
     parser.add_argument("--bf16", action="store_true")
     parser.add_argument("--only", choices=["references", "candidate"])
     args = parser.parse_args()
-    if args.trials < 1 or (args.bf16 and args.profile != "rtx"):
-        parser.error("use positive trials and the rtx profile for BF16")
+    if min(args.trials, args.reps) < 1:
+        parser.error("use positive trial and repetition counts")
+    if (args.bf16 or args.replay_before) and args.profile not in ("rtx", "cuda"):
+        parser.error("use a CUDA profile for BF16 or replay")
     out = args.out / args.profile / ("bf16" if args.bf16 else "fp32")
     out.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, TORCHINDUCTOR_COMPILE_THREADS="4", PYTHONDONTWRITEBYTECODE="1",
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1",
                PYTORCH_ENABLE_MPS_FALLBACK="0", ALLOW_TF32="0", PARALLEL="4")
+    env.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "4")
     for key in ("MODULAR_ENABLE_AFFINITY", "MODULAR_THREAD_BUSY_WAIT_US", "DEV"):
         env.pop(key, None)
-    runs = list(schedule(args.profile, args.bin, args.bf16))
+    runs = list(schedule(args.profile, args.bin, args.bf16, args.replay_before))
     for trial in range(1, args.trials + 1):
         for name, cmd, settings in runs:
             group = "references" if cmd[0] == sys.executable else "candidate"
@@ -83,7 +95,8 @@ def main():
                 continue
             path = out / f"{name}.{trial}.csv"
             print(path, flush=True)
-            data = subprocess.check_output(cmd, env=env | settings)
+            reps = ["--reps", str(args.reps)] if group == "references" else [str(args.reps)]
+            data = subprocess.check_output(cmd + reps, env=env | settings)
             if data.count(b",loss,") != 15:
                 raise ValueError(f"{name} returned incomplete data")
             path.write_bytes(data)
