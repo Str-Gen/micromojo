@@ -707,8 +707,9 @@ all tokens at one time step can interact. Later actions and frames have
 zero gradient into earlier predictions. The rollout consumes a supplied
 action and state at every step and feeds back its own visual predictions.
 It reuses the keys and values of earlier steps and computes only the
-current visual queries. Appending to the prefix keeps gradients through
-both the previous predictions and their attention inputs. The
+current visual queries. Training keeps gradients through both previous
+predictions and their attention inputs. Inside `no_grad()`, the model
+preallocates keys and values for all action steps. The
 [rollout benchmark](benchmarks/jepa.md#action-conditioned-rollout) compares that path with
 recomputing each prefix.
 

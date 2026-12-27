@@ -185,6 +185,9 @@ struct VisionBlock(Copyable):
             q, k, v, heads=self.heads,
             causal=causal_block > 0, causal_block_size=max(causal_block, 1),
         )
+        return self.finish[compute](residual, context)
+
+    def finish[compute: DType = .float32](self, residual: F32, context: F32) raises -> F32:
         var z = context.matmul[compute](self.out_proj, bias=residual.copy())
         return gelu(layer_norm(z).matmul[compute](self.up)).matmul[compute](self.down, bias=z.copy())
 

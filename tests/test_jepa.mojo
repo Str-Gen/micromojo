@@ -174,6 +174,9 @@ def conditioning(d: Device) raises:
         _ = model(x)
     var first = x.narrow(1, 0, 1)
     var rolled = model(first)
+    with d.no_grad():
+        close(model(first), rolled)
+        close(model(first), model._rollout(first, preallocate=False))
     close(rolled.select(1, 0), y.select(1, 0))
     model.rollout = False
     var history = F32.cat([first.copy(), rolled.narrow(1, 0, 2)], axis=1)

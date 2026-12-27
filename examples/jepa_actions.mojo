@@ -1,7 +1,7 @@
 """A small V-JEPA 2-AC style predictor over frozen, per-frame visual features."""
 
 from micromojo import Device, RNG
-from micromojo.nn import layer_norm
+from micromojo.nn import KVCache, layer_norm
 from jepa import PatchGrid, VisionBlock, weight
 from ramp_common import F32, Model
 
@@ -58,12 +58,17 @@ struct ActionPredictor(Model):
         var y = self.block(x, x, causal_block=step).reshape([b, t, step, hidden])
         return layer_norm(y.narrow(2, 2, self.patches)) @ self.head
 
-    def _rollout(self, first: F32) raises -> F32:
+    def _rollout(self, first: F32, *, preallocate: Bool = True) raises -> F32:
         """Project each step once. Preserve all gradient paths through the prefix."""
         var conditions = F32.stack([self.actions @ self.action_proj, self.states @ self.state_proj], 2)
         var frame = first.select(1, 0)
         var keys: Optional[F32] = None
         var values: Optional[F32] = None
+        var cache: Optional[KVCache] = None
+        if preallocate and not first.device().grad_enabled():
+            cache = KVCache(
+                first.shape()[0], (self.patches + 2) * self.actions.shape()[1], self.head.shape()[0], first.device(),
+            )
         var predictions = List[F32]()
         for t in range(self.actions.shape()[1]):
             var tokens = F32.cat([conditions.select(1, t), frame @ self.visual_proj], 1)
@@ -71,18 +76,24 @@ struct ActionPredictor(Model):
             var h = layer_norm(x)
             var k = h @ self.block.k
             var v = h @ self.block.v
-            if t:
-                # Functional appends keep earlier buffers alive for backward.
-                k = F32.cat([keys.value().copy(), k^], 1)
-                v = F32.cat([values.value().copy(), v^], 1)
             # Every key in the prefix is visible to the last frame. Only
             # its visual queries contribute to the next prediction.
             var q = h.narrow(1, 2, self.patches) @ self.block.q
-            var y = self.block.attend(x.narrow(1, 2, self.patches), q, k, v)
+            var residual = x.narrow(1, 2, self.patches)
+            var y: F32
+            if cache:
+                cache.value().append(k, v)
+                y = self.block.finish(residual, cache.value().attend(q, heads=self.block.heads))
+            else:
+                # Functional appends keep earlier buffers alive for backward.
+                if t:
+                    k = F32.cat([keys.value().copy(), k^], 1)
+                    v = F32.cat([values.value().copy(), v^], 1)
+                y = self.block.attend(residual, q, k, v)
+                keys = k^
+                values = v^
             frame = layer_norm(y) @ self.head
             predictions.append(frame.copy())
-            keys = k^
-            values = v^
         return F32.stack(predictions, 1)
 
     def __call__(self, x: F32) raises -> F32:
