@@ -27,6 +27,29 @@ compiler caches that load shared objects need an executable filesystem.
 The [JEPA runner](jepa.md#reproducing-the-image-runs) takes a scratch
 directory and removes each grid's snapshots before starting the next one.
 
+On the [Blackwell worker](blackwell.md) we used
+`pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime`. The two GPUs shared
+one environment. With no project mount, the short-lived checks and
+small RGB fixtures fit in the job's 28 GiB shared-memory filesystem.
+Allow for those pages in the job's RAM budget. Keep the executable
+caches in a single working directory. For example, on that worker
+we used the following layout before building and running the sweeps.
+
+```bash
+mkdir -p /dev/shm/rattler
+export RATTLER_CACHE_DIR=/dev/shm/rattler
+export TORCHINDUCTOR_CACHE_DIR="$PWD/../ti"
+export TRITON_CACHE_DIR="$PWD/../triton"
+pixi install --locked
+du -sh "$PWD" "$RATTLER_CACHE_DIR"
+df -h "$PWD" /dev/shm
+```
+
+Pass `--scratch /dev/shm` to the image, precision and streaming
+runners on this setup. Check both the working tree and the caches
+between sweeps. Free space reported for the host volume alone cannot
+tell you how close the container is to its writable-layer limit.
+
 ## Build and verify
 
 ```sh
