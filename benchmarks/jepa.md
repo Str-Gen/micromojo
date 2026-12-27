@@ -22,6 +22,32 @@ keeps the global batch fixed. See also the [attention kernels](h200.md#exact-fp3
 
 ## Image prediction
 
+### FP32 at a glance
+
+Each entry gives **throughput relative to PyTorch** as a geometric
+mean of per-case median ratios, followed by the number of medians
+won. The GPU rows compare replay with the fastest measured PyTorch
+variant for each case. The Xeon rows compare eager execution on
+three physical cores. Inference counts both the unmasked encoder
+and masked prediction. The p95 column counts cases reaching at
+most 90% of the matched reference's p95.
+
+| Worker | Images | Widths | Train | Infer | p95 train / infer |
+|---|---:|---|---:|---:|---:|
+| [H200 NVL](#h200-nvl) | 1 | 128 | 1.698×, 4/4 | 1.651×, 8/8 | 4/4 · 8/8 |
+| H200 NVL | 4 | 128 | 1.320×, 5/5 | 1.264×, 10/10 | 5/5 · 10/10 |
+| [A100 PCIe](#matched-comparison-after-tuning-on-a100) | 4 | 128, 384, 768 | 1.091×, 5/9 | 0.997×, 7/18 | 4/9 · 5/18 |
+| [RTX PRO 4500](#short-attention-in-the-full-image-model) | 4 | 128, 384, 768 | 1.543×, 9/9 | 1.193×, 16/18 | 9/9 · 12/18 |
+| [Xeon Platinum 8168](#xeon-platinum-8168) | 1 | 128 | 1.859×, 4/4 | 1.263×, 8/8 | 4/4 · 8/8 |
+| Xeon Platinum 8168 | 4 | 128 | 1.118×, 2/4 | 1.218×, 6/8 | 1/4 · 4/8 |
+
+Use the linked sections for exact revisions, patch counts and absolute
+times. The grids differ across workers. These are short, synthetic
+training and inference measurements. They do not measure convergence
+or representation quality.
+
+### Workload and timing
+
 The [model](../examples/jepa.mojo) sees 48 values per patch. By default
 it has a 128-wide encoder and a 64-wide predictor, each with a single
 two-head Transformer block. Each image hides two opposite quadrants. The student
@@ -341,6 +367,61 @@ on GEMM after both changes. Its span fell by only 1.5%.
 
 ```sh
 python -S benchmarks/graph_trace.py benchmarks/results/a100-graph-*.tsv.gz --replays 18
+```
+
+#### Matched comparison after tuning on A100
+
+[Raw windows](results/a100-jepa-repeat.csv.gz) · [Numerical checks](results/a100-jepa-repeat.checks.csv)
+
+The [short attention](a100.md#short-attention) and [FP32 panel](a100.md#partial-rows-in-fp32)
+changes brought training on 196 patches from 1.303 ms to 1.132 ms
+at width 384 and from 3.046 ms to 2.553 ms at width 768. PyTorch
+took 1.175 ms and 2.400 ms respectively. The wider model still
+spent most of its time in [matrix products](#a100-kernel-trace-at-196-patches).
+
+Cells give **control / updated / fastest PyTorch** median µs for a
+batch of four. The last column gives the updated training p95.
+The control is `9fe4d68` and the update is `cc1b414`. Both use
+replay with selected queries. Each reference is the fastest measured
+combination of eager, CUDA graph or compiled graph execution with
+selected or full queries. TF32 was disabled throughout.
+
+| Width | Patches | Encoder | Predict | Train | Train p95 |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 64 | 58.40 / 58.39 / 67.42 | 110.11 / 110.20 / 129.27 | 376.57 / 376.22 / 523.16 | 376.91 |
+| 128 | 196 | 76.42 / 76.38 / 98.60 | 132.97 / 132.12 / 160.32 | 519.54 / 502.87 / 655.16 | 503.13 |
+| 128 | 576 | 161.60 / 161.55 / 178.14 | 202.90 / 202.80 / 236.24 | 805.32 / 805.79 / 975.52 | 806.13 |
+| 384 | 64 | 119.82 / 113.95 / 109.30 | 176.24 / 176.75 / 178.99 | 649.99 / 647.34 / 755.77 | 647.75 |
+| 384 | 196 | 242.21 / 241.76 / 217.21 | 325.46 / 301.08 / 266.17 | 1,303.38 / 1,132.13 / 1,174.58 | 1,132.62 |
+| 384 | 576 | 568.17 / 569.61 / 478.17 | 545.85 / 546.00 / 497.18 | 2,237.53 / 2,237.67 / 2,104.80 | 2,239.40 |
+| 768 | 64 | 276.88 / 263.54 / 260.18 | 327.80 / 325.46 / 301.67 | 1,304.97 / 1,282.84 / 1,254.51 | 1,283.52 |
+| 768 | 196 | 694.58 / 687.09 / 575.81 | 707.13 / 647.15 / 584.81 | 3,045.84 / 2,552.77 / 2,400.05 | 2,555.26 |
+| 768 | 576 | 1,635.72 / 1,652.75 / 1,514.28 | 1,406.97 / 1,409.59 / 1,313.67 | 5,604.28 / 5,632.44 / 5,367.14 | 5,633.27 |
+
+Relative to the control, replay improved **1.042×** in training
+and **1.015×** in inference by geometric mean. The largest slowdown
+was 1.04% in the 768-wide encoder at 576 patches. Relative to the
+fastest PyTorch variant, training reached **1.091×** with 5/9 median
+wins and inference **0.997×** with 7/18. Four training cases and five
+inference cases met the p95 goal. Compiled graphs won every PyTorch
+comparison. At width 128, micromojo won all nine medians. At width
+768, PyTorch won all nine.
+
+All 5,009,695,080 numerical comparisons passed, including 1,007,931,464
+bitwise comparisons of Mojo eager and replay. The maximum absolute
+difference was below `6.11e-6` overall and below `2.51e-6` across
+the 251,982,866 values in the selected versus full comparison.
+
+To repeat, use [the image runner](#reproducing-the-image-runs) with
+GPULab cluster 101, CPUs 43 and 91 and PyTorch 2.8.0+cu126. Use the
+`cc1b414` Mojo harness with both packages. Run each width separately
+with `--sides 8 14 24 --batch 4 --reps 16 --trials 3` and
+`--scratch /dev/shm`. The 768 run used the runner at `9fe4d68`.
+Widths 128 and 384 used `abdb02d`, which releases the snapshots after
+each comparison. Both runners issue the same timing commands.
+
+```sh
+python -S benchmarks/run_jepa.py benchmarks/results/a100-jepa-repeat.csv.gz --score
 ```
 
 ### RTX PRO 4500 Blackwell
