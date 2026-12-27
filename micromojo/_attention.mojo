@@ -6,7 +6,7 @@ from max.gpu import WARP_SIZE
 from max.gpu.primitives import block, warp
 from .device import Ptr, _load, _merge, _store
 from .tensor import CUSTOM, Tensor
-from ._tiled_attention import try_tiled
+from ._tiled_attention import _causal_range, try_tiled
 
 comptime F = Tensor[.float32]
 
@@ -47,21 +47,6 @@ def _dots[width: Int, team: Int, w: Int, depth: Int](
             s = warp.lane_group_sum[num_lanes=team](s)
         result[i] = s
     return result
-
-
-@inline(.always)
-def _causal_range[by_key: Bool](pos: Int, outer: Int, inner: Int, window: Int, group: Int) -> Tuple[Int, Int]:
-    # Q occupies the suffix of K. Every query in a time block can see
-    # every key in that block, including a partial last block.
-    var edge = pos + inner - outer
-    comptime if by_key:
-        var first = edge - pos % group if group > 1 else edge
-        return max(0, first), edge + min(window, inner - edge) if window else inner
-    else:
-        var stop = edge + 1
-        if group > 1:
-            stop += min(inner - stop, group - 1 - edge % group)
-        return max(0, stop - window) if window else 0, stop
 
 
 def online[width: Int, pack: Int = 1](
@@ -137,7 +122,9 @@ def online[width: Int, pack: Int = 1](
                     ps[unsafe_offset=r * 3] = m[p]
                     ps[unsafe_offset=r * 3 + 1] = 1 / denom[p]
 
-    if not try_tiled[width, False](q, k, v, y, y, y, y, stats, heads, causal=causal, write=True, second=tracked):
+    if not try_tiled[width, False](
+        q, k, v, y, y, y, y, stats, heads, causal=causal, window=window, group=causal_block_size, write=True, second=tracked,
+    ):
         q.node[].device.rows[block_threshold=8192](rows // pack, d * (min(window, s) if window else s), forward)
     if not tracked:
         return y^
@@ -249,7 +236,7 @@ def _backward[width: Int, pack: Int](y: F, dy: F, inputs: List[F]) raises -> Lis
                         _store(gv, r, d, col, av[p])
 
         if not try_tiled[width, True, by_key](
-            q, k, v, y, dy, dk if by_key else dq, dv, stats, heads, causal=causal,
+            q, k, v, y, dy, dk if by_key else dq, dv, stats, heads, causal=causal, window=window, group=causal_block_size,
             write=need_k if by_key else need_q, second=by_key and need_v,
         ):
             y.node[].device.rows[block_threshold=8192](count, d * (min(window, inner) if window else inner), visit)

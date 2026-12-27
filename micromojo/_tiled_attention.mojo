@@ -1,10 +1,10 @@
-"""Shared-memory tiles for full FP32 attention on NVIDIA Ampere and newer."""
+"""Shared-memory tiles for full, causal and windowed FP32 attention on NVIDIA Ampere and newer."""
 
 from std.bit import log2_floor
-from std.math import ceildiv, exp, sqrt
+from std.math import ceildiv, exp, inf, sqrt
 from std.memory import stack_allocation
 from std.utils import StaticTuple
-from max.gpu import barrier, block_idx, thread_idx
+from max.gpu import barrier, block_idx, grid_dim, thread_idx
 from max.gpu.memory import AddressSpace, async_copy, async_copy_commit_group, async_copy_wait_group
 from max.gpu.primitives import warp
 from max.gpu.host import DeviceAttribute
@@ -17,6 +17,21 @@ comptime _Read = ImmPointer[Float32, ImmUntrackedOrigin]
 comptime _Write = MutPointer[Float32, MutUntrackedOrigin]
 comptime _Tile = MutPointer[Float32, MutUntrackedOrigin, address_space=AddressSpace.shared]
 comptime _Vec = SIMD[.float32, 4]
+
+
+@inline(.always)
+def _causal_range[by_key: Bool](pos: Int, outer: Int, inner: Int, window: Int, group: Int) -> Tuple[Int, Int]:
+    # Q occupies the suffix of K. Every query in a time block can see
+    # every key in that block, including a partial last block.
+    var edge = pos + inner - outer
+    comptime if by_key:
+        var first = edge - pos % group if group > 1 else edge
+        return max(0, first), edge + min(window, inner - edge) if window else inner
+    else:
+        var stop = edge + 1
+        if group > 1:
+            stop += min(inner - stop, group - 1 - edge % group)
+        return max(0, stop - window) if window else 0, stop
 
 
 @inline(.always)
@@ -70,9 +85,9 @@ def _accumulate[d: Int, r: Int, reuse: Bool = True](
                 acc[i] = values[j].fma(_Vec(a[j]), acc[i])
 
 
-def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool](
+def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Bool](
     q: _Read, k: _Read, v: _Read, y: _Read, g: _Read, dst: _Write, dv: _Write, stats: _Write,
-    t: Int64, s: Int64, h: Int64, kv: Int64, write: Int32, second: Int32,
+    t: Int64, s: Int64, h: Int64, kv: Int64, write: Int32, second: Int32, group: Int64, window: Int64,
 ):
     # A block owns size output rows of one head. A team of d/4 lanes
     # updates r rows of four output features per lane. The extra four
@@ -82,8 +97,22 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool](
     comptime scale = Float32(1 / sqrt(Float64(d)))
     var outer, inner = (Int(s), Int(t)) if by_key else (Int(t), Int(s))
     var sources, targets = (Int(kv), Int(h)) if by_key else (Int(h), Int(kv))
-    var batch, tile = divmod(block_idx.x, ceildiv(outer, size) * sources)
-    var index, head = divmod(tile, sources)
+    var batch: Int
+    var index: Int
+    var head: Int
+    var count = ceildiv(outer, size)
+    comptime if masked:
+        # Schedule the longest rows first across all batches and heads.
+        # Keys visit the triangle in the opposite direction from queries.
+        var span = grid_dim.x // count
+        index = block_idx.x // span
+        batch, head = divmod(block_idx.x % span, sources)
+        comptime if not by_key:
+            index = count - index - 1
+    else:
+        var tile: Int
+        batch, tile = divmod(block_idx.x, count * sources)
+        index, head = divmod(tile, sources)
     var start = index * size
     var base = (batch * outer + start) * sources + head
     var first = batch * inner * targets + head * targets // sources
@@ -106,16 +135,32 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool](
         if not write:
             return
 
+    # Each tile visits the union of its rows' intervals. A team's
+    # individual bounds mask the partial tiles before online softmax.
+    # The first slice intersects every query interval, even with a
+    # narrow window. Key intervals can be empty for a short suffix.
+    comptime assert size <= d
+    var lo, hi = 0, inner
+    var left = StaticTuple[Int, r](fill=0)
+    var right = StaticTuple[Int, r](fill=inner)
+    comptime if masked:
+        lo, _ = _causal_range[by_key](start, outer, inner, Int(window), Int(group))
+        _, hi = _causal_range[by_key](min(start + size, outer) - 1, outer, inner, Int(window), Int(group))
+        comptime for i in range(r):
+            var pos = min(start + row + i, outer - 1)
+            left[i], right[i] = _causal_range[by_key](pos, outer, inner, Int(window), Int(group))
+
     # Keep (Q, dY) local for dQ or (K, V) for dK and dV. The latter
     # sweeps all the query heads sharing this head's keys and values.
-    _load[size, d, threads](k if by_key else q, a, base, sources, outer - start)
+    if not (masked and by_key) or lo < hi:
+        _load[size, d, threads](k if by_key else q, a, base, sources, outer - start)
+        comptime if backward:
+            _load[size, d, threads](v if by_key else g, local, base, sources, outer - start)
+        async_copy_commit_group()
     var m, total = SIMD[.float32, r](0), SIMD[.float32, r](0)
-    comptime if backward:
-        _load[size, d, threads](v if by_key else g, local, base, sources, outer - start)
-    async_copy_commit_group()
     var acc, av = StaticTuple[_Vec, r](fill=0), StaticTuple[_Vec, r](fill=0)
     for copy in range(targets // sources if by_key else 1):
-        for begin in range(0, inner, d):
+        for begin in range(lo, hi, d):
             var src = first + copy + begin * targets
             _load[d, d, threads](q if by_key else k, b, src, targets, inner - begin)
             # Overlap the forward score calculation with the V copy.
@@ -138,7 +183,8 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool](
                             base + min(row + i, outer - start - 1) * sources
                         )
                         var p = exp((scores[i][j] - stats[unsafe_offset=idx * 3]) * scale) * stats[unsafe_offset=idx * 3 + 1]
-                        scores[i][j] = p if begin + col < inner else Float32(0)
+                        var keep = begin + col < right[i] and (not masked or begin + col >= left[i])
+                        scores[i][j] = p if keep else Float32(0)
                         if write:
                             dp[i][j] = scores[i][j] * (dp[i][j] - stats[unsafe_offset=idx * 3 + 2]) * scale
                 if write:
@@ -147,19 +193,20 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool](
                     _accumulate[d, r](av, scores, tmp, c, row, lane)
             else:
                 comptime for i in range(r):
+                    comptime for j in range(4):
+                        var col = begin + lane + j * team
+                        if col >= right[i] or (masked and col < left[i]):
+                            scores[i][j] = -inf[DType.float32]()
                     var peak = scores[i].reduce_max()
                     comptime for l in range(log2_floor(team)):
                         peak = max(peak, warp.shuffle_xor(peak, UInt32(1 << l)))
-                    if begin:
+                    if begin != lo:
                         peak = max(m[i], peak)
                         var factor = exp((m[i] - peak) * scale)
                         acc[i] *= factor
                         total[i] *= factor
                     m[i] = peak
                     scores[i] = exp((scores[i] - peak) * scale)
-                    comptime for j in range(4):
-                        if begin + lane + j * team >= inner:
-                            scores[i][j] = 0
                     total[i] += scores[i].reduce_add()
                 async_copy_wait_group(0)
                 # K is dead for this slice. Reuse its tile for probabilities.
@@ -181,21 +228,26 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool](
 
 
 def _launch[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool](
-    q: F, k: F, v: F, y: F, g: F, dst: F, dv: F, stats: F, heads: Int, write: Bool, second: Bool,
+    q: F, k: F, v: F, y: F, g: F, dst: F, dv: F, stats: F, heads: Int,
+    write: Bool, second: Bool, group: Int, window: Int,
 ) raises:
     ref shape = q.node[].shape
     var t, s = shape[1], k.node[].shape[1]
     var kv = k.node[].shape[2] // d
     var tiles = (ceildiv(s, size) * kv if by_key else ceildiv(t, size) * heads) * shape[0]
-    q.device().gpu_context().enqueue_function[_kernel[d, size, r, backward, by_key]](
-        q.node[].buf[], k.node[].buf[], v.node[].buf[], y.node[].buf[], g.node[].buf[], dst.node[].buf[],
-        dv.node[].buf[], stats.node[].buf[], Int64(t), Int64(s), Int64(heads), Int64(kv), Int32(write), Int32(second),
-        grid_dim=tiles, block_dim=size // r * (d // 4),
-    )
+    comptime for masked in range(2):
+        if Bool(group) == Bool(masked):
+            q.device().gpu_context().enqueue_function[_kernel[d, size, r, backward, by_key, Bool(masked)]](
+                q.node[].buf[], k.node[].buf[], v.node[].buf[], y.node[].buf[], g.node[].buf[], dst.node[].buf[],
+                dv.node[].buf[], stats.node[].buf[], Int64(t), Int64(s), Int64(heads), Int64(kv), Int32(write), Int32(second),
+                Int64(group), Int64(window),
+                grid_dim=tiles, block_dim=size // r * (d // 4),
+            )
 
 
 def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
-    q: F, k: F, v: F, y: F, g: F, dst: F, dv: F, stats: F, heads: Int, *, causal: Bool, write: Bool, second: Bool,
+    q: F, k: F, v: F, y: F, g: F, dst: F, dv: F, stats: F, heads: Int, *,
+    causal: Bool, window: Int, group: Int, write: Bool, second: Bool,
 ) raises -> Bool:
     """Select the same score schedule for the forward pass and both VJPs.
 
@@ -205,7 +257,7 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
     comptime if d not in (32, 64) or not gpu_target_available():
         return False
     elif default_accelerator()._is_sm_8x_or_newer():
-        if causal or not q.node[].device.is_gpu or min(q.node[].shape[1], k.node[].shape[1]) < 128:
+        if not q.node[].device.is_gpu or min(q.node[].shape[1], k.node[].shape[1]) < 128 or 0 < window < d:
             return False
         # A block consumes 16 rows. Keep independent rows when there
         # would be too little work to occupy the device.
@@ -213,9 +265,12 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
         var rows = q.numel() // d
         if rows < (8 if d == 64 else 16) * sms or not rows:
             return False
-        if not backward and rows > 32 * sms:
-            _launch[d, 32, 4, False, False](q, k, v, y, g, dst, dv, stats, heads, write, second)
+        # Shorter blocks balance a causal triangle. Wide forward tiles
+        # can amortize the same K/V reads for full or fixed windows.
+        var block = group if causal else 0
+        if not backward and rows > 32 * sms and (not causal or (window and d == 64)):
+            _launch[d, 32, 4, False, False](q, k, v, y, g, dst, dv, stats, heads, write, second, block, window)
         else:
-            _launch[d, 16, 2, backward, by_key](q, k, v, y, g, dst, dv, stats, heads, write, second)
+            _launch[d, 16, 2, backward, by_key](q, k, v, y, g, dst, dv, stats, heads, write, second, block, window)
         return True
     return False

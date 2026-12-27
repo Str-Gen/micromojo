@@ -52,6 +52,22 @@ def equal_keys(device: Device) raises:
         close(v.grad(), F.full(v.shape(), 4 * 277 / 135.0, device))
 
 
+def future_peaks(device: Device) raises:
+    # Every excluded future logit exceeds the allowed maximum by at
+    # least 800. Including it in the online maximum would lose all mass.
+    var shape: List[Int] = [5, 257, 64]
+    var q = F.full(shape.copy(), 1, device, requires_grad=True)
+    var positions = [Float32(i // 64 % 257) for i in range(q.numel())]
+    var k = F([i * 100 for i in positions], shape.copy(), device, requires_grad=True)
+    var v = F([i / 256 for i in positions], shape.copy(), device, requires_grad=True)
+    var y = scaled_dot_product_attention(q, k, v, causal=True, window=64)
+    close(y, v)
+    y.sum().backward()
+    close(q.grad(), F.full(shape.copy(), 0, device))
+    close(k.grad(), F.full(shape.copy(), 0, device))
+    close(v.grad(), F.full(shape.copy(), 1, device))
+
+
 def compare(
     device: Device, t: Int, s: Int, d: Int, causal: Bool, window: Int = 0,
     only: Int = -1, heads: Int = 1, kv: Int = 1, group: Int = 1,
@@ -116,6 +132,12 @@ def check(device: Device) raises:
     compare(device, 513, 512, 64, False)
     if device.is_gpu:
         equal_keys(device)
+        future_peaks(device)
+        compare(device, 293, 419, 32, True, heads=4, kv=2, group=67)
+        compare(device, 555, 643, 64, True, heads=4, kv=2)
+        compare(device, 293, 611, 32, True, 64, heads=4, kv=2)
+        compare(device, 555, 871, 64, True, 129, heads=4, kv=2)
+        compare(device, 293, 419, 32, True, heads=4, kv=2, group=9999)
         compare(device, 293, 199, 32, False, heads=4, kv=2)
         compare(device, 555, 257, 64, False, heads=4, kv=2)
     compare(device, 65, 65, 64, True, 1)
@@ -138,6 +160,7 @@ def check(device: Device) raises:
         compare(device, 5, 11, 7, True, 2, only=only, heads=4)
         compare(device, 69, 73, 128, True, only=only)
         if device.is_gpu:
+            compare(device, 193, 237, 64, True, only=only, heads=4, kv=2, group=19)
             compare(device, 512, 512, 64, False, only=only)
             compare(device, 193, 157, 64, False, only=only, heads=4, kv=2)
     var q = F.full([1, 2, 4], 1024, device)
