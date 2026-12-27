@@ -124,7 +124,7 @@ def _outer_kernel(
 
 
 @__llvm_metadata(MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(_threads[size, vec, transpose_a, wide, height])))
-def _gemm_kernel[transpose_a: Bool, transpose_b: Bool, vec: Bool, size: Int, wide: Bool, height: Int](
+def _gemm_kernel[transpose_a: Bool, transpose_b: Bool, vec: Bool, size: Int, wide: Bool, height: Int, bounded: Bool](
     a: _Read, b: _Read, c: _Write, partial: _Write,
     m: Int64, n: Int64, k: Int64, alpha: Float32, beta: Float32, prior: _Write,
     dp_tiles: Int64, tail_tiles: Int64, k_chunk: Int64,
@@ -148,7 +148,7 @@ def _gemm_kernel[transpose_a: Bool, transpose_b: Bool, vec: Bool, size: Int, wid
     var batch, tile_m, tile_n = _tile_coords(tile, ceildiv(rows, height), ceildiv(cols, size))
     var a_base, b_base, c_base = batch * rows * depth, batch * depth * cols, batch * rows * cols
     var row0, col0 = tile_m * height, tile_n * size
-    _multiply_tile[transpose_a, transpose_b, vec, size, wide, height](
+    _multiply_tile[transpose_a, transpose_b, vec, size, wide, height, bounded](
         a, b, c, partial, a_base, b_base, c_base, rows, cols, depth, row0, col0, k_start, k_stop, piece, alpha, beta, prior,
     )
 
@@ -156,7 +156,7 @@ def _gemm_kernel[transpose_a: Bool, transpose_b: Bool, vec: Bool, size: Int, wid
 @inline(.always)
 def _multiply_tile[
     transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size: Int = _TILE,
-    wide: Bool = False, height: Int = _height[size],
+    wide: Bool = False, height: Int = _height[size], bounded: Bool = False,
 ](
     a: _Read, b: _Read, c: _Write, partial: _Write, a_base: Int, b_base: Int, c_base: Int,
     rows: Int, cols: Int, depth: Int, row0: Int, col0: Int, var k_start: Int, k_stop: Int,
@@ -167,7 +167,7 @@ def _multiply_tile[
     comptime small = size <= _TILE
     # On SM120, an incomplete row panel can keep the vector loads of B.
     # The 8×16 register tile still requires full rows for contiguous A.
-    comptime tail_rows = default_accelerator()._is_sm_120x() and not transpose_a and not small and not wide
+    comptime tail_rows = default_accelerator()._is_sm_120x() and not transpose_a and not wide and (size == 128 or bounded)
     comptime edge = 8 if size == 128 else 4
     comptime pipelined = default_accelerator()._is_sm_8x_or_newer()
     # The wide schedule doubles the thread tile from 8×8 to 8×16.
@@ -501,8 +501,8 @@ def gpu_gemm[ta: Bool, tb: Bool](
         return Bool(bias)
     var tiles = ceildiv(m, _TILE) * ceildiv(n, _TILE) * batches
 
-    def launch[vec: Bool, size: Int, wide: Bool = False, height: Int = _height[size]]() raises {imm} -> Bool:
-        comptime kernel = _gemm_kernel[ta, tb, vec, size, wide, height]
+    def launch[vec: Bool, size: Int, wide: Bool = False, height: Int = _height[size], bounded: Bool = False]() raises {imm} -> Bool:
+        comptime kernel = _gemm_kernel[ta, tb, vec, size, wide, height, bounded]
         comptime threads = _threads[size, vec, ta, wide, height]
         var blocks = ceildiv(m, height) * ceildiv(n, size) * batches
         # Split the last partial wave. Larger blocks use more registers per SM.
@@ -586,6 +586,10 @@ def gpu_gemm[ta: Bool, tb: Bool](
         var filled = panels <= 2 * sms or (not tb and 7 * sms <= 2 * panels <= 8 * sms)
         comptime minimum = 6 if sm120 else 7
         if aligned and minimum * sms <= 4 * panels <= 24 * sms and 32 <= k <= 1024 and (short or filled):
+            # Keep unconditional async copies for complete 32×64 panels.
+            comptime if tail_rows:
+                if m % _height[64]:
+                    return launch[True, 64, bounded=True]()
             return launch[True, 64]()
         if k and (tiles > 4 * sms or (k > 1024 and tiles > sms)):
             comptime row_alignment = 1 if tail_rows else (4 if ta else 128)
