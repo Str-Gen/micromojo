@@ -44,7 +44,7 @@ def check(device: Device) raises:
         compare(a, z, a.sum() / Float64(a.numel()), F.full([], 3.25, device))
     with assert_raises():
         _ = F.full([2, 0], 0, device).mean(1)
-    for n in [1, 2, 7, 16, 31, 32, 63, 128, 257, 511, 512, 513, 1024, 4099, 32001]:
+    for n in [1, 2, 7, 16, 31, 32, 63, 64, 65, 127, 128, 129, 256, 257, 511, 512, 513, 1024, 4099, 32001]:
         var x = rng.uniform([2, 3, n], -2, 2, device)
         var g = rng.uniform(x.shape(), -1, 1, device, requires_grad=False)
         var centered = x - x.mean(-1, keepdim=True)

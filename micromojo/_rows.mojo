@@ -2,12 +2,44 @@
 
 from std.sys import simd_width_of
 from std.math import ceildiv, exp, log, sqrt
-from .device import ptr
+from max.gpu import WARP_SIZE
+from max.gpu.primitives import warp
+from .device import Ptr, ptr
 from .tensor import CUSTOM, EXP, MAX, MUL, SQUARE, SUM, Tensor, _reduce_row
 
 comptime F = Tensor[.float32]
 comptime I = Tensor[.int32]
 comptime LOG_PROBS, RMS, LAYER, L2, PROBS = 0, 1, 2, 3, 4
+
+
+@inline(.always)
+def _warp_norm[kind: Int, lanes: Int, backward: Bool](
+    src: Ptr[.float32], seed: Ptr[.float32], dst: Ptr[.float32], inv: Ptr[.float32],
+    row: Int, lane: Int, cols: Int, factor: Float32, epsilon: Float32 = 0, save: Bool = False,
+) -> Bool:
+    # Keep one full row in registers across both reductions and the store.
+    # Every row starts at a multiple of the vector's alignment.
+    comptime if lanes > 1 and lanes == WARP_SIZE and kind != LOG_PROBS and kind != PROBS:
+        comptime for i in range(2):
+            comptime w = 2 << i
+            if cols == lanes * w:
+                var off = row * cols + lane * w
+                var x = src.unsafe_offset(off).unsafe_load[width=w, alignment=4 * w]()
+                comptime if backward:
+                    var g = seed.unsafe_offset(off).unsafe_load[width=w, alignment=4 * w]()
+                    var dot = warp.sum((x * g).reduce_add()) * factor
+                    var mean = warp.sum(g.reduce_add()) * factor if kind == LAYER else Float32(0)
+                    x = (g - mean - dot * x) * inv[unsafe_offset=row]
+                else:
+                    comptime if kind == LAYER:
+                        x -= warp.sum(x.reduce_add()) * factor
+                    var scale = 1 / sqrt(warp.sum((x * x).reduce_add()) * factor + epsilon)
+                    if save and lane == 0:
+                        inv[unsafe_offset=row] = scale
+                    x *= scale
+                dst.unsafe_offset(off).unsafe_store[alignment=4 * w](x)
+                return True
+    return False
 
 
 def normalize[kind: Int](x: F, eps: Float64 = 0) raises -> F:
@@ -23,6 +55,8 @@ def normalize[kind: Int](x: F, eps: Float64 = 0) raises -> F:
     var epsilon, factor = Float32(eps), Float32(1) if kind == L2 else 1 / Float32(cols)
 
     def body[lanes: Int](row: Int, lane: Int) {var}:
+        if _warp_norm[kind, lanes, False](src, src, dst, inv, row, lane, cols, factor, epsilon, save):
+            return
         var start, shift = row * cols, Float32(0)
         var scale: Float32
         comptime if probability:
@@ -52,6 +86,8 @@ def _norm_backward[kind: Int](y: F, g: F, inputs: List[F]) raises -> List[Option
     var factor = Float32(1) if kind == L2 or kind == PROBS else 1 / Float32(cols)
 
     def body[lanes: Int](row: Int, lane: Int) {var}:
+        if _warp_norm[kind, lanes, True](src, seed, dst, inv, row, lane, cols, factor):
+            return
         var start = row * cols
         comptime if kind == LOG_PROBS:
             var total = _reduce_row[SUM, lanes](seed, start, cols, lane, seed)
