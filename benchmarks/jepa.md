@@ -140,7 +140,7 @@ nsys export -t sqlite -o build/je-trace.sqlite build/je-trace.nsys-rep
 
 [Raw windows](results/xeon-jepa.csv.gz) · [Snapshot checks](results/xeon-jepa.checks.csv)
 
-The CPU run at `48c5055` used three physical cores, batch one and eight
+The CPU run at `b6df2ed` used three physical cores, batch one and eight
 iterations per window. Each cell gives the **median µs** for the first
 JEPA implementation, the updated one with selected queries and the fastest
 eager PyTorch reference, in that order. The last column also gives the
@@ -148,24 +148,34 @@ updated training p95.
 
 | Patches | Encoder | Predict | Train | Train p95 |
 |---:|---:|---:|---:|---:|
-| 64 | 403 / 357 / 497 | 923 / 815 / 703 | 2,932 / 2,388 / 5,322 | 2,925 |
-| 196 | 737 / 738 / 726 | 1,670 / 1,589 / 1,100 | 4,346 / 4,242 / 6,905 | 4,379 |
-| 576 | 3,806 / 1,980 / 1,851 | 3,375 / 2,486 / 1,822 | 13,717 / 8,973 / 10,455 | 9,295 |
-| 1,024 | 9,047 / 5,464 / 4,325 | 7,603 / 4,464 / 3,319 | 37,852 / 18,628 / 16,950 | 19,299 |
+| 64 | 375 / 332 / 457 | 899 / 372 / 715 | 2,727 / 1,795 / 5,406 | 1,852 |
+| 196 | 750 / 709 / 714 | 1,650 / 759 / 1,097 | 4,378 / 3,489 / 6,891 | 3,691 |
+| 576 | 3,767 / 1,539 / 1,787 | 3,216 / 1,445 / 1,801 | 13,294 / 6,558 / 10,620 | 7,256 |
+| 1,024 | 9,682 / 4,385 / 4,402 | 7,836 / 2,852 / 3,289 | 38,551 / 13,985 / 17,339 | 14,325 |
 
-Training improved **1.41×** by geometric mean against the first version
-and **1.40×** against eager PyTorch. PyTorch trained faster at 1,024 patches.
-Inference improved 1.33× over the first version and reached 0.87× the
-PyTorch rate. Only one of eight inference medians won. At 64 patches,
-the relative median absolute deviations were 12–15% for inference and
-the full predictor ran faster at 621 µs. At 1,024 patches the selected
-training step took 18.63 ms versus 30.14 ms for full queries. All
+Training improved **1.81×** by geometric mean against the first version
+and **1.86×** against eager PyTorch. Inference improved **1.95×** and
+**1.26×** respectively. All 12 medians were lower, though the encoder
+leads at 196 and 1,024 patches were smaller than 1%, within the observed
+variation. Relative median absolute deviation reached 5.63% on the
+64-patch encoder. At 1,024 patches the selected training step took
+13.98 ms versus 22.07 ms for full queries. All
 47,381,040 FP32 comparisons passed with maximum absolute error `1.85e-6`
 rounded up.
 
+Masked prediction also spends time gathering the visible features and
+positions. At 1,024 patches, a separate timing of the three stages that
+include these gathers dropped from a combined 1,135 to 218 µs between
+`9447fab` and `391612c`. The [indexed operations](../micromojo/tensor.mojo)
+copy contiguous rows and split the reverse pass into disjoint column
+ranges. Each worker sees repeated indices in the original order.
+
 The [CPU attention path](../micromojo/_attention.mojo) transposes groups
-of 16 tokens in temporary storage on wide SIMD hosts. The
-[allocation probe](results/xeon-live.csv) compares this change in isolation
+of 16 tokens in temporary storage on wide SIMD hosts. Eight queries
+share each slice. Forward normalizes in blocks of 512, and the two
+reverse sweeps use blocks of 256. At most 16 KiB per worker holds the
+scores or their derivatives on the stack. The earlier
+[allocation probe](results/xeon-live.csv) compares transposing 16 tokens
 with direct loads. At batch four and 1,024 patches, selected training peak
 grew from 44,917,512 to 46,883,592 live tensor bytes. The two inference
 peaks were unchanged. The temporary scales linearly with the token count.
