@@ -160,3 +160,32 @@ resident state through the last update. A separate 11-batch input
 with groups of four passed with both pread and mmap, including its
 three-batch tail. An incomplete image batch and a width of 65 both
 raised errors.
+
+### Redrawing both rectangles before every training step
+
+[Widths 128 and 384](results/blackwell-stream-masks.csv.gz) · [Width 768](results/blackwell-stream-masks-wide.csv.gz)
+
+With the sampler and harness at `beccb00`, we repeated the 64, 196
+and 576 patch cases with groups of eight batches. The smaller two
+widths used GPU 1 and CPUs 17 and 37 as in the `--redraw` command
+above. Width 768 used GPU 0 and CPUs 16 and 36 with `--widths 768`.
+All 54 processes matched the resident control through 128 updates
+per model, including the last set of target IDs and the optimizer and
+teacher states. Each median uses 21 synchronized windows.
+
+| Width | Input | Redrawn / fixed training time, streamed | Streamed / resident training time, redrawn |
+|---:|---|---:|---:|
+| 128 | pinned pread | 1.0125× | 1.0146× |
+| 384 | pinned pread | 1.0045× | 1.0026× |
+| 768 | pinned pread | 1.0010× | 1.0053× |
+| 128 | pageable mmap | 1.0094× | 1.0016× |
+| 384 | pageable mmap | 1.0036× | 1.0023× |
+| 768 | pageable mmap | 1.0001× | 1.0040× |
+
+Across all nine shapes with changing masks, grouped pread added 0.75%
+and mmap 0.26% to resident training time by geometric mean. At width
+128 and 196 patches, the pinned read took 274.63 µs per step including
+training, compared with 270.46 µs using resident bytes. At 768 and
+576 patches the two times were 4,000.42 and 3,990.67 µs. The same
+16 batches were already warm in tmpfs. Cold storage, compression and
+large-dataset throughput remain unmeasured.
