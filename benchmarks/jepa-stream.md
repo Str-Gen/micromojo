@@ -118,3 +118,35 @@ eight batches at once reduced the pread encoder median from 99.72 to
 The single-window mmap encoder took 1,364.52 µs there, against a
 1,310.91 µs resident control. Model execution dominated training
 throughout this sweep.
+
+## GPULab RTX PRO 4500 Blackwell
+
+[Width 128](results/blackwell-stream.csv.gz) · [Widths 384 and 768](results/blackwell-stream-wide.csv.gz)
+
+The commands above use GPU 1 and CPUs 17 and 37 on the
+[Blackwell worker](blackwell.md) with the harness at `c59b74f`.
+Files were on tmpfs with 16 batches of four images per pass. The
+automatic method again selected pinned pread. Explicit io_uring
+reported unavailable. The table shows geometric means of
+**streamed / resident median time**. The first pair of columns uses
+five image sizes. The wider models use 64, 196 and 576 patches.
+
+| Method | Batches per read | 128 encoder | 128 train | 384 encoder | 384 train | 768 encoder | 768 train |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| pread | 1 | 1.087× | 1.020× | 1.028× | 1.015× | 1.016× | 1.011× |
+| pread | 8 | 1.068× | 1.021× | 1.018× | 1.008× | 1.007× | 1.008× |
+| mmap | 1 | 1.056× | 1.012× | 1.009× | 1.014× | 1.008× | 1.008× |
+| mmap | 8 | 1.054× | 1.013× | 1.012× | 1.011× | 1.006× | 1.009× |
+
+At width 128 and 64 patches, grouping eight batches moved the pread
+encoder from 38.38 to 34.17 µs. Its p95 went from 38.98 to 34.47 µs.
+At 196 patches the median went from 57.98 to 54.03 µs. The 768-wide
+training step with 576 patches took 4,083.78 µs with grouped pread
+and 4,078.48 µs with resident input. Computation dominated every
+training size in this warm-file test.
+
+All 132 processes checked patch order and matched the corresponding
+resident state through the last update. A separate 11-batch input
+with groups of four passed with both pread and mmap, including its
+three-batch tail. An incomplete image batch and a width of 65 both
+raised errors.
