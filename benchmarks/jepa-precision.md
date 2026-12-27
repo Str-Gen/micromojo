@@ -367,3 +367,29 @@ from the updated eager model exceeded the FP32 bound. The maximum
 absolute difference was below 0.005650. The measurements compare
 execution time under matching precision rules. The two implementations
 do not produce identical training trajectories.
+
+### Nine-shape encoder audit
+
+[Stage differences](results/blackwell-jepa-audit-all.csv) · [Audit runner](jepa_audit.py)
+
+After lowering the short-attention threshold we ran all nine combinations
+of 64, 196 and 576 patches with 128, 384 and 768 channels on GPU 1.
+Add `--all` to the [audit command](#locating-bf16-discrepancies-across-implementations).
+The table counts violations of the FP32 tolerance over the 14 stages,
+including intermediate tensors. The isolated column uses identical
+inputs at each operation. In the propagated column each framework feeds
+its own results into the next stage.
+
+| Width | Values | Isolated | Propagated | Max isolated error | Max propagated error |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 6,259,968 | 0 | 27,755 | 5.49e-6 | 0.002637 |
+| 384 | 18,458,880 | 0 | 591,651 | 5.61e-6 | 0.002785 |
+| 768 | 36,757,248 | 0 | 2,252,402 | 5.61e-6 | 0.002417 |
+
+Across all 61,476,096 values, every isolated stage passed. First-layer
+normalization differed by at most `9.54e-7`, enough to change 203 of
+4,280,320 BF16 codes before the query, key and value products.
+The query projection then had 11,225 values outside the FP32 tolerance.
+By the final encoder output this count reached 585,409. The test
+isolates inference operations. It does not cover the optimizer or
+bound error over a long training run.

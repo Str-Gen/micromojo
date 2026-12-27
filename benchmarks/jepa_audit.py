@@ -85,6 +85,7 @@ if __name__ == "__main__":
     parser.add_argument("out", type=Path)
     parser.add_argument("--binary", type=Path, default=Path("build/jepa-audit"))
     parser.add_argument("--scratch", type=Path)
+    parser.add_argument("--all", action="store_true", help="check all nine patch-count and width combinations")
     options = parser.parse_args()
     ref.device = "cuda"
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -93,7 +94,10 @@ if __name__ == "__main__":
         writer = csv.writer(file, lineterminator="\n")
         writer.writerow(["tokens", "width", "op", "values", "propagated_outside", "propagated_max",
                          "isolated_outside", "isolated_max", "different_if_rounded"])
-        for side, width in ((8, 128), (14, 384), (24, 768)):
+        shapes = [(8, 128), (14, 384), (24, 768)]
+        if options.all:
+            shapes = [(s, w) for s, _ in shapes for _, w in shapes]
+        for side, width in shapes:
             path = Path(root) / "stages.bin"
             subprocess.run([options.binary, str(side), str(width), path], check=True)
             audit(side, width, path, writer)
