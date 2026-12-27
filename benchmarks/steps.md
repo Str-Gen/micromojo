@@ -14,8 +14,9 @@ to matrix tiling, attention rounding, row reductions and optimizers. The
 MacBook went offline before those changes could be retested on Metal and
 the M2 CPU. Both Apple targets passed the earlier suite. These historical
 comparisons do not establish that micromojo is fastest on every workload.
-The [GPULab results](h200.md) use a newer toolchain and separate baselines.
-They include [visual prediction](jepa.md) and [two GPUs](data_parallel.md#image-prediction-on-two-h200-nvls).
+The [GPULab step comparison](gpulab-steps.md) uses a newer toolchain and
+a later baseline. See also [H200 kernels](h200.md),
+[visual prediction](jepa.md) and [two GPUs](data_parallel.md#image-prediction-on-two-h200-nvls).
 
 A separate [FP32 replay run on the RTX](results/followup.csv.gz) after the
 changes used three trials and seven windows per trial. Training medians

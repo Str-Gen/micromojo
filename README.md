@@ -17,6 +17,7 @@ pixi run --locked ramp -- gpu jepa  # just the 12 visual prediction probes
 The lockfile pins Mojo 1.3.0 and MAX 26.8.0. The suite includes 57 small
 [training probes](#architecture-ramp). See the [JEPA measurements](benchmarks/jepa.md),
 [two-GPU results](benchmarks/data_parallel.md#image-prediction-on-two-h200-nvls),
+[complete GPULab steps](benchmarks/gpulab-steps.md),
 [H200 kernels](benchmarks/h200.md) and [five-device scorecard](benchmarks/steps.md)
 for full-step times, correctness checks and bottlenecks. The
 [persistent engineering prompt](docs/astra.md) sets the performance targets.
