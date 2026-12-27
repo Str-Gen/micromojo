@@ -46,19 +46,23 @@ def run(d: Device, length: Int, method: String, train: Bool, once: Bool, *, repo
         _ = y^
 
 
-def replay(d: Device, length: Int, width: Int, group: Int, window: Int, train: Bool, reps: Int) raises:
-    """Two heads per image, one stream. Each replay writes fresh gradients."""
+def replay(
+    d: Device, length: Int, width: Int, group: Int, window: Int, train: Bool, reps: Int,
+    *, batch: Int = 4, heads: Int = 2, keys: Int = 0,
+) raises:
+    """One stream. Each replay writes fresh gradients."""
     var rng = RNG(855)
-    var shape: List[Int] = [4, length, 2 * width]
+    var shape: List[Int] = [batch, length, heads * width]
+    var kv: List[Int] = [batch, keys if keys else length, heads * width]
     var q = rng.uniform(shape.copy(), -1, 1, d, requires_grad=train)
-    var k = rng.uniform(shape.copy(), -1, 1, d, requires_grad=train)
-    var v = rng.uniform(shape.copy(), -1, 1, d, requires_grad=train)
+    var k = rng.uniform(kv.copy(), -1, 1, d, requires_grad=train)
+    var v = rng.uniform(kv^, -1, 1, d, requires_grad=train)
     var g = rng.uniform(shape.copy(), -1, 1, d, requires_grad=False) if train else q.copy()
     var result = ArcPointer(List[F]())
 
     def step() raises {imm}:
         var y = scaled_dot_product_attention(
-            q, k, v, heads=2, causal=group > 0, window=window, causal_block_size=max(1, group),
+            q, k, v, heads=heads, causal=group > 0, window=window, causal_block_size=max(1, group),
         )
         if train:
             y.backward(g)
@@ -74,6 +78,8 @@ def replay(d: Device, length: Int, width: Int, group: Int, window: Int, train: B
 
     var mode = "vjp" if train else "infer"
     var label = String(t"{length},{width},{group},{window},{mode}")
+    if keys:
+        label = String(t"{batch},{length},{keys},{heads},{width},{mode}")
     windows(d, label, reps, play, setup)
     var checks = result[].copy()
     if train:
@@ -88,6 +94,21 @@ def replay(d: Device, length: Int, width: Int, group: Int, window: Int, train: B
 def main() raises:
     var args = argv()
     var methods = ["dense", "online", "causal", "window"]
+    if len(args) > 1 and args[1] == "short":
+        var reps = Int(args[2]) if len(args) > 2 else 32
+        var batch = Int(args[3]) if len(args) > 3 else 4
+        if len(args) > 4 or min(reps, batch) < 1:
+            raise Error("usage: attention short [positive reps] [batch]")
+        var device = Device.gpu(cache_bytes=512 << 20)
+        for width in [32, 64]:
+            for heads in [2, 4, 6, 8, 12, 16, 24]:
+                for t, s in [
+                    (16, 48), (25, 75), (32, 32), (36, 108), (48, 96), (49, 147), (64, 64), (64, 192),
+                    (72, 72), (81, 243), (98, 98), (96, 192), (109, 257), (112, 112), (121, 363), (127, 127),
+                ]:
+                    for train in [False, True]:
+                        replay(device, t, width, 0, 0, train, reps, batch=batch, heads=heads, keys=s)
+        return
     if len(args) > 1 and args[1] == "replay":
         var reps = Int(args[2]) if len(args) > 2 else 16
         if len(args) > 3 or reps <= 0:
