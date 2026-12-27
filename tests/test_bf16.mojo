@@ -236,6 +236,11 @@ def check(device: Device) raises:
     products(device, 196, 384, 76)
     products(device, 464, 672, 36)
     products(device, 212, 148, 60)
+    # Only the innermost source dimension needs four-lane alignment.
+    # Exercise it independently for both operand orientations.
+    products(device, 135, 192, 68)
+    products(device, 196, 128, 77)
+    products(device, 216, 129, 72)
     products(device, 73, 99, 193)
     products(device, 421, 387, 193)
     # Independently padded batch strides on the wider Tensor Core tiles.

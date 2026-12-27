@@ -50,9 +50,10 @@ def _pack[dt: DType, whole: Bool](
             dst.unsafe_offset(off).unsafe_store[alignment=8](v.cast[dt]())
             return
     comptime if whole or (dt == _BF and default_accelerator()._is_sm_120x()):
-        # A partial tile can still use eight vector loads per row. Both
-        # physical strides must preserve alignment across batch offsets.
-        if whole or (r % 4 == 0 and k % 4 == 0):
+        # A partial tile can still use eight vector loads per row. A
+        # multiple of four along the contiguous axis keeps each row
+        # and batch aligned even if the other dimension is odd.
+        if whole or (r if transpose else k) % 4 == 0:
             var row, col = y * 4 + x // 8, x % 8 * 4
             var v = SIMD[DType.float32, 4](0)
             if transpose:
