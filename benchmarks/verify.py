@@ -8,16 +8,29 @@ from reference import BATCH
 
 
 def compare(actual, reference, exact):
-    x = np.fromfile(actual, np.float32)
-    y = np.fromfile(reference, np.float32)
-    if not x.size or x.shape != y.shape or not np.isfinite(x).all() or not np.isfinite(y).all():
-        raise ValueError(f"{actual.name} has an empty, mismatched or nonfinite snapshot")
-    error = np.abs(x - y)
-    bad = x.view('u4') != y.view('u4') if exact else error > 2e-5 + 2e-4 * np.abs(y)
-    if bad.any():
-        i = bad.argmax()
-        print(f"{actual.name} first mismatch at {i}, got {x[i]:.9g}, expected {y[i]:.9g}")
-    return x.size, np.count_nonzero(bad), error.max()
+    def values(file):
+        # A caller can seek past the predictions to compare just the
+        # loss and optimizer state. memmap offsets are absolute.
+        offset = file.tell() if hasattr(file, "tell") else 0
+        return np.memmap(file, dtype=np.float32, mode="r", offset=offset)
+
+    left, right = values(actual), values(reference)
+    if not left.size or left.shape != right.shape:
+        raise ValueError(f"{actual.name} has an empty or mismatched snapshot")
+    outside, worst = 0, 0.0
+    chunk = 1 << 20
+    for start in range(0, left.size, chunk):
+        x, y = left[start:start + chunk], right[start:start + chunk]
+        if not np.isfinite(x).all() or not np.isfinite(y).all():
+            raise ValueError(f"{actual.name} has a nonfinite snapshot")
+        error = np.abs(x - y)
+        bad = x.view('u4') != y.view('u4') if exact else error > 2e-5 + 2e-4 * np.abs(y)
+        if not outside and bad.any():
+            i = bad.argmax()
+            print(f"{actual.name} first mismatch at {start + i}, got {x[i]:.9g}, expected {y[i]:.9g}")
+        outside += np.count_nonzero(bad)
+        worst = max(worst, error.max())
+    return left.size, outside, worst
 
 
 def main():
