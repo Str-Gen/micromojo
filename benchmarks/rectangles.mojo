@@ -1,4 +1,4 @@
-"""Time FP32 row panels and check every output against cuBLAS on dyadic inputs."""
+"""Time FP32 and mixed row panels and check every output against cuBLAS."""
 
 from std.sys import argv
 from std.testing import assert_equal
@@ -7,10 +7,13 @@ from std.time import perf_counter_ns
 from blas_reference import blas_handle, reference
 from micromojo import Device, Tensor
 from micromojo._gemm import gpu_gemm
+from micromojo._mma import bf16_gemm
 
 
-def measure[ta: Bool, tb: Bool](d: Device, m: Int, n: Int, k: Int, reps: Int) raises:
+def measure[ta: Bool, tb: Bool, mixed: Bool = False](d: Device, m: Int, n: Int, k: Int, reps: Int) raises:
     comptime F = Tensor[.float32]
+    # Both dyadic inputs are exact in BF16 and every partial sum fits
+    # in FP32. The FP32 cuBLAS result is an exact oracle for both paths.
     var x = F([Float32(i * 3 % 31 - 15) / 32 for i in range(m * k)], [m, k], d)
     var y = F([Float32(i * 7 % 37 - 18) / 32 for i in range(n * k)], [k, n], d)
     ref a = x.node[].buf[]
@@ -24,7 +27,11 @@ def measure[ta: Bool, tb: Bool](d: Device, m: Int, n: Int, k: Int, reps: Int) ra
         d.synchronize()
         var start = perf_counter_ns()
         for _ in range(reps if window else 3):
-            _ = gpu_gemm[ta, tb](d, a, b, c, m, n, k)
+            comptime if mixed:
+                if not bf16_gemm[ta, tb](d, a, b, c, m, n, k, 1):
+                    raise Error("unsupported BF16 product")
+            else:
+                _ = gpu_gemm[ta, tb](d, a, b, c, m, n, k)
         d.synchronize()
         var us = Float64(perf_counter_ns() - start) / 1000 / Float64(reps)
         if window:
@@ -40,14 +47,25 @@ def main() raises:
     var args = argv()
     var reps = Int(args[1]) if len(args) > 1 else 28
     var group = String(args[2]) if len(args) > 2 else "partial"
-    if len(args) > 3 or reps < 1 or group not in ["partial", "aligned", "narrow"]:
-        raise Error("usage: rectangles [positive reps] [partial|aligned|narrow]")
+    var mixed = group in ["bf16-partial", "bf16-aligned", "bf16-odd"]
+    if len(args) > 3 or reps < 1 or (not mixed and group not in ["partial", "aligned", "narrow"]):
+        raise Error("usage: rectangles [positive reps] [partial|aligned|narrow|bf16-partial|bf16-aligned|bf16-odd]")
     var rows: List[Int] = [207, 253, 301, 345, 434, 492, 575, 721, 831, 1001, 1287, 1667, 1899, 2111, 2753]
     var axes: List[Tuple[Int, Int]] = [(256, 256), (320, 640), (640, 320)]
     if group == "aligned":
         rows = [256, 384, 512, 768, 896, 1024, 1152, 1536, 2048]
         axes = [(256, 512), (512, 256)]
-    if group == "narrow":
+    if mixed:
+        rows = [196, 392, 588, 784, 1176, 1568, 2352, 3136]
+        if group == "bf16-aligned":
+            rows = [128, 256, 384, 512, 768, 1152, 2304, 3456]
+        if group == "bf16-odd":
+            rows = [171, 273, 515, 1047, 1361, 2021]
+        axes = [
+            (192, 192), (192, 384), (384, 384), (384, 768), (768, 384),
+            (768, 768), (1536, 768), (768, 1536), (384, 48), (768, 48),
+        ]
+    elif group == "narrow":
         rows = [1, 3, 7, 9, 16, 27, 31, 34, 63, 79, 113, 127, 129, 161]
         axes = [(256, 320), (1024, 384), (4096, 256), (8192, 128), (8192, 1024), (16384, 1024), (32768, 256)]
     else:
@@ -59,6 +77,12 @@ def main() raises:
     with d.gpu_context().push_context() as _:
         for m in rows:
             for n, k in axes:
+                if mixed:
+                    measure[False, False, True](d, m, n, k, reps)
+                    measure[False, True, True](d, m, n, k, reps)
+                    if m % 4 == 0:
+                        measure[True, False, True](d, k, n, m, reps)
+                    continue
                 measure[False, False](d, m, n, k, reps)
                 measure[False, True](d, m, n, k, reps)
                 if m % 16 == 0:

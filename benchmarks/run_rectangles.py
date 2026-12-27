@@ -1,4 +1,4 @@
-"""Rotate prebuilt FP32 product binaries or rescore their synchronized windows."""
+"""Rotate prebuilt product binaries or rescore their synchronized windows."""
 
 import argparse
 import csv
@@ -10,15 +10,16 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 CASES = {"partial": 360, "aligned": 297, "narrow": 203}
+MIXED = {"bf16-partial": 240, "bf16-aligned": 240, "bf16-odd": 120}
 HEADER = ["trial", "build", "group", "m", "n", "k", "layout", "window", "us"]
 
 
-def sweep(path, binaries):
+def sweep(path, binaries, groups=CASES):
     with gzip.open(path, "xt") as file:
         writer = csv.writer(file, lineterminator="\n")
         writer.writerow(HEADER)
         for i in range(3):
-            for j, group in enumerate(list(CASES)[::1 if i % 2 == 0 else -1]):
+            for j, group in enumerate(list(groups)[::1 if i % 2 == 0 else -1]):
                 offset = (i + j) % len(binaries)
                 for exe in binaries[offset:] + binaries[:offset]:
                     print("Timing", i + 1, group, exe, flush=True)
@@ -47,7 +48,8 @@ def report(path):
         raise ValueError("need a baseline and at least one comparison")
     first, *rest = timings
     cases = timings[first].keys()
-    if Counter(key[0] for key in cases) != CASES:
+    counts = Counter(key[0] for key in cases)
+    if counts not in (CASES, MIXED):
         raise ValueError("missing or unexpected shapes")
     summary = {}
     for build, rows in timings.items():
@@ -56,7 +58,7 @@ def report(path):
         summary[build] = {key: (statistics.median(v.values()), sorted(v.values())[19]) for key, v in rows.items()}
     print("baseline build group cases median_gmean p95_gmean wins min_ratio")
     for build in rest:
-        for group in [*CASES, "all"]:
+        for group in [*counts, "all"]:
             ratios = [(summary[first][key][0] / summary[build][key][0],
                        summary[first][key][1] / summary[build][key][1])
                       for key in cases if group in ("all", key[0])]
@@ -69,9 +71,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--binaries", type=Path, nargs="+", help="create a fresh archive with the baseline first")
+    parser.add_argument("--bf16", action="store_true", help="create a BF16 archive including the packing cost")
     args = parser.parse_args()
     if args.binaries:
         if len(args.binaries) < 2 or len({p.name for p in args.binaries}) != len(args.binaries):
             parser.error("provide at least two binaries with distinct file names")
-        sweep(args.archive, args.binaries)
+        sweep(args.archive, args.binaries, MIXED if args.bf16 else CASES)
+    elif args.bf16:
+        parser.error("--bf16 applies to new measurements with --binaries")
     report(args.archive)
