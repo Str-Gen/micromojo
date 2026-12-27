@@ -609,13 +609,13 @@ needs a dataset or Python framework.
 | 57 | Multi-level prediction | Keep that encoder and supervise three intermediate levels as well |
 | 58 | I-JEPA, four strips | Split each target from probe 49 into two independent rows and share the context projections |
 
-The 58 probes passed 116 optimizer steps and 530 directional checks
-on the GPULab host CPU. The first 57 probes ran on GPULab CPUs, H200 NVL, A100 PCIe and RTX PRO 4500
-Blackwell with 114 optimizer steps and 514 directional derivative
-checks per device. The earlier 45 probes
-ran on each of five targets with 90 optimizer steps and
-307 directional derivative checks per target. The worst accepted absolute
-directional error was `1.11e-3` rounded up. See the [scorecard](benchmarks/steps.md)
+All 58 probes passed on the GPULab host CPU and RTX PRO 4500 Blackwell.
+Each ran 116 optimizer steps and 530 directional derivative checks.
+The first 57 probes also passed on H200 NVL and A100 PCIe with 114 steps
+and 514 checks per GPU. The earlier 45 probes ran on each of five
+targets with 90 optimizer steps and 307 checks per target. The worst
+accepted absolute directional error was `1.11e-3` rounded up.
+See the [scorecard](benchmarks/steps.md)
 for test conditions and independent framework comparisons.
 
 The ramp splits its checks and models across
