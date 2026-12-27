@@ -38,7 +38,7 @@ comptime _TILE = 32
 # Both teams in a 32² block can keep three 16-deep slices in flight.
 # Tail splits and the vector dispatcher must use the same granularity.
 comptime _depth[size: Int, vec: Bool] = 16 if (
-    (size == 128 and vec) or (size == _TILE and default_accelerator()._is_sm_8x_or_newer())
+    (size == 128 and vec) or ((size == _TILE or (size == 16 and not vec)) and default_accelerator()._is_sm_8x_or_newer())
 ) else BK
 comptime _threads[size: Int, vec: Bool, ta: Bool, wide: Bool = False] = (
     (128 if vec or ta or default_accelerator()._is_sm_8x_or_newer() else 64)
@@ -189,7 +189,8 @@ def _multiply_tile[transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size
     comptime cols_per_lane = 16 if wide else edge
     comptime threads = size * size // (edge * cols_per_lane)
     comptime groups = _threads[size, vec, transpose_a, wide] // threads
-    comptime stages = (2 if size == 128 else 3) if pipelined else 1
+    # Eight teams of scalar loads need a shorter ring to fit in 48 KiB.
+    comptime stages = (2 if size == 128 or (size == 16 and not vec) else 3) if pipelined else 1
     var part, tid = divmod(thread_idx.x, threads)
     var tiles = ceildiv(k_stop - k_start, step * groups)
     k_start += part * tiles * step
@@ -469,7 +470,7 @@ def gpu_gemm[ta: Bool, tb: Bool](
             )
             return Bool(bias)
     # A full output tile wastes most lanes on vector and very small products.
-    if m * n * batches <= 4096 and k <= 2048 and (k >= 32 or min(m, n) < 16):
+    if m * n * batches <= 4096 and k <= 2048 and (k >= 32 or min(m, n) <= 16):
         var pa, pb, pc = ptr(a), ptr(b), ptr(c)
 
         def dot[lanes: Int](index: Int, lane: Int) {var}:
@@ -498,7 +499,7 @@ def gpu_gemm[ta: Bool, tb: Bool](
         # Split the last partial wave. Larger blocks use more registers per SM.
         comptime span = max(size, _threads[size, vec, ta, wide] // 2)
         var slots = sms if size == 128 and not wide else (256 // span) * sms
-        var local = size <= _TILE and (vec or (k <= 256 and default_accelerator()._is_sm_8x_or_newer()))
+        var local = size == 16 or (size == _TILE and (vec or (k <= 256 and default_accelerator()._is_sm_8x_or_newer())))
         var splits = 1 if local else _tail_splits(blocks, slots, k, 3 * span // 2)
         comptime step = _depth[size, vec]
         var k_chunk = max(step, ceildiv(ceildiv(k, splits), step) * step)
@@ -572,6 +573,10 @@ def gpu_gemm[ta: Bool, tb: Bool](
             if 2 * tiles <= sms and k % (8 * BK) == 0:
                 return launch[True, 16]()
             return launch[True, _TILE]()
+        # A partial wave of ragged products can expose four times as
+        # many blocks without a separate split-K reduction.
+        if tiles <= sms and 32 <= k <= 512:
+            return launch[False, 16]()
         if aligned[64]() and tiles * k >= 768 * sms:
             return launch[True, 64]()
     return launch[False, _TILE]()

@@ -45,6 +45,10 @@ def run(device: Device) raises:
             # Sixteen-wide tiles with eight teams, including a partial ring.
             check[Bool(ta), Bool(tb)](device, 112, 48, 192, 1, 0.25)
             check[Bool(ta), Bool(tb)](device, 64, 48, 128, 2, -0.5)
+            # Mask all three axes and include idle teams on the final K slice.
+            check[Bool(ta), Bool(tb)](device, 31, 127, 33, 2, -0.25)
+            check[Bool(ta), Bool(tb)](device, 127, 257, 511, 1, 0.5)
+            check[Bool(ta), Bool(tb)](device, 16, 16, 11, 1, -0.25)
             check[Bool(ta), Bool(tb)](device, 128, 64, 128, 2, 0)
             check[Bool(ta), Bool(tb)](device, 96, 64, 224, 2, 0.25)
             # Both axes have partial tiles. The last team can have one
