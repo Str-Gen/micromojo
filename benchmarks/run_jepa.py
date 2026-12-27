@@ -181,7 +181,7 @@ def sweep(args):
     report(args.out)
 
 
-def summaries(path, *, matched=False):
+def summaries(path, *, matched=False, rotated=False):
     """Pool synchronized window averages. Never average precomputed ratios."""
     times, warm, trials = defaultdict(list), defaultdict(list), defaultdict(dict)
     precision = blocks = None
@@ -192,6 +192,10 @@ def summaries(path, *, matched=False):
                 raise ValueError("cannot pool results with different projection precision")
             precision = current
             groups = int(row.get("blocks", 2))
+            if rotated:
+                tokens = int(row["tokens"])
+                if current != "fp32" or tokens <= 0 or math.isqrt(tokens)**2 != tokens or tokens % 4:
+                    raise ValueError("expected FP32 timings on an even square grid")
             if groups < 1 or int(row["tokens"]) % (2 * groups) or (blocks and groups != blocks):
                 raise ValueError("invalid or inconsistent number of target blocks")
             blocks = groups
@@ -216,21 +220,29 @@ def summaries(path, *, matched=False):
         print(f"{blocks} target blocks per sample", file=sys.stderr)
     if precision == "bf16" and matched:
         print("BF16 timing only. See the accompanying checks for FP32 tolerance crossings.", file=sys.stderr)
-    if matched:
+    if matched or rotated:
         # A dropped row must not remove a slow case or a fast reference.
         programs = defaultdict(set)
         schedules = {}
         for (batch, tokens, width, mode, strategy, engine), runs in trials.items():
-            group = batch, width, engine.endswith("-cpu")
-            programs[group, tokens].add((engine, mode, strategy))
+            group = (batch,) if rotated else (batch, width, engine.endswith("-cpu"))
+            programs[group, width, tokens].add((engine, mode, strategy))
             if runs != schedules.setdefault(group, runs) or max(runs) != len(runs):
                 raise ValueError(f"unmatched trials or repetitions for batch {batch}")
+            if rotated and (
+                batch != 4 or len(runs) != 3 or len(set(runs.values())) != 1
+                or not engine.endswith("-replay") or engine == "-replay"
+            ):
+                raise ValueError("expected three batch-four replay trials per build")
         layouts = {}
-        for (group, tokens), actual in programs.items():
+        strategies = ["selected"] if rotated else ["selected", "full"]
+        for (group, width, tokens), actual in programs.items():
             engines = {e for e, _, _ in actual}
-            if engines != layouts.setdefault(group, engines) or not any(e.startswith("mojo-") for e in engines):
-                raise ValueError(f"unmatched engines at {tokens} tokens")
-            expected = {(e, *case) for e in engines for case in cases_for(["selected", "full"])}
+            if engines != layouts.setdefault(group, engines) or (
+                not rotated and not any(e.startswith("mojo-") for e in engines)
+            ):
+                raise ValueError(f"unmatched engines at width {width}, {tokens} tokens")
+            expected = {(e, *case) for e in engines for case in cases_for(strategies)}
             if actual != expected:
                 raise ValueError(f"incomplete or unexpected measurements at {tokens} tokens")
     for key, values in sorted(times.items()):
@@ -246,6 +258,29 @@ def report(path):
     for key, med, p95, mad, warm, count in summaries(path):
         print(*key, round(med, 3), round(p95, 3), round(key[0] * 1e6 / med),
               round(mad, 3), round(warm, 3), count, sep=",")
+
+
+def compare_builds(path, baseline):
+    """Compare rotated Mojo replays, using each shape and operation once."""
+    cases = defaultdict(dict)
+    for (_, n, w, mode, _, engine), med, p95, *_ in summaries(path, rotated=True):
+        cases[w, n, mode][engine.removesuffix("-replay")] = med, p95
+    ratios = defaultdict(list)
+    for (width, tokens, mode), runs in cases.items():
+        if baseline not in runs or len(runs) < 2:
+            raise ValueError(f"need {baseline} and another build at width {width}, {tokens} tokens")
+        for build, (med, p95) in runs.items():
+            if build != baseline:
+                ratio = runs[baseline][0] / med, runs[baseline][1] / p95
+                ratios[build, str(width), mode].append(ratio)
+                ratios[build, "all", mode].append(ratio)
+                if mode != "train":
+                    ratios[build, "all", "infer"].append(ratio)
+    print("baseline build width mode median_gmean p95_gmean wins min_ratio")
+    for key, values in sorted(ratios.items()):
+        median, p95 = zip(*values)
+        print(baseline, *key, f"{statistics.geometric_mean(median):.4f}", f"{statistics.geometric_mean(p95):.4f}",
+              f"{sum(x > 1 for x in median)}/{len(median)}", f"{min(median):.4f}")
 
 
 def score(path):
@@ -295,6 +330,7 @@ if __name__ == "__main__":
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--report", action="store_true", help="summarize an existing archive without running models")
     action.add_argument("--score", action="store_true", help="compare medians with the fastest reference per case")
+    action.add_argument("--compare", metavar="BUILD", help="score a compare_jepa.py archive against this binary name")
     parser.add_argument("--binary", type=Path, help="defaults to build/jepa-steps or build/jepa-steps-bf16")
     parser.add_argument("--cpu", action="store_true", help="compare host implementations without graph replay")
     parser.add_argument("--bf16", action="store_true", help="measure mixed CUDA projections and report FP32 drift")
@@ -308,6 +344,9 @@ if __name__ == "__main__":
     parser.add_argument("--reps", type=int, default=32)
     parser.add_argument("--trials", type=int, default=3, help="zero only checks snapshots")
     options = parser.parse_args()
+    if options.compare is not None:
+        compare_builds(options.out, options.compare)
+        sys.exit()
     if options.report or options.score:
         (score if options.score else report)(options.out)
         sys.exit()

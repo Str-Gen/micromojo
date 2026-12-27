@@ -823,7 +823,14 @@ both binaries with the width-aware harness and run, for example,
 python benchmarks/compare_jepa.py build/intermediate.csv.gz \
     --binaries build/control build/candidate --scratch /dev/shm \
     --sides 8 14 24 --width 192 --width 256 --width 320
+python -S benchmarks/run_jepa.py build/intermediate.csv.gz --compare control
 ```
+
+Pass the binary's file name to `--compare`. The two geometric means use
+the control median and p95 divided by the corresponding candidate times.
+Wins and the minimum ratio use medians. Each shape gets one vote per
+operation. The `infer` row pools encoder and prediction ratios. For
+example, use `--compare jbase` on [the A100 sweep](results/a100-jepa-short.csv.gz).
 
 For [Blackwell](#rtx-pro-4500-blackwell) use logical CPUs `16,36` on
 the Xeon w5-3535X, GPU 0, PyTorch 2.8.0+cu128 and the batch-four
