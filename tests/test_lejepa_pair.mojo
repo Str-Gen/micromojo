@@ -9,12 +9,18 @@ from sketch_pair import SketchShard, exchange, resample
 from ramp_common import F32
 
 
-def check(a: Device, b: Device, mut link: DeviceLink[.float32], moments: Bool) raises:
+def check(a: Device, b: Device, mut link: DeviceLink[.float32], moments: Bool, anchors: Int) raises:
     comptime views = 3
     var rng = RNG(38)
     var combined = SIGReg(5, 11, a, rng)
-    var left = SketchShard(SIGReg(5, 11, a, rng), 2, 3, first=True, moments=moments, views=views)
-    var right = SketchShard(SIGReg(5, 11, b, rng), 3, 2, first=False, moments=moments, views=views)
+    var left = SketchShard(
+        SIGReg(5, 11, a, rng), 2, 3, first=True, moments=moments, views=views, global_views=anchors,
+    )
+    var right = SketchShard(
+        SIGReg(5, 11, b, rng), 3, 2, first=False, moments=moments, views=views, global_views=anchors,
+    )
+    with assert_raises():
+        _ = SketchShard(combined, 2, 3, first=True, views=views, global_views=views + 1)
     var draws = RNG(191)
     var reference = RNG(191)
     var previous = left.sketch.directions.values()
@@ -40,7 +46,11 @@ def check(a: Device, b: Device, mut link: DeviceLink[.float32], moments: Bool) r
         var v = rng.uniform([views, 3, 5], 0.5, 2, b)
         var joined = F32.cat([u.detach(), v.detach().to(a)], axis=1)
         var z = F32(joined.values(), joined.shape(), a, requires_grad=True)
-        var full = F32.stack([consistency(z), combined(z)])
+        var align = consistency(z)
+        if anchors == 2:
+            var center = (z.select(0, 0) + z.select(0, 1)) * 0.5
+            align = (z - center).square().mean()
+        var full = F32.stack([align^, combined(z)])
         full.backward(F32([0.95, 0.05], [2], a))
         var local = (left.sketch(u.detach()).item() * 2 + right.sketch(v.detach()).item() * 3) / 5
         var expected = full.values()
@@ -49,6 +59,10 @@ def check(a: Device, b: Device, mut link: DeviceLink[.float32], moments: Bool) r
         right.prepare(v)
         with assert_raises():
             exchange(link, right, left)
+        right.global_views = 1
+        with assert_raises():
+            exchange(link, left, right)
+        right.global_views = left.global_views
         exchange(link, left, right)
         left.backward()
         right.backward()
@@ -70,6 +84,7 @@ def main() raises:
     var a = Device.gpu(0)
     var b = Device.gpu(1)
     var link = DeviceLink[.float32](a.gpu_context(), b.gpu_context(), method=LinkMethod.parse(method))
-    check(a, b, link, False)
-    check(a, b, link, True)
+    for anchors in [0, 2]:
+        check(a, b, link, False, anchors)
+        check(a, b, link, True, anchors)
     print("LeJEPA 2+3 samples, features and moments PASS, peer", link.uses_peer())

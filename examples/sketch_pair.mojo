@@ -20,6 +20,7 @@ struct SketchShard(Movable):
     var other: Int
     var first: Bool
     var moments: Bool
+    var global_views: Int
     var _shape: List[Int]
     var _receive: F32
     var _seed: F32
@@ -27,17 +28,20 @@ struct SketchShard(Movable):
 
     def __init__(
         out self, sketch: SIGReg, samples: Int, other: Int,
-        *, first: Bool, moments: Bool = True, views: Int = 2,
+        *, first: Bool, moments: Bool = True, views: Int = 2, global_views: Int = 0,
     ) raises:
         var d = sketch.directions.device()
         if not d.is_gpu or min(samples, other) < 1 or views < 2 or samples > Int.max - other:
             raise Error("need two nonempty GPU shards with at least two views")
+        if not 0 <= global_views <= views:
+            raise Error("global views must be a prefix of each sample's views")
         var s = sketch.directions.shape()
         self.sketch = sketch.copy()
         self.samples = samples
         self.other = other
         self.first = first
         self.moments = moments
+        self.global_views = global_views if global_views else views
         self._shape = [views, samples, s[0]]
         var incoming: List[Int] = [views, other, s[0]]
         if moments:
@@ -54,7 +58,7 @@ struct SketchShard(Movable):
         if z.shape() != self._shape or z.device() != self._receive.device() or not z.requires_grad():
             raise Error("expected tracked local features on the shard stream")
         self._buffers[].clear()
-        self._buffers[].append(consistency(z))
+        self._buffers[].append(consistency(z, self.global_views))
         if self.moments:
             self._buffers[].append(self.sketch.moments(z))
         else:
@@ -98,6 +102,7 @@ def exchange(mut link: DeviceLink[.float32], left: SketchShard, right: SketchSha
     """Send only projections or their characteristic function means."""
     if (
         not left.first or right.first or left.moments != right.moments
+        or left.global_views != right.global_views
         or left.samples != right.other or right.samples != left.other
         or left._shape[0] != right._shape[0]
         or left.sketch.directions.shape() != right.sketch.directions.shape()
