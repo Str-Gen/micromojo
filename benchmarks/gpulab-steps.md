@@ -221,6 +221,36 @@ archive, affinity `43,91` on this worker and only the `--bf16` run.
 To recompute the scores, run
 `python3 benchmarks/score.py benchmarks/results/a100-steps.csv.gz --detail`.
 
+### A100 FP32 after tuning image workloads
+
+[Raw windows](results/a100-classic-repeat.csv.gz) · [Bitwise checks](results/a100-classic-repeat.checks.csv)
+
+This repeat checks whether the [image changes](a100.md#partial-rows-in-fp32)
+hurt the other five workloads. It compares Mojo replay at `9fe4d68`
+and `cc1b414` with FP32 products. The control ran first in trials
+one and three and second in trial two. Each trial measured seven
+windows of 64 calls. Times are **control / updated medians in µs**.
+
+| Model and batch | Infer one | Infer batch | Train batch | Updated train p95 |
+|---|---:|---:|---:|---:|
+| Residual 1,024 | 8.29 / 8.30 | 151.22 / 151.69 | 321.67 / 321.67 | 322.40 |
+| MLP 1,024 | 9.49 / 9.50 | 59.25 / 59.28 | 186.38 / 186.51 | 186.57 |
+| Ragged MLP 127 | 9.38 / 9.38 | 27.36 / 26.98 | 85.55 / 84.10 | 84.13 |
+| CNN 16 | 15.69 / 15.75 | 19.00 / 18.89 | 60.69 / 60.02 | 60.06 |
+| Decoder 4 | 43.51 / 43.48 | 56.45 / 56.53 | 162.10 / 161.69 | 161.96 |
+
+Across all five workloads training improved by 1.006× and inference
+by 1.001× by geometric mean. The largest slowdown was 0.4%, in
+single-image CNN inference. The two builds agreed bit for bit over
+18,053,586 values, including two updates. We did not retime the
+other frameworks in this repeat.
+
+Compile [replay.mojo](replay.mojo) with `-O3` and `-I` pointing at
+each package. Use `taskset -c 43,91 build/replay 64` for timing and
+`taskset -c 43,91 build/replay 2 all DIR` with separate empty
+directories for the [exact comparison](verify.py). Rescore with
+`python -S benchmarks/score.py benchmarks/results/a100-classic-repeat.csv.gz`.
+
 ## RTX PRO 4500 Blackwell
 
 The [repeat after tuning](#after-tuning-the-rectangular-products-and-adamw)
