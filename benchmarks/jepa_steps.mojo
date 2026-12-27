@@ -12,7 +12,9 @@ from ramp_common import F32
 from steps import save, windows
 
 
-def sample(d: Device, grid: PatchGrid, first: Int, stop: Int, total: Int) raises -> Tuple[F32, MaskedPrediction]:
+def sample(
+    d: Device, grid: PatchGrid, first: Int, stop: Int, total: Int, width: Int = 128,
+) raises -> Tuple[F32, MaskedPrediction]:
     """Draw this shard's patches and start all weights at the same global RNG offset."""
     var hidden = [grid.quadrant(b % 4) + grid.quadrant(3 - b % 4) for b in range(first, stop)]
     var mask = BlockMask(d, grid.size(), hidden, 2)
@@ -21,15 +23,15 @@ def sample(d: Device, grid: PatchGrid, first: Int, stop: Int, total: Int) raises
     rng.state += UInt64(first) * stride
     var x = rng.uniform([stop - first, grid.size(), 48], -1, 1, d, requires_grad=False)
     rng.state += UInt64(total - stop) * stride
-    var model = MaskedPrediction(grid, mask, 48, 128, 64, d, rng)
+    var model = MaskedPrediction(grid, mask, 48, width, width // 2, d, rng, heads=width // 64)
     return x^, model^
 
 
 def measure(
-    d: Device, side: Int, batch: Int, mode: String, full: Bool, replay: Bool, reps: Int, output: String,
+    d: Device, side: Int, batch: Int, mode: String, full: Bool, replay: Bool, reps: Int, output: String, width: Int,
 ) raises:
     var grid = PatchGrid(1, side, side)
-    var x, model = sample(d, grid, 0, batch, batch)
+    var x, model = sample(d, grid, 0, batch, batch, width)
     ref mask = model.mask
     var train = mode == "train"
     var teacher = model.encoder.frozen() if train else model.encoder.copy()
@@ -115,12 +117,21 @@ def main() raises:
     var side = Int(args[3]) if len(args) > 3 else 14
     var batch = Int(args[4]) if len(args) > 4 else 4
     var variant = String(args[5]) if len(args) > 5 else "both"
-    var output = String(args[6]) if len(args) > 6 else ""
+    var scaled = len(args) > 6 and args[6] == "--width"
+    if scaled and len(args) == 7:
+        raise Error("--width needs a positive multiple of 64")
+    var width = Int(args[7]) if scaled else 128
+    var path = 8 if scaled else 6
+    var output = String(args[path]) if len(args) > path else ""
     if (
-        len(args) > 7 or target not in ["cpu", "gpu", "replay"] or min(reps, side, batch) < 1 or side % 2
+        len(args) > path + 1 or target not in ["cpu", "gpu", "replay"] or min(reps, side, batch, width) < 1
+        or side % 2 or width % 64
         or variant not in ["both", "selected", "full"] or (output and variant == "both")
     ):
-        raise Error("usage: jepa-steps cpu|gpu|replay [reps] [even grid side] [batch] [both|full|selected] [snapshot dir]")
+        raise Error(
+            "usage: jepa-steps cpu|gpu|replay [reps] [even grid side] [batch] "
+            "[both|full|selected] [--width multiple-of-64] [snapshot dir]"
+        )
     var d = Device(gpu=target != "cpu", cache_bytes=256 << 20)
     for mode in ["encoder", "predict", "train"]:
         for full in [True, False]:
@@ -129,4 +140,4 @@ def main() raises:
                 continue
             if variant != "both" and full != (variant == "full"):
                 continue
-            measure(d, side, batch, mode, full, target == "replay", reps, output)
+            measure(d, side, batch, mode, full, target == "replay", reps, output, width)

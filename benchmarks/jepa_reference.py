@@ -31,7 +31,7 @@ def block(x, weights, queries=None):
     features = h if queries is None else norm(z)
 
     def split(t):
-        return t.view(*t.shape[:-1], 2, -1).transpose(1, 2)
+        return t.view(*t.shape[:-1], args.width // 64, -1).transpose(1, 2)
 
     y = F.scaled_dot_product_attention(split(features @ q), split(h @ k), split(h @ v))
     z = z + y.transpose(1, 2).reshape(z.shape) @ out
@@ -45,7 +45,8 @@ def measure(mode, full, *, loss_only=False):
     graph = args.engine.endswith("graph")
     uniform = sampler(42)
     x = torch.tensor(uniform((b, n, 48), 1), device=device)
-    pos, pred_pos = positions(side, 128), positions(side, 64)
+    width, hidden = args.width, args.width // 2
+    pos, pred_pos = positions(side, width), positions(side, hidden)
     r, c = np.indices((side, side)).reshape(2, -1) // (side // 2)
     quadrants = [np.flatnonzero(2 * r + c == q) for q in range(4)]
     targets = np.stack([np.r_[quadrants[i % 4], quadrants[3 - i % 4]] for i in range(b)])
@@ -61,10 +62,10 @@ def measure(mode, full, *, loss_only=False):
     def layer(width):
         return [weight(width, width) for _ in range(4)] + [weight(width, 2 * width), weight(2 * width, width)]
 
-    enc = [weight(48, 128), *layer(128)]
-    proj = weight(128, 64)
-    token = torch.tensor(uniform((64,), .02), device=device, requires_grad=train)
-    pred, head = layer(64), weight(64, 128)
+    enc = [weight(48, width), *layer(width)]
+    proj = weight(width, hidden)
+    token = torch.tensor(uniform((hidden,), .02), device=device, requires_grad=train)
+    pred, head = layer(hidden), weight(hidden, width)
     params = [*enc, proj, token, *pred, head]
     if train:
         teacher = [p.detach().clone() for p in enc]
@@ -76,7 +77,7 @@ def measure(mode, full, *, loss_only=False):
         if train:
             z = x @ teacher[0] + pos
             y = norm(block(z, teacher[1:]))[rows, ids] if full else norm(block(z, teacher[1:], z[rows, ids]))
-            y = y.reshape(2 * b, n // 4, 128)
+            y = y.reshape(2 * b, n // 4, width)
         context = norm(block(x[rows, ctx] @ enc[0] + pos[ctx], enc[1:])) @ proj + pred_pos[ctx]
         queries = pred_pos[tgt] + token
         inputs = torch.cat((context.repeat_interleave(2, dim=0), queries), dim=1)
@@ -172,10 +173,13 @@ if __name__ == "__main__":
     parser.add_argument("--reps", type=int, default=4)
     parser.add_argument("--side", type=int, default=14)
     parser.add_argument("--batch", type=int, default=4)
+    parser.add_argument("--width", type=int, default=128)
     parser.add_argument("--full", action="store_true")
     parser.add_argument("--verify", type=Path)
     parser.add_argument("--check", type=Path, help="compare a Mojo snapshot directory against --verify")
     args = parser.parse_args()
+    if args.width < 1 or args.width % 64:
+        parser.error("--width must be a positive multiple of 64")
     if min(args.side, args.batch, args.reps) < 1 or args.side % 2 or (args.check and not args.verify):
         parser.error("use positive sizes, even side, and --verify with --check")
     if args.check and args.verify.resolve() == args.check.resolve():

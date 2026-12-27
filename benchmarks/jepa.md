@@ -14,9 +14,9 @@ keeps the global batch fixed. See also the [attention kernels](h200.md#exact-fp3
 
 ## Image prediction
 
-The [model](../examples/jepa.mojo) sees 48 values per patch. It has a
-128-wide encoder and a 64-wide predictor, each with a single two-head
-Transformer block. Each image hides two opposite quadrants. The student
+The [model](../examples/jepa.mojo) sees 48 values per patch. By default
+it has a 128-wide encoder and a 64-wide predictor, each with a single
+two-head Transformer block. Each image hides two opposite quadrants. The student
 encodes the visible half once. Each target quadrant gets an independent
 prediction conditioned on that same context. The frozen teacher sees
 all patches, including the hidden ones.
@@ -227,6 +227,13 @@ The GPU process used the two logical CPUs in its allocation on the local NUMA
 node. Adjust affinity for the host. Choose a writable scratch directory with
 room for one grid's snapshots. The runner retains the timings and a separate
 CSV of numerical checks. Set `--trials 0` for verification alone.
+Set `--width` to a positive multiple of 64 to vary the number of heads.
+Encoder and predictor heads stay at 64 and 32 channels respectively.
+For instance, `--width 384` gives both blocks six heads. The runner
+checks the wider model against PyTorch, including both updates, and
+scores each width separately. Archives without a width column use 128.
+For a wider comparison, build both packages with the current harness
+or omit `--before` when the older executable only supports 128.
 
 ```sh
 export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2

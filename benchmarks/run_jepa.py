@@ -15,18 +15,21 @@ from pathlib import Path
 WINDOWS = [str(i) for i in range(1, 8)]
 METRICS = ["warm_ms", *WINDOWS, "mean_square"]
 SNAPSHOTS = ["encoder-1.bin", "predict-1.bin", "train-1.bin", "train-2.bin"]
-FIELDS = ["batch", "tokens", "mode", "rows", "engine"]
+FIELDS = ["batch", "tokens", "width", "mode", "rows", "engine"]
 
 
 def runs(args, side, check=False):
+    # The original 128-channel binaries predate the optional width argument.
+    width = ["--width", str(args.width)] if args.width != 128 else []
     for name, binary in [("before", args.before), ("mojo", args.binary)]:
         if binary:
             for mode in (("cpu",) if args.cpu else ("gpu", "replay")):
                 for variant in (["selected", "full"] if check else ["both"]):
-                    yield f"{name}-{mode}", variant, [binary, mode, str(args.reps), str(side), str(args.batch), variant]
+                    cmd = [binary, mode, str(args.reps), str(side), str(args.batch), variant, *width]
+                    yield f"{name}-{mode}", variant, cmd
     for engine in (("cpu",) if args.cpu else ("gpu", "graph", "compile-graph")):
         cmd = [sys.executable, "benchmarks/jepa_reference.py", engine, "--reps", str(args.reps),
-               "--batch", str(args.batch), "--side", str(side)]
+               "--batch", str(args.batch), "--side", str(side), *width]
         yield f"torch-{engine}", "selected", cmd
         yield f"torch-{engine}", "full", [*cmd, "--full"]
 
@@ -50,15 +53,15 @@ def verify(args, side, checks):
                 actual = file.replace("train-", "train-loss-") if loss_only else file
                 with (paths[reference] / file).open("rb") as expected:
                     if loss_only:
-                        # Skip the target and prediction, each [B, N/2, 128] FP32.
-                        expected.seek(2 * args.batch * (side**2 // 2) * 128 * 4)
+                        # Skip the target and prediction, each [B, N/2, width] FP32.
+                        expected.seek(2 * args.batch * (side**2 // 2) * args.width * 4)
                     n, errors, delta = compare(paths[key] / actual, expected, exact)
                 count += n
                 bad += errors
                 worst = max(worst, delta)
             if loss_only:
                 engine += "-loss"
-            checks.writerow([args.batch, side**2, engine, variant, *reference, int(exact), count, bad, worst])
+            checks.writerow([args.batch, side**2, args.width, engine, variant, *reference, int(exact), count, bad, worst])
             if bad:
                 raise ValueError(f"{key} vs {reference} at {side**2} tokens failed for {bad} values")
 
@@ -103,7 +106,7 @@ def samples(data, batch, side, variant):
 def sweep(args):
     with args.out.with_suffix("").with_suffix(".checks.csv").open("x", newline="") as file:
         checks = csv.writer(file, lineterminator="\n")
-        checks.writerow(["batch", "tokens", "engine", "variant", "reference", "query_rows",
+        checks.writerow(["batch", "tokens", "width", "engine", "variant", "reference", "query_rows",
                          "bitwise", "values", "outside", "max_abs"])
         for side in args.sides:
             print("Checking", side**2, "tokens", flush=True)
@@ -126,7 +129,7 @@ def sweep(args):
                 print("Timing", trial, side**2, engine, variant, flush=True)
                 data = subprocess.check_output(cmd, text=True)
                 for mode, how, values in samples(data, args.batch, side, variant):
-                    out.writerow([args.batch, side**2, mode, how, engine, trial, args.reps, *values])
+                    out.writerow([args.batch, side**2, args.width, mode, how, engine, trial, args.reps, *values])
     with args.out.open("xb") as file:
         file.write(gzip.compress(buf.getvalue().encode(), mtime=0))
     report(args.out)
@@ -137,7 +140,10 @@ def summaries(path, *, matched=False):
     times, warm, trials = defaultdict(list), defaultdict(list), defaultdict(dict)
     with gzip.open(path, "rt") as file:
         for row in csv.DictReader(file):
-            key = tuple(int(row[k]) if k in ("batch", "tokens") else row[k] for k in FIELDS)
+            row.setdefault("width", "128")
+            if int(row["width"]) <= 0 or int(row["width"]) % 64:
+                raise ValueError("invalid encoder width")
+            key = tuple(int(row[k]) if k in ("batch", "tokens", "width") else row[k] for k in FIELDS)
             trial, reps = int(row["trial"]), int(row["reps"])
             values = [float(row[k]) for k in WINDOWS]
             if (trial in trials[key] or min(trial, reps) < 1
@@ -155,8 +161,8 @@ def summaries(path, *, matched=False):
         # A dropped row must not remove a slow case or a fast reference.
         programs = defaultdict(set)
         schedules = {}
-        for (batch, tokens, mode, strategy, engine), runs in trials.items():
-            group = batch, engine.endswith("-cpu")
+        for (batch, tokens, width, mode, strategy, engine), runs in trials.items():
+            group = batch, width, engine.endswith("-cpu")
             programs[group, tokens].add((engine, mode, strategy))
             if runs != schedules.setdefault(group, runs) or max(runs) != len(runs):
                 raise ValueError(f"unmatched trials or repetitions for batch {batch}")
@@ -186,10 +192,10 @@ def report(path):
 def score(path):
     """Compare the default query strategy with the fastest reference for each case."""
     cases = defaultdict(dict)
-    for (batch, tokens, mode, strategy, engine), med, p95, _, _, count in summaries(path, matched=True):
-        cases[batch, tokens, mode][engine, strategy] = med, p95, count
+    for (batch, tokens, width, mode, strategy, engine), med, p95, _, _, count in summaries(path, matched=True):
+        cases[batch, tokens, width, mode][engine, strategy] = med, p95, count
     groups = defaultdict(list)
-    for (batch, tokens, mode), runs in sorted(cases.items()):
+    for (batch, tokens, width, mode), runs in sorted(cases.items()):
         strategy = "unmasked" if mode == "encoder" else "selected"
         for (engine, rows), (med, p95, count) in sorted(runs.items()):
             if not engine.startswith("mojo-") or rows != strategy:
@@ -200,12 +206,12 @@ def score(path):
                 raise ValueError(f"missing reference or unequal sample counts at {batch}, {tokens}, {mode}")
             best, tail, reference = min(refs)
             base = runs.get((engine.replace("mojo-", "before-"), rows))
-            gains = groups[batch, engine, "train" if mode == "train" else "infer"]
+            gains = groups[batch, width, engine, "train" if mode == "train" else "infer"]
             gains.append((base[0] / med if base else None, best / med, p95 <= .9 * tail))
-            print(batch, tokens, mode, engine, f"{med:.2f} us", *reference, f"{best:.2f} us", f"{best / med:.3f}x")
+            print(batch, tokens, width, mode, engine, f"{med:.2f} us", *reference, f"{best:.2f} us", f"{best / med:.3f}x")
     if not groups:
         raise ValueError("no measurements of the default query strategy")
-    print("batch engine mode before_gmean reference_gmean wins p95_pass")
+    print("batch width engine mode before_gmean reference_gmean wins p95_pass")
     for key, ratios in sorted(groups.items()):
         before, ref, tail = zip(*ratios)
         base = f"{statistics.geometric_mean(before):.3f}" if all(before) else "n/a"
@@ -225,12 +231,15 @@ if __name__ == "__main__":
     parser.add_argument("--scratch", type=Path, help="temporary directory for binary snapshots")
     parser.add_argument("--sides", type=int, nargs="+", default=[8, 14, 24, 32])
     parser.add_argument("--batch", type=int, default=4)
+    parser.add_argument("--width", type=int, default=128, help="encoder channels, with 64 channels per head")
     parser.add_argument("--reps", type=int, default=32)
     parser.add_argument("--trials", type=int, default=3, help="zero only checks snapshots")
     options = parser.parse_args()
     if options.report or options.score:
         (score if options.score else report)(options.out)
         sys.exit()
+    if options.width < 1 or options.width % 64:
+        parser.error("--width must be a positive multiple of 64")
     if (options.trials < 0 or min(options.batch, options.reps, *options.sides) < 1
             or any(n % 2 for n in options.sides) or len(set(options.sides)) != len(options.sides)):
         parser.error("use positive sizes, distinct even sides and nonnegative trials")
