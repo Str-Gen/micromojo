@@ -173,3 +173,56 @@ pixi run --locked bench-lejepa-pair -- auto moments 5 11 0
 build/lejepa-pair auto features 32 256 8
 build/lejepa-pair auto moments 32 256 8
 ```
+
+### Two RTX PRO 4500 Blackwell GPUs
+
+[Raw timings and checks](results/blackwell-lejepa-pair.csv.gz)
+
+GPULab cluster 104, driver 615.71.09, Xeon w5-3535X, logical CPUs
+16 and 36, Mojo 1.3.0 and MAX 26.8.0 at `8345a88`. The two GPUs share
+a NUMA node across PCIe host bridges. Both the driver topology and
+PyTorch 2.8+cu128 reported bidirectional peer capability, but MAX
+reported it unavailable. Flywheel's `auto` used **pinned host staging**
+for both exchanges. Explicit `peer` raised an error. Each update moved
+1,625,088 gradient bytes, in addition to the message for the penalty.
+
+Median / p95 in µs per complete update, using the same patch encoder
+and views as the one-GPU experiment above. Variant 0 runs the unsplit
+graph, variant 1 uses the two shards. Each process alternated them for
+seven windows of eight steps after four warmups per variant. Three
+trials switched the order of the strategies and reversed the shape
+order on trial two. Each two-GPU column has its own one-GPU control.
+The final column divides the single-GPU median by the two-GPU median
+for the moments strategy.
+
+| Global batch | Directions | One, features control | Two, features | One, moments control | Two, moments | Speedup |
+|---:|---:|---:|---:|---:|---:|---:|
+| 5 | 11 | 152 / 153 | 242 / 243 | 152 / 153 | 250 / 253 | 0.61× |
+| 32 | 64 | 233 / 234 | 296 / 303 | 234 / 235 | 296 / 304 | 0.79× |
+| 32 | 256 | 251 / 251 | 312 / 314 | 251 / 251 | 302 / 303 | 0.83× |
+| 32 | 1,024 | 355 / 355 | 408 / 410 | 353 / 354 | 367 / 369 | 0.96× |
+| 128 | 64 | 519 / 521 | 468 / 469 | 521 / 522 | 451 / 457 | 1.16× |
+| 128 | 256 | 617 / 618 | 573 / 577 | 616 / 617 | 492 / 493 | 1.25× |
+| 128 | 1,024 | 995 / 1,006 | 964 / 985 | 996 / 998 | 708 / 712 | 1.41× |
+| 512 | 64 | 1,583 / 1,602 | 1,091 / 1,098 | 1,583 / 1,605 | 964 / 970 | 1.64× |
+| 512 | 256 | 1,970 / 2,002 | 1,472 / 1,482 | 1,953 / 2,003 | 1,145 / 1,153 | 1.71× |
+| 512 | 1,024 | 4,444 / 4,463 | 3,919 / 3,937 | 4,451 / 4,477 | 2,071 / 2,084 | 2.15× |
+
+At 512 images and 1,024 directions the moments message used 557,056
+bytes against 524,288 bytes for features. Its advantage here comes
+with less duplicated calculation despite a larger message. The two
+shards have different kernel shapes and working sets from the full
+batch. A ratio above two at this one size does not predict scaling to
+more devices. At 32 images even the faster exchange lost to one GPU.
+
+Across 120 verification updates the two replicas agreed exactly.
+The largest differences from the corresponding joint batches were
+`5.83e-11` in consistency, `3.06e-5` in the batch-scaled penalty and
+`6.26e-7` in gradients, weights or moments, rounded up. Every value
+met the absolute plus relative tolerance. To reproduce a cell, run
+the command below for each policy in three separate processes.
+The archive prefixes each benchmark line with trial and binary name.
+
+```sh
+taskset -c 16,36 build/lejepa-pair auto moments 512 1024 8
+```
