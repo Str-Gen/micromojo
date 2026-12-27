@@ -92,7 +92,9 @@ count in place after warmup. They save the results of two actual replays.
 Use `verify.py` on mixed outputs to locate differences under the FP32
 thresholds. `rounding.py` reconstructs both residual updates with integer
 ties-to-even rounding and FP64 dot products, including a separate seed
-for each saved forward. Its `--mlp` option also checks flagged second-step
+for each saved forward. It also recomputes AdamW in FP64 with the run's
+observed gradient, rounds through an FP32 master weight, and counts the
+BF16 inputs that would differ at the next product. Its `--mlp` option checks flagged second-step
 logits against that run's own first-step weights. Use `--audit` for a full
 directory comparison. It requires the FP32 tolerances everywhere except
 the second residual and MLP predictions, and runs both reconstruction

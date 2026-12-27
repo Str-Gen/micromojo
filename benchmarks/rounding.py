@@ -45,7 +45,13 @@ def check(directory):
             print(f"  {name} {error:.5g}")
             if not error <= tolerance:
                 raise ValueError(f"{name} error exceeds {tolerance}")
-        states.append((seed, rounded(weight)))
+        # Compare each implementation to its own ideal AdamW update using
+        # the observed gradient. Keep the FP32 master-weight round before
+        # the next BF16 product. This diagnostic never changes the audit.
+        following = rounded(weight)
+        ideal = rounded(update.astype(np.float32))
+        print("  BF16 weights differing from FP64 via FP32", np.count_nonzero(following != ideal))
+        states.append((seed, following))
         w, previous_m, previous_v = weight, first.astype(np.float64), second.astype(np.float64)
     return states
 
