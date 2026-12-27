@@ -81,6 +81,7 @@ def run(device: Device) raises:
     check[True, False](device, 16, 24, 129, 2, 0.25)
     check[True, False](device, 64, 64, 1152, 1, -0.5)
     check[True, False](device, 48, 128, 393, 1, 0.5)
+    check[True, False](device, 96, 112, 2561, 1, -0.25)
     comptime F = Tensor[.float32]
     var left = F.full([2, 257, 16], 1, device)
     var right = F.full([2, 257, 24], -0.5, device)

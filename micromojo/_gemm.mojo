@@ -119,10 +119,24 @@ def _outer_kernel(
         var y = _load[4, True](b, batch * depth + t, cols, col)
         comptime for p in range(4):
             acc[p] = y.fma(_Vec(x[p]), acc[p])
+    # Reduce within each warp first. Each of the 16 output vectors
+    # then needs one lane and one read from each warp, with one barrier
+    # for the whole tile. The per-warp layout keeps stores contiguous.
+    var sums = stack_allocation[16 * 64, Float32, address_space=.shared, alignment=16]()
+    var wid, local = divmod(thread_idx.x, 32)
     comptime for p in range(4):
-        var value = _merge[128, 4, 4](acc[p])
-        if not group:
-            _store4[True](c, (batch * rows + r + p) * cols + col, col, 4, value * alpha, beta, prior)
+        var sum = _Vec(0)
+        comptime for q in range(4):
+            sum[q] = warp.lane_group_sum[num_lanes=8, stride=4](acc[p][q])
+        if local < 4:
+            sums.unsafe_offset(wid * 64 + p * 16 + lane * 4).unsafe_store[alignment=16](sum)
+    barrier()
+    if thread_idx.x < 16:
+        var value = _Vec(0)
+        comptime for w in range(16):
+            value += sums.unsafe_offset(w * 64 + thread_idx.x * 4).unsafe_load[width=4, alignment=16]()
+        var index = (batch * rows + r + group) * cols + col
+        _store4[True](c, index, col, 4, value * alpha, beta, prior)
 
 
 @__llvm_metadata(MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(_threads[size, vec, transpose_a])))
@@ -413,8 +427,9 @@ def gpu_gemm[ta: Bool, tb: Bool](
         # A warp per dot product would stride through both inputs. Use up to
         # two 8×8 blocks per SM, keeping short, wide products on the pipeline.
         var outputs = m * n * batches
+        var max_depth = 4096 if outputs > 64 * sms else 2048
         if (m % 8 == n % 8 == 0 and 512 <= outputs <= 128 * sms
-            and 128 <= k <= 2048 and (k > 256 or outputs <= 4096)):
+            and 128 <= k <= max_depth and (k > 256 or outputs <= 4096)):
             ctx.enqueue_function[_outer_kernel](
                 a, b, c, Int64(m), Int64(n), Int64(k), alpha, beta, prior, grid_dim=outputs // 64, block_dim=512,
             )
