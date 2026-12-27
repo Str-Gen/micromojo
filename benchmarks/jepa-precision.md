@@ -332,3 +332,38 @@ for width in 128 384 768; do
 done
 python3 benchmarks/run_jepa.py benchmarks/results/blackwell-jepa-mixed-torch.csv.gz --score
 ```
+
+### Short attention with matched projection precision
+
+[Raw windows](results/blackwell-jepa-short-mixed.csv.gz) · [Per-file checks](results/blackwell-jepa-short-mixed.checks.csv)
+
+This repeat on GPU 1 and CPUs 17 and 37 used the same batch, grids,
+repetitions and PyTorch settings. The paired Mojo runs compare
+`67d5eed` with `7de4aa6`, which includes both the [packing changes](blackwell.md#rectangular-bf16-projections)
+and [short attention](blackwell.md#short-image-attention). Use the
+Python runner at `6dc2dea` with the two binaries as `--before` and
+`--binary` in the command above.
+
+The ratios below divide the control or fastest measured PyTorch median
+by the new replay median. Wins count cases faster than PyTorch.
+
+| Width | Train vs control | Train vs PyTorch | Wins | Infer vs control | Infer vs PyTorch | Wins |
+|---:|---:|---:|---:|---:|---:|---:|
+| 128 | 1.049× | 1.739× | 3/3 | 1.040× | 1.201× | 6/6 |
+| 384 | 1.111× | 1.605× | 3/3 | 1.090× | 1.145× | 5/6 |
+| 768 | 1.107× | 1.300× | 3/3 | 1.106× | 1.060× | 3/6 |
+| All | 1.088× | 1.537× | 9/9 | 1.078× | 1.134× | 14/18 |
+
+At 768 channels and 196 patches, training fell from 1,440.32 to
+1,096.68 µs, ahead of PyTorch at 1,361.33 µs. PyTorch retained the
+lead on the encoder (143.11 versus 188.54 µs) and prediction (206.78
+versus 235.68 µs). The p95 goal held in 9/9 training and 13/18
+inference comparisons.
+
+All 1,007,931,464 comparisons of Mojo replay with the corresponding
+eager snapshots were bitwise exact across builds and query strategies.
+Against eager PyTorch, 6,563,013 of 251,982,866 selected-query values
+from the updated eager model exceeded the FP32 bound. The maximum
+absolute difference was below 0.005650. The measurements compare
+execution time under matching precision rules. The two implementations
+do not produce identical training trajectories.
