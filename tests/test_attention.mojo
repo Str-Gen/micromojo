@@ -195,6 +195,9 @@ def check(device: Device) raises:
     compare(device, 64, 192, 32, False, heads=6, kv=6)
     compare(device, 98, 98, 64, False, heads=4, kv=4)
     compare(device, 98, 196, 64, False, heads=4, kv=4)
+    compare(device, 121, 363, 32, False, heads=3, kv=3)
+    compare(device, 112, 1024, 32, False, heads=3, kv=3)
+    compare(device, 98, 1024, 32, False, heads=4, kv=4)
     # Packed queries, shared heads and partial last tiles.
     compare(device, 576 if device.is_gpu else 1024, 1024, 64, False, heads=2)
     compare(device, 512, 576, 64, False, heads=2)

@@ -312,6 +312,13 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
                 shared_mem_bytes=16 * depth * (d + 4) + 4 * exchange,
             )
 
+        comptime if sm120 and d == 32 and not backward:
+            # One query per team exposes more independent blocks. Keep
+            # two queries per team if the smaller tiles add a wave.
+            if short and tiles(16) <= sms:
+                launch[1, teams=16]()
+                return True
+
         comptime if default_accelerator()._is_sm_9x():
             if not causal:
                 # The key sweep owns KV rows, which can differ from Q
