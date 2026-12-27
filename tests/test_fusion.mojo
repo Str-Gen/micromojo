@@ -1,6 +1,6 @@
 """A new composite scalar expression, its seeded VJP and graph ownership."""
 
-from std.math import exp, log1p, tanh
+from std.math import cos, exp, log1p, sin, tanh
 from micromojo import gpu_target_available
 from std.testing import assert_equal, assert_raises, assert_true
 from micromojo import Device, Dual, Tensor, fused
@@ -11,6 +11,23 @@ comptime F = Tensor[.float32]
 
 def gate[dt: DType, w: Int](x: Dual[dt, w]) -> Dual[dt, w]:
     return (x * x + 1.5).tanh() * x.sigmoid() * x.softplus()
+
+
+def wave[dt: DType, w: Int](x: Dual[dt, w]) -> Dual[dt, w]:
+    return (x * 2).sin() * (x * 2).cos()
+
+
+def periodic(device: Device) raises:
+    var values = [Float32(i - 19) * 0.125 for i in range(39)]
+    var x = F(values.copy(), [39], device, requires_grad=True)
+    var y = fused[wave](x)
+    y.backward(x.detach())
+    var outputs = y.values()
+    var grads = x.grad().values()
+    for i in range(len(values)):
+        var u = Float64(values[i])
+        assert_true(abs(Float64(outputs[i]) - sin(4 * u) / 2) < 2e-6)
+        assert_true(abs(Float64(grads[i]) - 2 * u * cos(4 * u)) < 3e-6)
 
 
 def reference(x: Float64) -> Float64:
@@ -174,6 +191,7 @@ def check(device: Device) raises:
     isolation(Device(gpu=device.is_gpu, cache_bytes=1 << 20))
     custom(device)
     binary(device)
+    periodic(device)
     reduced(device)
     biased(device)
     var values = [Float32(i - 9) * 0.3 for i in range(19)]

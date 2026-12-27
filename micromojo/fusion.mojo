@@ -1,6 +1,6 @@
 """Fuse one- and two-input expressions with their partial derivatives at compile time."""
 
-from std.math import ceildiv, exp, log1p
+from std.math import ceildiv, cos, exp, log1p, sin
 from layout import Coord
 from .tensor import CUSTOM, MUL, SUM, Tensor, _bias, _row_fold, _tanh
 
@@ -41,6 +41,14 @@ struct Dual[dt: DType, w: Int](TrivialRegisterPassable):
         comptime assert Self.dt.is_floating_point()
         var y = exp(self.value)
         return Self(y, self.slope * y)
+
+    def sin(self) -> Self:
+        comptime assert Self.dt.is_floating_point()
+        return Self(sin(self.value), self.slope * cos(self.value))
+
+    def cos(self) -> Self:
+        comptime assert Self.dt.is_floating_point()
+        return Self(cos(self.value), -self.slope * sin(self.value))
 
     def tanh(self) -> Self:
         comptime assert Self.dt.is_floating_point()
