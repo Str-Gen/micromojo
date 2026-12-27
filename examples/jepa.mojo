@@ -212,11 +212,14 @@ struct PatchEncoder(Copyable):
         var z = self._project(patches)
         return layer_norm(self.block(z, z))
 
-    def visible(self, patches: F32, mask: BlockMask) raises -> F32:
+    def _visible_input(self, patches: F32, mask: BlockMask) raises -> F32:
         if mask.tokens != self.position.shape()[0]:
             raise Error("mask must match the encoder grid")
         var x = mask.select(patches, visible=True)
-        var z = x.matmul(self.projection, bias=self.position.gather(mask.context_pos))
+        return x.matmul(self.projection, bias=self.position.gather(mask.context_pos))
+
+    def visible(self, patches: F32, mask: BlockMask) raises -> F32:
+        var z = self._visible_input(patches, mask)
         return layer_norm(self.block(z, z))
 
     def targets(self, patches: F32, mask: BlockMask, *, full: Bool = False) raises -> F32:
