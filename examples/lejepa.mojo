@@ -4,8 +4,21 @@ from std.math import exp
 from fourier import fourier_mean
 from micromojo import Device, Linear, RNG
 from micromojo.nn import gelu, l2_norm
-from jepa import PatchEncoder, PatchGrid
+from jepa import PatchEncoder, PatchGrid, patchify
 from ramp_common import F32, Model
+
+
+def local_crops(images: F32, patch: Int) raises -> F32:
+    """Three overlapping half-width crops from each half of a batch of images."""
+    var s = images.shape()
+    if len(s) != 4 or s[1] % 2 or s[2] % 4:
+        raise Error("need channels-last images with even height and width divisible by four")
+    var h, w = s[1] // 2, s[2] // 2
+    var crops = List[F32]()
+    for r in [0, h]:
+        for c in [0, w // 2, w]:
+            crops.append(patchify(images.narrow(1, r, h).narrow(2, c, w), patch))
+    return F32.stack(crops)
 
 
 def _directions(width: Int, sketches: Int, d: Device, mut rng: RNG) raises -> F32:
@@ -61,8 +74,21 @@ struct SIGReg(Copyable):
         return self.penalty(self.moments(z), z.shape()[1])
 
 
-def consistency(z: F32) raises -> F32:
-    return (z - z.mean(0, keepdim=True)).square().mean()
+def consistency(z: F32, global_views: Int = 0) raises -> F32:
+    """Predict the per-image mean of the leading global views from every view.
+
+    With no local crops all views contribute to the mean. Differentiate
+    through the mean as well as through the individual predictions.
+    """
+    if z.ndim() != 3 or not z.numel() or not 0 <= global_views <= z.shape()[0]:
+        raise Error("need [views, batch, features] and a valid global view count")
+    var anchors = z.narrow(0, 0, global_views) if 0 < global_views < z.shape()[0] else z.copy()
+    return (z - anchors.mean(0, keepdim=True)).square().mean()
+
+
+def _pool(encoder: PatchEncoder, views: F32) raises -> F32:
+    var s = views.shape()
+    return encoder(views.reshape([s[0] * s[1], s[2], s[3]])).mean(1)
 
 
 struct LeJEPA(Model):
@@ -86,12 +112,28 @@ struct LeJEPA(Model):
         var s = views.shape()
         if len(s) != 4 or s[0] < 2 or s[1] < 1:
             raise Error("expected at least two views of a batch of patch sequences")
-        var x = self.encoder(views.reshape([s[0] * s[1], s[2], s[3]])).mean(1)
-        return self.down(gelu(self.up(x))).reshape([s[0], s[1], -1])
+        return self._project(_pool(self.encoder, views), s[1])
+
+    def project_crops(self, views: F32, crops: F32, positions: F32) raises -> F32:
+        """Encode each resolution once, then project all pooled features together."""
+        var a, b = views.shape(), crops.shape()
+        if (len(a) != 4 or len(b) != 4 or not views.numel() or not crops.numel()
+            or a[1] != b[1] or a[3] != b[3] or positions.requires_grad()
+            or positions.shape() != [b[2], self.encoder.position.shape()[1]]):
+            raise Error("need matched view batches and fixed local patch positions")
+        var local = self.encoder.copy()
+        local.position = positions.copy()
+        var x = F32.cat([_pool(self.encoder, views), _pool(local, crops)], axis=0)
+        return self._project(x, a[1])
+
+    def _project(self, x: F32, batch: Int) raises -> F32:
+        return self.down(gelu(self.up(x))).reshape([x.shape()[0] // batch, batch, -1])
+
+    def loss(self, z: F32, global_views: Int = 0) raises -> F32:
+        return F32.stack([consistency(z, global_views), self.regularizer(z)])
 
     def __call__(self, views: F32) raises -> F32:
-        var z = self.project(views)
-        return F32.stack([consistency(z), self.regularizer(z)])
+        return self.loss(self.project(views))
 
     def parameters(self) -> List[F32]:
         return self.encoder.parameters() + self.up.parameters() + self.down.parameters()

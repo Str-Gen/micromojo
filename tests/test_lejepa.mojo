@@ -3,9 +3,10 @@
 from std.math import cos, exp, sin
 from std.testing import assert_equal, assert_raises, assert_true
 from micromojo import Device, RNG, gpu_target_available
+from micromojo.nn import gelu
 from fourier import fourier_mean
 from jepa import PatchGrid
-from lejepa import LeJEPA, SIGReg
+from lejepa import LeJEPA, SIGReg, consistency, local_crops
 from ramp_common import F32
 
 
@@ -88,8 +89,66 @@ def quadrature(z: F32, sketch: SIGReg) raises:
         assert_true(abs(Float64(actual[i]) - grad[i]) < 3e-6)
 
 
+def check_crops(d: Device) raises:
+    """Compare resolution groups to one encoder and projector call per view."""
+    var pixels = F32([Float32(i) for i in range(32)], [1, 4, 8, 1], d)
+    var tiles = local_crops(pixels, 2)
+    assert_equal(tiles.shape(), [6, 1, 2, 4])
+    assert_equal(tiles.select(0, 4).values(), [Float32(i) for i in [18, 19, 26, 27, 20, 21, 28, 29]])
+    with assert_raises():
+        _ = local_crops(pixels.narrow(2, 0, 6), 2)
+    var rng = RNG(712)
+    var net = LeJEPA(PatchGrid(1, 2, 3), 5, 12, 7, 11, d, rng)
+    var global_views = rng.uniform([2, 3, 6, 5], -1, 1, d)
+    var local = rng.uniform([6, 3, 2, 5], -0.5, 1.5, d)
+    var positions = PatchGrid(1, 1, 2).positions(12, d)
+    var seed = F32([0.95, 0.05], [2], d)
+    var joined = net.project_crops(global_views, local, positions)
+    var terms = net.loss(joined, 2)
+    terms.backward(seed)
+    var leaves = net.parameters() + [global_views.copy(), local.copy()]
+    var gradients = [p.grad() for p in leaves]
+    for p in leaves:
+        p.zero_grad()
+
+    var rows = List[F32]()
+    var encoder = net.encoder.copy()
+    for i in range(8):
+        if i == 2:
+            encoder.position = positions.copy()
+        var view = global_views.select(0, i) if i < 2 else local.select(0, i - 2)
+        var pooled = encoder(view).mean(1)
+        rows.append(net.down(gelu(net.up(pooled))))
+    var z = F32.stack(rows)
+    var center = (rows[0] + rows[1]) * 0.5
+    var align = (z - center).square().mean()
+    assert_true(abs(align.item() - consistency(z).item()) > 1e-6)
+    var expected = F32.stack([align^, net.regularizer(z)])
+    expected.backward(seed)
+
+    def close(a: F32, b: F32) raises:
+        assert_equal(a.shape(), b.shape())
+        var x, y = a.values(), b.values()
+        for i in range(len(x)):
+            assert_true(abs(x[i] - y[i]) <= 2e-5 + 2e-4 * abs(y[i]))
+
+    close(joined, z)
+    close(terms, expected)
+    for i in range(len(gradients)):
+        close(gradients[i], leaves[i].grad())
+    with assert_raises():
+        _ = net.project_crops(global_views, local.narrow(1, 0, 2), positions)
+    with assert_raises():
+        _ = net.project_crops(global_views, local, net.encoder.position)
+    with assert_raises():
+        _ = net.project_crops(global_views, local, F32.full([2, 12], 0, d, requires_grad=True))
+    with assert_raises():
+        _ = consistency(joined, 9)
+
+
 def check(d: Device) raises:
     check_moments(d)
+    check_crops(d)
     var rng = RNG(981)
     var reg = SIGReg(5, 7, d, rng)
     assert_true(not reg.directions.requires_grad())
