@@ -38,7 +38,7 @@ def block(x, weights, queries=None):
     return z + F.gelu(norm(z) @ up, approximate="tanh") @ down
 
 
-def measure(mode, full):
+def measure(mode, full, *, loss_only=False):
     b, side = args.batch, args.side
     n = side * side
     train = mode == "train"
@@ -85,7 +85,7 @@ def measure(mode, full):
         if not train:
             return (output,)
         loss = F.smooth_l1_loss(output, y)
-        return (y, output, loss) if args.verify else (loss,)
+        return (loss,) if loss_only else (y, output, loss)
 
     if args.engine == "compile-graph":
         compute = torch.compile(compute, dynamic=False, fullgraph=True)
@@ -109,11 +109,12 @@ def measure(mode, full):
             for p in params:
                 tensors.extend([p.grad, opt.state[p]["exp_avg"], opt.state[p]["exp_avg_sq"], p])
             tensors.extend(teacher)
-        path = args.verify / f"{mode}-{index}.bin"
+        stem = "train-loss" if loss_only else mode
+        path = args.verify / f"{stem}-{index}.bin"
         with path.open("wb") as file:
             for t in tensors:
                 t.detach().cpu().numpy().tofile(file)
-        if args.check:
+        if args.check and not loss_only:
             count, bad, error = compare(args.check / path.name, path, False)
             print(path.name, count, bad, error, sep=",")
             if bad:
@@ -187,4 +188,8 @@ if __name__ == "__main__":
     if device == "cuda":
         torch.cuda.set_stream(torch.cuda.Stream())
     for name in ("encoder", "predict", "train"):
-        measure(name, args.full)
+        measure(name, args.full, loss_only=not args.verify)
+    # Returning intermediates can change Inductor's fusion decisions.
+    # Also check the timed graph from the same initial weights.
+    if args.verify and args.engine == "compile-graph":
+        measure("train", args.full, loss_only=True)

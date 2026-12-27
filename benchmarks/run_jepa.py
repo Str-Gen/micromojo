@@ -28,8 +28,7 @@ def runs(args, side, check=False):
         cmd = [sys.executable, "benchmarks/jepa_reference.py", engine, "--reps", str(args.reps),
                "--batch", str(args.batch), "--side", str(side)]
         yield f"torch-{engine}", "selected", cmd
-        if engine in ("cpu", "graph"):
-            yield f"torch-{engine}", "full", [*cmd, "--full"]
+        yield f"torch-{engine}", "full", [*cmd, "--full"]
 
 
 def verify(args, side, checks):
@@ -44,14 +43,22 @@ def verify(args, side, checks):
             extra = ["--verify", path] if engine.startswith("torch") else [path]
             subprocess.run([*cmd, *extra], check=True)
 
-        def validate(key, reference, exact=False):
+        def validate(key, reference, exact=False, loss_only=False):
             count, bad, worst = 0, 0, 0
-            for file in SNAPSHOTS:
-                n, errors, delta = compare(paths[key] / file, paths[reference] / file, exact)
+            engine, variant = key
+            for file in SNAPSHOTS[2:] if loss_only else SNAPSHOTS:
+                actual = file.replace("train-", "train-loss-") if loss_only else file
+                with (paths[reference] / file).open("rb") as expected:
+                    if loss_only:
+                        # Skip the target and prediction, each [B, N/2, 128] FP32.
+                        expected.seek(2 * args.batch * (side**2 // 2) * 128 * 4)
+                    n, errors, delta = compare(paths[key] / actual, expected, exact)
                 count += n
                 bad += errors
                 worst = max(worst, delta)
-            checks.writerow([args.batch, side**2, *key, *reference, int(exact), count, bad, worst])
+            if loss_only:
+                engine += "-loss"
+            checks.writerow([args.batch, side**2, engine, variant, *reference, int(exact), count, bad, worst])
             if bad:
                 raise ValueError(f"{key} vs {reference} at {side**2} tokens failed for {bad} values")
 
@@ -60,6 +67,8 @@ def verify(args, side, checks):
             engine, variant = key
             if key != reference:
                 validate(key, reference)
+            if engine == "torch-compile-graph":
+                validate(key, reference, loss_only=True)
             if engine.endswith("-replay"):
                 validate(key, (engine.replace("-replay", "-gpu"), variant), exact=True)
         candidate = "mojo-cpu" if args.cpu else "mojo-replay"
