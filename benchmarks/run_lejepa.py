@@ -21,17 +21,25 @@ SKETCHES = (64, 256, 1024)
 WIDTH = 128
 
 
+def command(args, exe, path=""):
+    # Keep the original fixed-batch binaries usable as controls.
+    cmd = [exe, str(args.reps)]
+    if args.batch != 32:
+        return [*cmd, path, str(args.batch)]
+    return [*cmd, path] if path else cmd
+
+
 def verify(args, programs):
     with tempfile.TemporaryDirectory(dir=args.scratch) as root:
         paths = []
         for label, exe in programs:
             path = Path(root) / label
             path.mkdir()
-            subprocess.run([exe, str(args.reps), path], check=True)
+            subprocess.run(command(args, exe, path), check=True)
             paths.append(path)
         with args.out.with_suffix("").with_suffix(".checks.csv").open("x") as file:
             checks = csv.writer(file, lineterminator="\n")
-            checks.writerow(["sketches", "step", "values", "outside", "max_abs", "dir_diff",
+            checks.writerow(["batch", "sketches", "step", "values", "outside", "max_abs", "dir_diff",
                              "terms_diff", "loss_diff", "state_diff"])
             for n in SKETCHES:
                 # Snapshots start with the directions, two terms and the weighted scalar loss.
@@ -48,7 +56,7 @@ def verify(args, programs):
                         raise ValueError(f"reused directions at step {step}")
                     previous = current
                     delta = np.abs(data[0] - data[1])
-                    checks.writerow([n, step, count, bad, worst, delta[:end].max(),
+                    checks.writerow([args.batch, n, step, count, bad, worst, delta[:end].max(),
                                      delta[end:end + 2].max(), delta[end + 2], delta[end + 3:].max()])
 
 
@@ -72,13 +80,13 @@ def sweep(args):
     verify(args, programs)
     buf = io.StringIO()
     out = csv.writer(buf, lineterminator="\n")
-    out.writerow(["version", "trial", "reps", "sketches", "mode", "key", "value"])
+    out.writerow(["version", "batch", "trial", "reps", "sketches", "mode", "key", "value"])
     times = defaultdict(list)
     for trial in range(1, args.trials + 1):
         for version, exe in programs if trial % 2 else reversed(programs):
-            output = subprocess.check_output([exe, str(args.reps)], text=True)
+            output = subprocess.check_output(command(args, exe), text=True)
             for n, mode, key, value in samples(output):
-                out.writerow([version, trial, args.reps, n, mode, key, value])
+                out.writerow([version, args.batch, trial, args.reps, n, mode, key, value])
                 if key in WINDOWS:
                     times[int(n), mode, version].append(float(value) * 1000)
     with args.out.open("xb") as file:
@@ -95,11 +103,12 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, default=Path("build/lejepa-steps"))
     parser.add_argument("--before", type=Path, required=True)
     parser.add_argument("--scratch", type=Path)
+    parser.add_argument("--batch", type=int, default=32)
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--reps", type=int, default=8)
     options = parser.parse_args()
-    if min(options.trials, options.reps) < 1:
-        parser.error("trial and repetition counts must be positive")
+    if min(options.batch, options.trials, options.reps) < 1:
+        parser.error("batch, trial and repetition counts must be positive")
     if not options.out.name.endswith(".csv.gz") or options.out.exists():
         parser.error("choose a new .csv.gz file")
     options.out.parent.mkdir(parents=True, exist_ok=True)

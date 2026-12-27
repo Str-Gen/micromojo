@@ -12,8 +12,7 @@ from ramp_common import F32, I32
 from steps import save, windows
 
 
-def measure(d: Device, sketches: Int, reps: Int, output: String) raises:
-    comptime batch = 32
+def measure(d: Device, batch: Int, sketches: Int, reps: Int, output: String) raises:
     var rng = RNG(712)
     var images = rng.uniform([batch, 16, 16, 3], -1, 1, d, requires_grad=False)
     var flip = I32([Int32(15 - i) for i in range(16)], [16], d)
@@ -65,8 +64,9 @@ def main() raises:
     var args = argv()
     var reps = Int(args[1]) if len(args) > 1 else 8
     var output = String(args[2]) if len(args) > 2 else ""
-    if reps <= 0 or len(args) > 3:
-        raise Error("usage: lejepa-steps [reps] [existing snapshot directory]")
+    var batch = Int(args[3]) if len(args) > 3 else 32
+    if min(reps, batch) < 1 or len(args) > 4:
+        raise Error("usage: lejepa-steps [reps] [snapshot directory or empty string] [batch]")
     var d = Device.gpu(cache_bytes=128 << 20)
     for count in [64, 256, 1024]:
-        measure(d, count, reps, output)
+        measure(d, batch, count, reps, output)
