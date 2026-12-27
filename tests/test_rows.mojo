@@ -25,6 +25,14 @@ def compare(x: F, y: F, reference: F, seed: F) raises:
 
 def check(device: Device) raises:
     var rng = RNG(921)
+    # Nonadjacent values within a contiguous tensor. Include a split
+    # reduction, singleton axes and a partial final vector.
+    for rows in [1, 32, 513, 4103]:
+        var x = rng.uniform([2, rows, 1, 3, 17], -1, 1, device)
+        var flat = x.reshape([2, rows, 51]).transpose(1, 2)
+        var seed = rng.uniform([2, 1, 3, 17], -1, 1, device, requires_grad=False)
+        compare(x, x.mean(1), flat.mean(-1).reshape(seed.shape()), seed)
+        compare(x, x.max(1), flat.max(-1).reshape(seed.shape()), seed)
     for rows in [256, 257, 512, 1024, 1025, 2049]:
         # Check the transition between one block and a second reduction.
         var m = F([Float32(i % 11 - 5) for i in range(rows * 35)], [rows, 35], device)

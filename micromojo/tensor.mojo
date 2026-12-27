@@ -284,15 +284,22 @@ def _reduce[op: Int, dt: DType](
     """Fold strided chunks per output. The caller combines partials in order."""
     var po, pa = ptr(res), ptr(a)
     var chunk = ceildiv(n_red, parts)
+    # A single varying reduction axis has constant stride. Split the
+    # output index once instead of expanding coordinates at every read.
+    var step = 0
+    for d in range(MAX_RANK):
+        if red_shape[d] == n_red and n_red > 1:
+            step = strides[d]
 
     def body[w: Int, al: Int = 1](c: Coord) {var}:
         var i0 = Int(c[0])
         comptime for l in range(w):
-            var base = offset((i0 + l) // parts, out_shape, strides)
-            var lo = ((i0 + l) % parts) * chunk
-            var acc = pa[unsafe_offset=base + offset(lo, red_shape, strides)]
+            var out, part = divmod(i0 + l, parts)
+            var lo = part * chunk
+            var base = out + (out // step) * ((n_red - 1) * step) if step else offset(out, out_shape, strides)
+            var acc = pa[unsafe_offset=base + (lo * step if step else offset(lo, red_shape, strides))]
             for j in range(lo + 1, min(lo + chunk, n_red)):
-                var v = pa[unsafe_offset=base + offset(j, red_shape, strides)]
+                var v = pa[unsafe_offset=base + (j * step if step else offset(j, red_shape, strides))]
                 acc = acc + v if op == SUM else max(acc, v)
             po[unsafe_offset=i0 + l] = acc * scale if op == SUM else acc
 
