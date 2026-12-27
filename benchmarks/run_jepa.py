@@ -1,0 +1,144 @@
+"""Verify matching CUDA updates and alternate seven-window JEPA measurements."""
+
+import argparse
+import csv
+import gzip
+import io
+import math
+import statistics
+import subprocess
+import sys
+import tempfile
+from collections import defaultdict
+from pathlib import Path
+
+from verify import compare
+
+
+WINDOWS = [str(i) for i in range(1, 8)]
+METRICS = ["warm_ms", *WINDOWS, "mean_square"]
+SNAPSHOTS = ["encoder-1.bin", "predict-1.bin", "train-1.bin", "train-2.bin"]
+
+
+def runs(args, side, check=False):
+    for name, binary in [("before", args.before), ("mojo", args.binary)]:
+        if binary:
+            for mode in ("gpu", "replay"):
+                for variant in (["selected", "full"] if check else ["both"]):
+                    yield f"{name}-{mode}", variant, [binary, mode, str(args.reps), str(side), str(args.batch), variant]
+    for engine in ("gpu", "graph", "compile-graph"):
+        cmd = [sys.executable, "benchmarks/jepa_reference.py", engine, "--reps", str(args.reps),
+               "--batch", str(args.batch), "--side", str(side)]
+        yield f"torch-{engine}", "selected", cmd
+        if engine == "graph":
+            yield "torch-graph", "full", [*cmd, "--full"]
+
+
+def verify(args, side, checks):
+    """Keep only one grid's snapshots. All runs start at the same RNG offset."""
+    with tempfile.TemporaryDirectory(dir=args.scratch) as root:
+        paths = {}
+        for engine, variant, cmd in runs(args, side, check=True):
+            path = paths[engine, variant] = Path(root) / f"{engine}-{variant}"
+            path.mkdir()
+            extra = ["--verify", path] if engine.startswith("torch") else [path]
+            subprocess.run([*cmd, *extra], check=True)
+
+        def validate(key, reference, exact=False):
+            count, bad, worst = 0, 0, 0
+            for file in SNAPSHOTS:
+                n, errors, delta = compare(paths[key] / file, paths[reference] / file, exact)
+                count += n
+                bad += errors
+                worst = max(worst, delta)
+            checks.writerow([args.batch, side**2, *key, *reference, int(exact), count, bad, worst])
+            if bad:
+                raise ValueError(f"{key} vs {reference} at {side**2} tokens failed for {bad} values")
+
+        for key in paths:
+            engine, variant = key
+            if key != ("torch-gpu", "selected"):
+                validate(key, ("torch-gpu", "selected"))
+            if engine.endswith("-replay"):
+                validate(key, (engine.replace("-replay", "-gpu"), variant), exact=True)
+        validate(("mojo-replay", "selected"), ("mojo-replay", "full"))
+
+
+def samples(data, batch, side, variant):
+    rows = defaultdict(dict)
+    for mode, b, tokens, how, key, value in csv.reader(data.splitlines()):
+        if int(b) != batch or int(tokens) != side**2 or not math.isfinite(float(value)):
+            raise ValueError("unexpected batch, token count or nonfinite value")
+        series = rows[mode, "unmasked" if mode == "encoder" else how]
+        if key in series or key not in METRICS or (key in WINDOWS and float(value) <= 0):
+            raise ValueError(f"invalid sample {mode} {key} {value}")
+        series[key] = value
+    methods = ["full", "selected"] if variant == "both" else [variant]
+    expected = {(mode, method) for mode in ["predict", "train"] for method in methods}
+    expected.add(("encoder", "unmasked"))
+    if expected != rows.keys() or any(len(row) != len(METRICS) for row in rows.values()):
+        raise ValueError("incomplete JEPA measurements")
+    for (mode, method), series in rows.items():
+        # Both invocations of the PyTorch graph run the same unmasked encoder.
+        if mode == "encoder" and variant == "full":
+            continue
+        yield mode, method, [series[k] for k in METRICS]
+
+
+def sweep(args):
+    with args.out.with_suffix("").with_suffix(".checks.csv").open("x", newline="") as file:
+        checks = csv.writer(file, lineterminator="\n")
+        checks.writerow(["batch", "tokens", "engine", "variant", "reference", "query_rows",
+                         "bitwise", "values", "outside", "max_abs"])
+        for side in args.sides:
+            print("Checking", side**2, "tokens", flush=True)
+            verify(args, side, checks)
+            file.flush()
+    if not args.trials:
+        return
+    buf = io.StringIO()
+    out = csv.writer(buf, lineterminator="\n")
+    out.writerow(["batch", "tokens", "mode", "rows", "engine", "trial", "reps", *METRICS])
+    times = defaultdict(list)
+    for trial in range(1, args.trials + 1):
+        for side in args.sides if trial % 2 else reversed(args.sides):
+            jobs = list(runs(args, side))
+            if trial % 2 == 0:
+                jobs.reverse()
+            elif trial > 1:
+                mid = len(jobs) // 2
+                jobs = jobs[mid:] + jobs[:mid]
+            for engine, variant, cmd in jobs:
+                print("Timing", trial, side**2, engine, variant, flush=True)
+                data = subprocess.check_output(cmd, text=True)
+                for mode, how, values in samples(data, args.batch, side, variant):
+                    key = (args.batch, side**2, mode, how, engine)
+                    out.writerow([*key, trial, args.reps, *values])
+                    times[key].extend(1000 * float(x) for x in values[1:-1])
+    with args.out.open("xb") as file:
+        file.write(gzip.compress(buf.getvalue().encode(), mtime=0))
+    print("batch,tokens,mode,rows,engine,median_us,p95_us,examples_per_s")
+    for key, values in sorted(times.items()):
+        med = statistics.median(values)
+        p95 = sorted(values)[math.ceil(.95 * len(values)) - 1]
+        print(*key, round(med, 3), round(p95, 3), round(args.batch * 1e6 / med), sep=",")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("out", type=Path, help="new .csv.gz path for timings and adjacent verification CSV")
+    parser.add_argument("--binary", type=Path, default=Path("build/jepa-steps"))
+    parser.add_argument("--before", type=Path, help="optional pre-optimization jepa-steps executable")
+    parser.add_argument("--scratch", type=Path, help="temporary directory for binary snapshots")
+    parser.add_argument("--sides", type=int, nargs="+", default=[8, 14, 24, 32])
+    parser.add_argument("--batch", type=int, default=4)
+    parser.add_argument("--reps", type=int, default=32)
+    parser.add_argument("--trials", type=int, default=3, help="zero only checks snapshots")
+    options = parser.parse_args()
+    if (options.trials < 0 or min(options.batch, options.reps, *options.sides) < 1
+            or any(n % 2 for n in options.sides) or len(set(options.sides)) != len(options.sides)):
+        parser.error("use positive sizes, distinct even sides and nonnegative trials")
+    if not options.out.name.endswith(".csv.gz") or options.out.exists():
+        parser.error("choose a new .csv.gz file")
+    options.out.parent.mkdir(parents=True, exist_ok=True)
+    sweep(options)
