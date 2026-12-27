@@ -427,6 +427,13 @@ bitwise checks between eager and replay. The [unit test](../tests/test_jepa.mojo
 uses a different visible fraction and a nonuniform gradient seed,
 and exchanges individual target IDs to check isolation.
 
+For an [independent four-block comparison](results/blackwell-jepa-4-torch.csv.gz)
+at 384 channels and 256 patches, Mojo replay took 174.30 µs for the
+encoder, 215.91 µs for prediction and 876.87 µs for training. The
+fastest PyTorch variant for each was the compiled CUDA graph, at
+204.80, 233.72 and 1,207.04 µs. All [335,198,248 comparisons](results/blackwell-jepa-4-torch.checks.csv)
+passed, with maximum absolute error below `4.18e-6`.
+
 Use the harness at `aa36eac` and the package at `94ee0ef`. Substitute
 the examples from `fafe4ed` for the control. With GPU 1 and CPUs 17
 and 37, each measure covers three trials, seven windows and 16 calls
@@ -441,6 +448,8 @@ for k in 2 4 8; do
     CUDA_VISIBLE_DEVICES=1 taskset -c 17,37 python benchmarks/compare_jepa.py "build/blocks-$k.csv.gz" \
         --binaries build/jrepeat build/jfinal --blocks "$k" --sides 8 16 24 --scratch /dev/shm
 done
+CUDA_VISIBLE_DEVICES=1 taskset -c 17,37 python benchmarks/run_jepa.py build/blocks-4-torch.csv.gz \
+    --before build/jrepeat --binary build/jfinal --width 384 --blocks 4 --sides 16 --reps 16 --scratch /dev/shm
 ```
 
 ### Xeon Platinum 8168
