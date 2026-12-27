@@ -55,6 +55,15 @@ def schedule(profile, binaries, mixed, replay_before=None):
         for opt in ("auto", "foreach", "fused"):
             yield reference("torch", opt, 4)
         yield reference("compile", "auto", 4)
+    elif profile == "cpu":
+        # A scheduler may grant fewer cores than the machine profiles.
+        threads = int(os.getenv("OMP_NUM_THREADS", "1"))
+        if threads < 1:
+            raise ValueError("use a positive OMP_NUM_THREADS")
+        for opt in ("auto", "fused"):
+            for count in sorted({1, threads}):
+                yield reference("torch", opt, count)
+            yield reference("compile", opt, threads)
     else:
         for thread in ([1, 4, 8] if profile == "m2cpu" else [1, 4, 8, 16]):
             for opt in ("auto", "fused"):
@@ -67,7 +76,7 @@ def schedule(profile, binaries, mixed, replay_before=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("profile", choices=["ryzen", "intel", "m2cpu", "rtx", "cuda", "metal"])
+    parser.add_argument("profile", choices=["cpu", "ryzen", "intel", "m2cpu", "rtx", "cuda", "metal"])
     parser.add_argument("out", type=Path)
     parser.add_argument("--bin", type=Path, default=Path("build"))
     parser.add_argument("--trials", type=int, default=1)

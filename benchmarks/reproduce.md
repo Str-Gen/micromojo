@@ -150,6 +150,8 @@ operation still calls PyTorch's CUDA matrix product.
 python benchmarks/run_steps.py ryzen build/raw --trials 3
 python benchmarks/run_steps.py intel build/raw --trials 3
 python benchmarks/run_steps.py m2cpu build/raw --trials 3
+# A CPU worker with three allocated physical cores
+OMP_NUM_THREADS=3 taskset -c 35-37 python benchmarks/run_steps.py cpu build/raw --trials 3 --reps 4
 python benchmarks/run_steps.py metal build/raw --trials 3
 python benchmarks/run_steps.py rtx build/raw --trials 3
 python benchmarks/run_steps.py rtx build/raw --trials 3 --bf16
@@ -168,6 +170,13 @@ baseline. Without that option the historical score uses `steps-before` for
 both modes. With `--bf16`, use `steps-bf16` and `replay-bf16` and supply a
 mixed-precision replay baseline. Set `--reps` to change the number of calls
 per window for **every** engine in the run.
+
+For a restricted CPU allocation, `cpu` takes the PyTorch thread count from
+`OMP_NUM_THREADS` (default 1). It also measures eager PyTorch with a single
+thread. Both counts use default and fused AdamW. Inductor runs at the
+requested count, and tinygrad uses both optimizer settings. The tuned Mojo
+pair uses affinity and a 2,000 µs busy wait. The default pair leaves both
+settings unset. Pin the parent process to the assigned logical CPUs.
 
 The [runner](run_steps.py) fixes the tested thread counts, optimizer
 variants and affinity settings. It reverses then rotates program order.
