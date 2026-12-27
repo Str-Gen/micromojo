@@ -86,6 +86,7 @@ pixi run --locked test-gradient-package 0 staged
 for method in auto peer staged
 do
     pixi run --locked test-gradient-pair 1 "$method"
+    pixi run --locked test-jepa-pair "$method"
 done
 pixi run --locked test-gradient-package 1 peer
 pixi run --locked build-data-parallel
@@ -99,6 +100,16 @@ SGD for 50 steps and AdamW for 120 steps within 2e-5 at each step.
 Replicas agreed exactly in both tests. Staging passed on an RTX 5090
 with two contexts. Peer, staged and automatic modes passed on two H200s.
 The isolated precompiled consumer passed on both hosts.
+
+The [JEPA check](../tests/test_jepa_pair.mojo) splits three images into
+shards of one and two, each with two target blocks per image. Two steps
+use different inputs. The local means are weighted by image count, since
+all images have the same number of targets. The two replicas must agree
+exactly on gradients, AdamW moments, student parameters and momentum
+encoder weights. Each is also compared to a single full-query batch
+(`atol=2e-5`, `rtol=2e-4`). Automatic, peer and staged transport passed
+on two H200 NVLs on GPULab cluster 11. Automatic selected peer transfer.
+Each reduction exchanged 93,312 bytes across both directions.
 
 ## H200 measurements
 

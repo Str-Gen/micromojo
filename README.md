@@ -11,9 +11,10 @@ pixi run --locked test-cpu          # explicit accelerator-free build
 pixi run --locked test-package      # isolated compiled consumers
 pixi run --locked ramp -- cpu
 pixi run --locked ramp -- gpu       # requires a GPU
+pixi run --locked ramp -- gpu jepa  # just the eight visual prediction probes
 ```
 
-The lockfile pins Mojo 1.3.0 and MAX 26.8.0. The suite includes 45 small
+The lockfile pins Mojo 1.3.0 and MAX 26.8.0. The suite includes 53 small
 [training probes](#architecture-ramp). See [measurements](benchmarks/steps.md)
 for full-step times, correctness checks and bottlenecks on Ryzen, Intel,
 Apple silicon and NVIDIA. The [persistent engineering prompt](docs/astra.md)
@@ -490,8 +491,18 @@ needs a dataset or Python framework.
 | 43 | Causal sliding window | Bounded key range in both passes |
 | 44 | Multi-head latent attention | Shared KV cache, decoupled RoPE, prefix append and suffix decoding |
 | 45 | Compressed attention | Local context, learned block summaries, all prefixes and dense gradient comparison |
+| 46 | Patch classifier | Pre-norm vision Transformer with fixed positions and mean pooling |
+| 47 | Masked autoencoder | Encode visible patches only, reconstruct missing pixels with a narrower predictor |
+| 48 | I-JEPA, one rectangle | Hold the mask and student initialization fixed, change to a momentum encoder and Smooth L1 |
+| 49 | I-JEPA, two rectangles | Reuse the same context to predict each target block independently |
+| 50 | V-JEPA | Embed two-frame tubelets and predict features of spatial blocks spanning the clip with L1 |
+| 51 | Future prediction | Hide the entire final time step and predict it from the prefix |
+| 52 | Action-conditioned next frame | Frozen features per frame, state and action tokens, attention causal across time steps |
+| 53 | Action-conditioned rollout | Start from one frame and backpropagate through three predictions |
 
-All 45 probes ran on each of five targets with 90 optimizer steps and
+The 53 probes ran on a GPULab CPU and an H200 NVL with 106 optimizer steps
+and 416 directional derivative checks per device. The earlier 45 probes
+ran on each of five targets with 90 optimizer steps and
 307 directional derivative checks per target. The worst accepted absolute
 directional error was `1.11e-3` rounded up. See the [scorecard](benchmarks/steps.md)
 for test conditions and independent framework comparisons.
@@ -501,8 +512,46 @@ The ramp splits its checks and models across
 [regression through diffusion](examples/ramp_learning.mojo),
 [attention and state-space models](examples/ramp_sequence.mojo),
 [CNNs, LSTM and decoders](examples/ramp_models.mojo),
-[latent attention](examples/ramp_latent.mojo) and
-[compressed attention](examples/ramp_compressed.mojo).
+[latent attention](examples/ramp_latent.mojo),
+[compressed attention](examples/ramp_compressed.mojo) and
+[visual prediction](examples/ramp_jepa.mojo).
+
+### Joint-embedding prediction
+
+Run `pixi run --locked ramp -- cpu jepa` or replace `cpu` with `gpu`.
+The [image and video example](examples/jepa.mojo) uses channels-last
+images or clips. `patchify(x, patch, tube)` groups pixels in time, row,
+column order. `BlockMask` accepts a list of hidden positions per sample.
+The positions must be disjoint, with equal counts across samples and equal
+block sizes. The remaining patches form the context in raster order.
+
+The [masked autoencoder](https://arxiv.org/abs/2111.06377) probe regresses
+pixels. [I-JEPA](https://arxiv.org/abs/2301.08243) predicts representations
+of those patches instead. Following the [training loop](https://github.com/facebookresearch/ijepa/blob/main/src/train.py),
+the target encoder sees the entire input, normalizes its features, and
+stays frozen through backward and AdamW. Only then does `update_ema` move
+its weights toward the updated context encoder. Each target block receives
+its own copy of the encoded context and positional mask tokens.
+
+Only the target rows of the **last** attention layer need queries, residuals
+and feed-forward outputs. All keys and values still participate. Pass
+`full=True` to `predict` and `targets` to compute all rows before selection.
+For unmasked inference use `model.encoder(patches)` inside `with device.no_grad():`.
+`pixi run --locked test-jepa` checks both paths through two updates, hidden
+pixel isolation and gradients. The [two-GPU check](benchmarks/data_parallel.md)
+also compares unequal shards with a joint batch.
+
+The [V-JEPA](https://arxiv.org/abs/2404.08471) probes use space-time patches.
+The [action predictor](examples/jepa_actions.mojo) takes a different input
+from the video encoder. It encodes each frame separately to prevent future
+observations from entering earlier features. As in the
+[V-JEPA 2](https://arxiv.org/abs/2506.09985)
+[action-conditioned predictor](https://github.com/facebookresearch/vjepa2/blob/main/src/models/ac_predictor.py),
+all tokens at one time step can interact. Later actions and frames have
+zero gradient into earlier predictions. The rollout consumes a supplied
+action and state at every step and feeds back its own visual predictions.
+These are synthetic one-block models with fixed masks, designed to test
+training mechanics. They do not measure representation quality or planning.
 
 ### What a pass establishes
 
