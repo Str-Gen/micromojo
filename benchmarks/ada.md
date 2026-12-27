@@ -55,3 +55,68 @@ by shape and trial. For `time` records the final three fields are mode
 (0 separate, 1 packed), window and µs per reduction. The last five
 `buffers` fields give the peer flag, exchanges and bytes transferred,
 allocated on the devices and retained on the host.
+
+## Image prediction across PCIe
+
+[Raw pair comparisons](results/ada-jepa-pair.csv.gz) ·
+[Model and verification](jepa_pair.mojo) · [Reader](run_pair.py)
+
+The global batch stays the same when switching from one card to two.
+Each step includes loss, backward, averaging, AdamW and the momentum
+teacher update. The two-card timing includes the gradient exchange.
+The benchmark times two target blocks and selected output queries.
+It alternates one and two GPUs and rotates the build order. The earlier
+`bj` uses `e6e978a`. The table shows `bjcap2` with the smaller pinned
+window in `63761bf`, with ten steps per window.
+
+| Width | Patches | Images | One GPU µs | Two GPUs µs | One / two |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 64 | 8 | 239 / 240 | 571 / 676 | 0.42× |
+| 128 | 196 | 5 | 310 / 328 | 651 / 738 | 0.48× |
+| 128 | 196 | 8 | 383 / 386 | 702 / 780 | 0.55× |
+| 128 | 576 | 8 | 695 / 729 | 903 / 959 | 0.77× |
+| 128 | 1,024 | 8 | 1,047 / 1,095 | 1,109 / 1,161 | 0.94× |
+| 128 | 2,304 | 8 | 3,073 / 3,099 | 2,304 / 2,386 | 1.33× |
+| 384 | 64 | 8 | 455 / 460 | 2,121 / 2,481 | 0.21× |
+| 384 | 196 | 8 | 1,063 / 1,074 | 2,574 / 2,857 | 0.41× |
+| 384 | 576 | 8 | 1,847 / 1,859 | 2,989 / 3,277 | 0.62× |
+| 768 | 64 | 8 | 1,084 / 1,127 | 7,470 / 8,187 | 0.15× |
+| 768 | 196 | 8 | 2,591 / 2,687 | 8,468 / 9,300 | 0.31× |
+| 768 | 576 | 8 | 4,605 / 4,713 | 9,543 / 10,357 | 0.48× |
+
+Both builds won only at 2,304 patches. Each verified 72 updates,
+including the split of two and three images. Both replicas agreed
+bit for bit. The largest absolute difference from a full batch was
+`3.12e-6` rounded up.
+
+The [batch sweep](results/ada-jepa-batches.csv.gz) keeps the same model
+and transport, using four steps per window on `bjcap2`. Each entry divides
+the one-card median by the two-card median. A value above one favors the
+pair. The 576-patch sweep stops at 64 images.
+
+| Width | Patches | B8 | B16 | B32 | B64 | B128 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 128 | 196 | 0.56× | 0.75× | 0.95× | 1.09× | 1.35× |
+| 128 | 576 | 0.80× | 0.94× | 1.20× | 1.40× | — |
+| 384 | 196 | 0.42× | 0.57× | 0.81× | 1.05× | 1.45× |
+| 384 | 576 | 0.60× | 0.85× | 1.23× | 1.55× | — |
+| 768 | 196 | 0.30× | 0.45× | 0.68× | 0.96× | 1.36× |
+| 768 | 576 | 0.46× | 0.73× | 1.10× | 1.46× | — |
+
+The pair won 11 of 27 medians and 10 of 27 p95s. At width 768 and
+196 patches, each step stages 52,202,496 bytes of gradients. Increasing
+the batch from 64 to 128 images left that cost fixed and moved the pair
+ahead, at 20.56 ms against 28.06 ms. All 162 verification updates passed.
+The largest absolute difference from a full batch was below `3.58e-6`.
+
+To repeat the two sweeps on one build with the same CPU allocation,
+set the two import roots as above and run
+
+```bash
+pixi run --locked bench-jepa-pair -- auto 14 5 0
+export OMP_NUM_THREADS=2
+taskset -c 11,27 python3 -S benchmarks/run_pair.py build/pair.csv.gz \
+  --model jepa --binaries build/jepa-pair --method auto --reps 10
+taskset -c 11,27 python3 -S benchmarks/run_pair.py build/batches.csv.gz \
+  --model jepa --binaries build/jepa-pair --method auto --reps 4 --batch-sweep
+```
