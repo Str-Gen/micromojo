@@ -145,6 +145,55 @@ python3 benchmarks/score.py build/gpu.csv.gz --collect build/gpu-raw --summary b
 python3 benchmarks/score.py benchmarks/results/h200-steps.csv.gz --detail
 ```
 
+## A100 PCIe
+
+[Mixed windows](results/a100-steps.csv.gz) · [Snapshot checks](results/a100-steps.checks.csv) ·
+[Hardware and matrix products](a100.md)
+
+The starting revision for this comparison is `241d4bc`. The original
+`8952468` exceeds the static shared memory limit on this target. Each
+cell gives **median µs** for that earlier replay, replay with the
+narrow BF16 kernel in `11ee82b`, then the fastest PyTorch variant.
+All windows contain 64 calls. The GPU and single-core affinity stayed
+fixed for the three trials.
+
+| Model and batch | Infer one | Infer batch | Train batch | Train p95 |
+|---|---:|---:|---:|---:|
+| Residual 1,024 | 13.69 / 8.74 / 11.35 | 31.61 / 31.62 / 28.63 | 89.86 / 89.60 / 64.68 | 89.78 |
+| MLP 1,024 | 14.22 / 9.49 / 15.75 | 23.86 / 23.82 / 24.25 | 87.92 / 88.87 / 83.44 | 89.18 |
+| Ragged MLP 127 | 14.68 / 9.66 / 17.10 | 18.10 / 18.10 / 28.92 | 64.25 / 64.52 / 86.97 | 64.82 |
+| CNN 16 | 18.27 / 15.74 / 16.67 | 21.63 / 21.91 / 19.67 | 68.31 / 69.12 / 55.97 | 69.15 |
+| Decoder 4 | 35.92 / 36.04 / 56.95 | 45.07 / 44.31 / 54.48 | 132.52 / 131.65 / 152.30 | 131.68 |
+
+Rounding during the row reduction saves a packing launch at batch one.
+Inference throughput rose **1.153×** over the previous replay. Relative
+to the fastest PyTorch medians, replay reached **1.264×** for inference
+(8/10 wins, 6/10 p95 targets) and **0.969×** for training (2/5 wins).
+Training changed little from the previous replay at 0.997×. The largest
+relative median absolute deviation across replay cases was 0.29% rounded
+up. Eager execution reached 0.969× and 0.751× of the inference and
+training references respectively.
+
+All 18,053,586 replay values matched eager bit for bit. Against PyTorch
+with fused AdamW the same 149 second-step residual predictions as on
+H200 fell outside the FP32 band. Seven weights rounded differently
+after step one. Each run's outputs agreed with its own independently
+rounded FP64 reconstruction to `1.55e-6`. Gradients, parameters and
+moments passed the ordinary FP32 check.
+
+The three compiled PyTorch variants flagged on H200 also had one weight
+outside the band on A100. Independent reconstruction found 271 different
+rounded weights after step one and 1,973 different rounded seeds at
+step two. The strict audit still rejects that weight. Keeping the
+faster 64.68 µs result is conservative. Replacing just that case with
+the fastest passing residual training result (119.23 µs) gives a
+training ratio of 1.095×.
+
+Use the [GPU commands](#reproduce-the-gpu-run) with `241d4bc` as the
+archive, affinity `43,91` on this worker and only the `--bf16` run.
+To recompute the scores, run
+`python3 benchmarks/score.py benchmarks/results/a100-steps.csv.gz --detail`.
+
 ## Xeon Platinum 8168
 
 [Windows](results/xeon-steps.csv.gz) · [Snapshot checks](results/xeon-steps.checks.csv)
