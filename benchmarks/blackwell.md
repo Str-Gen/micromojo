@@ -516,7 +516,9 @@ derivative errors. The complete attention tests passed `memcheck`
 (zero leaked bytes), `initcheck` and `synccheck`. A separate
 `racecheck` on all three new dense comparisons reported zero
 hazards, errors and warnings. These use batch two, width 32,
-one KV head per query head and no mask.
+one KV head per query head and no mask. The
+[driverless build](h200.md#checking-other-cuda-targets) assembled
+all 376 kernels for `sm_120a`.
 
 | Queries | Keys | Heads |
 |---:|---:|---:|
