@@ -21,7 +21,9 @@ it has a 128-wide encoder and a 64-wide predictor, each with a single
 two-head Transformer block. Each image hides two opposite quadrants. The student
 encodes the visible half once. Each target quadrant gets an independent
 prediction conditioned on that same context. The frozen teacher sees
-all patches, including the hidden ones.
+all patches, including the hidden ones. All comparisons on this page
+use FP32. A [precision study](jepa-precision.md) measures the timing
+and numerical effects of opting into BF16 matrix operands.
 
 The [Mojo harness](jepa_steps.mojo) and [PyTorch reference](jepa_reference.py)
 use the same input stream, weights, positional embeddings and masks.

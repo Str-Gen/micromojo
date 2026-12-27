@@ -9,7 +9,7 @@ from micromojo import AdamW, Device, LAMB, RNG, update_ema
 from micromojo.nn import smooth_l1_loss
 from jepa import BlockMask, MaskedPrediction, PatchGrid
 from ramp_common import F32
-from steps import save, windows
+from steps import COMPUTE, save, windows
 
 
 def sample(
@@ -28,7 +28,7 @@ def sample(
 
 
 def measure(
-    d: Device, side: Int, batch: Int, mode: String, full: Bool, replay: Bool, reps: Int, output: String, width: Int,
+    d: Device, side: Int, batch: Int, mode: String, full: Bool, replay: Bool, reps: Int, output: String, width: Int = 128,
 ) raises:
     var grid = PatchGrid(1, side, side)
     var x, model = sample(d, grid, 0, batch, batch, width)
@@ -43,13 +43,14 @@ def measure(
         opt = AdamW(params, lr=1e-4)
     var result = ArcPointer(List[F32]())
     var variant = "full" if full else "selected"
-    var label = String(t"{mode},{batch},{grid.size()},{variant}")
+    var tag = "bf16-" if COMPUTE == DType.bfloat16 else ""
+    var label = String(t"{mode},{batch},{grid.size()},{tag}{variant}")
 
     def compute() raises {imm}:
         result[].clear()
         if train:
-            var target = teacher.targets(x, mask, full=full)
-            var pred = model.predict(x, full=full)
+            var target = teacher.targets[COMPUTE](x, mask, full=full)
+            var pred = model.predict[COMPUTE](x, full=full)
             var loss = smooth_l1_loss(pred, target)
             if output:
                 result[].extend([target.detach(), pred.detach()])
@@ -57,7 +58,7 @@ def measure(
             loss.backward()
         else:
             with d.no_grad():
-                var y = model.encoder(x) if mode == "encoder" else model.predict(x, full=full)
+                var y = model.encoder[COMPUTE](x) if mode == "encoder" else model.predict[COMPUTE](x, full=full)
                 if y.requires_grad() or len(y.node[].parents) or y.device() != d:
                     raise Error("wrong inference tracking or device")
                 result[].append(y^)

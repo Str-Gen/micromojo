@@ -661,7 +661,8 @@ use `model.encoder[.bfloat16](patches)`. The projections accumulate in
 FP32. Attention, normalization, residuals, AdamW and the teacher update
 also use FP32. `pixi run --locked test-jepa-mixed` checks two updates
 against a full-row model that rounds each forward and backward product's
-operands explicitly.
+operands explicitly. See the [timings and prediction differences](benchmarks/jepa-precision.md)
+at encoder widths 128, 384 and 768.
 
 The [V-JEPA](https://arxiv.org/abs/2404.08471) probes use space-time patches.
 The [action predictor](examples/jepa_actions.mojo) takes a different input
