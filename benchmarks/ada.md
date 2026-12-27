@@ -172,3 +172,80 @@ taskset -c 11,27 python3 -S benchmarks/short_attention.py build/short.csv.gz \
 taskset -c 11,27 python3 -S benchmarks/short_attention.py build/boundary.csv.gz \
   --boundary --sms 128 --binaries build/sstock build/sship
 ```
+
+## Full FP32 image updates
+
+[Image model windows](results/ada-jepa.csv.gz) ·
+[Two-step checks](results/ada-jepa.checks.csv) ·
+[Rectangles](results/ada-rectangles.csv.gz) ·
+[Patch products](results/ada-patches.csv.gz)
+
+The Ada schedule combines the short attention tiles above with different
+FP32 matrix tiles. It allows a partial last panel for an untransposed
+left operand. With too few output blocks to fill the SMs it can halve the
+tile height before splitting the reduction. Large aligned projections can
+pack inputs once and reuse aligned copies, subject to the device cache
+limit. A transposed left operand can still use the wider register tile.
+
+The control (`jstock`) is `e6e978a`. The prototype (`jada1`) uses the
+same FP32 choices as `2d0e0c7`. It also tried a BF16 schedule which these
+FP32 runs never invoke. Batch four uses two target blocks, 64, 196 or
+576 patches, and widths 128, 384 or 768. These are replay times on GPU
+0, with 16 calls per window. Training includes the teacher pass, loss,
+backward, AdamW and moving average. Each ratio divides the control time
+by the prototype time.
+
+| Work | Cases | Median ratio | p95 ratio | Median wins | Lowest median ratio |
+|---|---:|---:|---:|---:|---:|
+| Encoder | 9 | 1.0856× | 1.0779× | 9 | 1.0024× |
+| Prediction | 9 | 1.0752× | 1.0669× | 8 | 0.9984× |
+| Both inference tasks | 18 | 1.0804× | 1.0724× | 17 | 0.9984× |
+| Training | 9 | 1.0855× | 1.0852× | 8 | 0.9996× |
+
+At width 768 and 196 patches, encoder time fell from 314.49 to
+282.51 µs, prediction from 407.85 to 327.64 µs and training from
+1,784.95 to 1,478.24 µs. At 576 patches the same training step took
+2,806.76 and 2,705.27 µs respectively. Both small losses came at
+width 128 and 64 patches.
+
+All 251,982,866 values in the replay comparison passed the FP32 bound,
+maximum absolute difference 1.91e-6. Each replay matched its own eager
+build bit for bit over the same number of values. On the prototype at
+196 patches, Compute Sanitizer found zero errors in memcheck and
+initcheck at width 384 and synccheck at 768. The leak check reported
+zero live bytes with `MODULAR_DEVICE_CONTEXT_MEMORY_MANAGER_SIZE=0`.
+
+### Matrix products
+
+The product sweeps used GPU 1 and logical CPUs 12 and 28, with 28
+calls per window. The inputs are binary fractions. All 682,257,744
+outputs on the general grid and 363,184,128 on the patch grid matched
+cuBLAS exactly in each build and trial.
+
+| Grid | Cases | Median ratio | p95 ratio | Median wins | Lowest median ratio |
+|---|---:|---:|---:|---:|---:|
+| General | 860 | 1.0907× | 1.0792× | 543 | 0.4799× |
+| Partial | 360 | 1.1346× | 1.1297× | 280 | 0.7637× |
+| Aligned | 297 | 0.9906× | 0.9662× | 114 | 0.5609× |
+| Narrow | 203 | 1.1709× | 1.1699× | 149 | 0.4799× |
+| Patch products | 600 | 1.0646× | 1.0343× | 381 | 0.5735× |
+
+On the general grid, 59 medians fell below 0.95×. On the patch grid
+82 did. Individual calls include dispatch and some of these medians are
+under 10 µs. The largest general loss was a 16 × 8192 × 128 NT
+product. The aligned subset also lost in aggregate. The image model
+shows the combined effect of attention and matrix changes.
+
+Build [jepa_steps.mojo](jepa_steps.mojo) and
+[rectangles.mojo](rectangles.mojo) for each revision. Use the same
+driver and import roots for both revisions, then run
+
+```bash
+taskset -c 11,27 python3 benchmarks/compare_jepa.py build/image.csv.gz \
+  --sides 8 14 24 --reps 16 --binaries build/jstock build/jada1 --scratch /dev/shm
+python3 -S benchmarks/run_jepa.py build/image.csv.gz --compare jstock
+taskset -c 12,28 python3 -S benchmarks/run_rectangles.py build/general.csv.gz \
+  --binaries build/rstock build/rada1
+taskset -c 12,28 python3 -S benchmarks/run_rectangles.py build/patches.csv.gz \
+  --patches --binaries build/rstock build/rada1
+```
