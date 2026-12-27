@@ -203,6 +203,22 @@ Pass `--binaries` followed by multiple builds of the same benchmark to
 rotate their order within each shape. The older H200 NVL archive below
 uses a separate table format.
 
+Use `--batch-sweep` to increase the work between gradient exchanges.
+The image run tests widths 128, 384 and 768 at batches 8, 16, 32, 64
+and 128 for 196 patches, stopping at 64 images for 576 patches. The
+LeJEPA run compares both messages at batches 512, 1,024, 2,048 and
+4,096 for 64 and 1,024 directions. Each sweep requires the same
+gradient volume, exchange count and buffer sizes across all batch
+sizes for a given build and width or message. LeJEPA's separate
+loss message can change size.
+
+```sh
+python3 -S benchmarks/run_pair.py build/images-large.csv.gz --batch-sweep --reps 4
+python3 -S benchmarks/run_pair.py build/sketches-large.csv.gz --model lejepa --batch-sweep
+python3 -S benchmarks/run_pair.py build/images-large.csv.gz --report --batch-sweep
+python3 -S benchmarks/run_pair.py build/sketches-large.csv.gz --report --batch-sweep
+```
+
 ## Image prediction on two H200 NVLs
 
 The [raw windows](results/h200-pair.csv.gz) cover seven splits on GPULab
