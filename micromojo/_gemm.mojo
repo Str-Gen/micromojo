@@ -556,12 +556,14 @@ def gpu_gemm[ta: Bool, tb: Bool](
         return Bool(bias)
 
     comptime if default_accelerator()._is_sm_8x_or_newer():
-        # Fill at least 7/8 of a two-block wave with full 32×64 panels.
-        # Longer reductions amortize switching to 128² sooner. With
-        # few outputs and long K keep the split reduction on 32² tiles.
+        # A long reduction needs a nearly full wave of 32×64 panels.
+        # Beyond the first wave a transposed right operand benefits
+        # from splitting K on larger tiles sooner.
         var panels = tiles // 2
         var full = m % _height[64] == n % 64 == k % _depth[64, True] == 0
-        if full and 7 * sms <= 4 * panels <= (24 if k <= 256 else 16) * sms and 32 <= k <= 1024:
+        var short = k <= 256 or (k <= 512 and (not tb or panels > 4 * sms))
+        var filled = panels <= 2 * sms or (not tb and 7 * sms <= 2 * panels <= 8 * sms)
+        if full and 7 * sms <= 4 * panels <= 24 * sms and 32 <= k <= 1024 and (short or filled):
             return launch[True, 64]()
         if k and (tiles > 4 * sms or (k > 1024 and tiles > sms)):
             if k % _depth[128, True] == m % (4 if ta else 128) == n % (128 if tb else 4) == 0:
