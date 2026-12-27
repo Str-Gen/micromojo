@@ -72,10 +72,10 @@ def _tile_coords(tile: Int, tiles_m: Int, tiles_n: Int) -> Tuple[Int, Int, Int]:
 def _store4[vec: Bool](c: _Write, index: Int, col: Int, remaining: Int, var value: _Vec, beta: Float32, prior: _Write):
     """The vector variant has four valid columns. Mask the last scalar group."""
     var dst = c.unsafe_offset(index)
-    if prior != c:
+    if beta != 0:
+        value += beta * _load[4, vec](prior.unsafe_offset(index), 0, remaining, 0)
+    elif prior != c:
         value += _load[4, vec](prior.unsafe_offset(col), 0, remaining, 0)
-    elif beta != 0:
-        value += beta * _load[4, vec](dst, 0, remaining, 0)
     comptime if vec:
         dst.unsafe_store[alignment=16](value)
     else:
@@ -98,8 +98,8 @@ def _row_kernel[team: Int](
     var total = _merge[groups, team, 1](acc)
     if not group and col < cols:
         var index = row * cols + col
-        var add = beta * c[unsafe_offset=index] if beta != 0 else Float32(0)
-        if prior != c:
+        var add = beta * prior[unsafe_offset=index] if beta != 0 else Float32(0)
+        if beta == 0 and prior != c:
             add = prior[unsafe_offset=col]
         c[unsafe_offset=index] = alpha * total + add
 
@@ -372,13 +372,19 @@ def grouped_gemm[ta: Bool, tb: Bool](
 
 def gpu_gemm[ta: Bool, tb: Bool](
     device: Device, a: _Buffer, b: _Buffer, c: _Buffer,
-    m: Int, n: Int, k: Int, batches: Int = 1, alpha: Float32 = 1, beta: Float32 = 0,
+    m: Int, n: Int, k: Int, batches: Int = 1, alpha: Float32 = 1, var beta: Float32 = 0,
     bias: Optional[ArcPointer[_Buffer]] = None,
 ) raises -> Bool:
-    """Return whether the kernel included the requested column bias."""
+    """Return whether the kernel included the requested addend."""
     var ctx = device.gpu_context()
-    # An optional column bias replaces the beta * C term.
-    var prior = ptr(bias.value()) if bias else ptr(c)
+    # Without a separate addend, beta scales C. With one, read a full
+    # residual at the output index or broadcast a vector by column.
+    var prior = ptr(c)
+    if case .some(extra) = bias:
+        if len(extra[]) != n and len(extra[]) != m * n * batches:
+            raise Error("GEMM addend must cover one row or the whole output")
+        prior = ptr(extra)
+        beta = 1 if len(extra[]) > n else 0
     var sms = max(ctx.device().get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT), 1)
     comptime if not tb and default_accelerator()._is_sm_8x_or_newer():
         # A transposed single row also stores its K entries consecutively.
@@ -454,8 +460,8 @@ def gpu_gemm[ta: Bool, tb: Bool](
             comptime if lanes > 1:
                 total = warp.sum(total)
             if lane == 0:
-                var add = beta * pc[unsafe_offset=index] if beta != 0 else Float32(0)
-                if prior != pc:
+                var add = beta * prior[unsafe_offset=index] if beta != 0 else Float32(0)
+                if beta == 0 and prior != pc:
                     add = prior[unsafe_offset=col]
                 pc[unsafe_offset=index] = alpha * total + add
 
@@ -717,7 +723,7 @@ def gemm[transpose_a: Bool, transpose_b: Bool](
     device: Device, a: _Buffer, b: _Buffer, c: _Buffer,
     m: Int, n: Int, k: Int, batches: Int = 1, bias: Optional[ArcPointer[_Buffer]] = None,
 ) raises -> Bool:
-    """Compute a row-major batch. Return whether the column bias was applied."""
+    """Compute a row-major batch. Return whether the addend was applied."""
     if m * n * batches:
         if device.is_gpu:
             comptime if gpu_target_available():

@@ -1063,7 +1063,8 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         self, other: Self, *, transpose_a: Bool = False, transpose_b: Bool = False, bias: Optional[Self] = None,
     ) raises -> Self where Self.dtype == DType.float32:
         """Multiply vectors or matrices, broadcasting any leading batch axes.
-        BF16 rounds both operands, keeping sums, optional column bias and graph edges FP32.
+        Bias may be a vector of shape [N] or a residual matching
+        the full matrix output. Both are added in FP32, even with BF16 inputs.
         """
         comptime assert compute in (DType.float32, DType.bfloat16)
         if not (self.device() == other.device()):
@@ -1073,6 +1074,8 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         if not a or not b or (len(a) == 1 and transpose_a) or (len(b) == 1 and transpose_b):
             raise Error("matmul needs vectors or matrices. Only matrices can be transposed")
         if len(a) == 1 or len(b) == 1:
+            if bias and bias.value().ndim() != 1:
+                raise Error("vector products require a one-dimensional bias")
             var x = self.reshape([1, a[0]]) if len(a) == 1 else self.copy()
             var w = other.reshape([b[0], 1]) if len(b) == 1 else other.copy()
             var y = x.matmul[compute](w, transpose_a=transpose_a, transpose_b=transpose_b, bias=bias)
@@ -1086,9 +1089,16 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
             # One view and one product for all leading axes. Share the weight.
             var prefix = self.shape()
             var width = prefix.pop()
-            var rows = self.reshape([_size(prefix), width])
-            var y = rows.matmul[compute](other, transpose_b=transpose_b, bias=bias)
-            prefix.append(y.node[].shape[1])
+            var count = _size(prefix)
+            var rows = self.reshape([count, width])
+            var n = b[0] if transpose_b else b[1]
+            prefix.append(n)
+            var extra = bias.copy()
+            if bias and bias.value().ndim() != 1:
+                if bias.value().node[].shape != prefix:
+                    raise Error("residual must match the product shape")
+                extra = bias.value().reshape([count, n])
+            var y = rows.matmul[compute](other, transpose_b=transpose_b, bias=extra)
             return y.reshape(prefix^)
         var r, s = len(a) - 2, len(b) - 2
         var m, k = (a[r + 1], a[r]) if transpose_a else (a[r], a[r + 1])
@@ -1101,12 +1111,13 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
             var w = other.expand(batch + List(b[s:])) if b[:s] != batch[:] else other.copy()
             return x.matmul[compute](w, transpose_a=transpose_a, transpose_b=transpose_b, bias=bias)
         var inputs: List[Self] = [self.copy(), other.copy()]
-        if case .some(extra) = bias:
-            if extra.ndim() != 1 or extra.numel() != n or extra.device() != self.device():
-                raise Error("matmul bias must match output columns and device")
-            inputs.append(extra.copy())
         var shape = self.shape()
         shape[r], shape[r + 1] = m, n
+        if case .some(extra) = bias:
+            var column = extra.ndim() == 1 and extra.numel() == n
+            if (not column and extra.node[].shape != shape) or extra.device() != self.device():
+                raise Error("matmul needs a column bias or a matching residual on the same device")
+            inputs.append(extra.copy())
         var res = Self.unsafe_empty(self.device(), shape^) if k else Self.full(shape^, 0, self.device())
         comptime F32 = Tensor[DType.float32]
         var combined = k and res.numel() and _matmul[compute](
@@ -1219,8 +1230,13 @@ def _matmul[compute: DType](
         if ta == left and tb == right:
             comptime if compute == .bfloat16:
                 comptime if gpu_target_available() and default_accelerator()._is_sm_8x_or_newer():
+                    # BF16 kernels fuse only a column bias. Add a full
+                    # residual to their FP32 output in the caller.
+                    var residual = len(inputs) == 3 and inputs[2].ndim() > 1
+                    if residual:
+                        bias = None
                     if d.is_gpu and bf16_gemm[left, right](d, x, y, z, m, n, k, batches, bias):
-                        return True
+                        return not residual
                 # Preserve input rounding when native execution is unavailable.
                 var rounded: List[Tensor[.float32]] = [a._unary[ROUND_BF16](), inputs[1]._unary[ROUND_BF16]()]
                 return _matmul[.float32](rounded, res, ta, tb, m, n, k)

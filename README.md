@@ -263,10 +263,15 @@ The general broadcast path expands only the operands that need it and
 sums their gradients back to the original shape. With a vector, `x @ v`
 contracts the last axis. Two vectors give a scalar dot product.
 Pass `bias=b.copy()` to `matmul` to add one value per output column.
-The portable FP32 GPU kernels add the bias as they write each output.
+For a residual connection, pass a tensor matching the **entire** output
+shape. For example, `x.matmul(w, bias=x.copy())` computes `x @ w + x`
+when the projection preserves the width. The residual receives the full
+incoming gradient, even if it is also one of the two operands.
+The portable FP32 GPU kernels add the bias or residual as they write each output.
 When several blocks share a long dot product, only the final reduction
-adds it. CPU and MAX matrix routines use a separate addition.
-The bias gradient sums the FP32 incoming gradient over all rows and batches.
+adds it. CPU and MAX matrix routines use a separate addition. BF16 products
+keep residual additions in FP32. The column bias gradient sums the FP32
+incoming gradient over all rows and batches.
 
 `x @ w` keeps FP32 throughout. CPU schedules include MAX matmul, SIMD
 tiles with packed panels, vector products and direct weight gradients for

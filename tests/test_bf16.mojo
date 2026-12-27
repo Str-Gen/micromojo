@@ -45,6 +45,32 @@ def broadcast[compute: DType](device: Device) raises:
     close(a.grad(), (g * w).sum(3).sum(1, keepdim=True), 2e-5)
     close(b.grad(), (g * x).sum(0).sum(1), 2e-5)
     close(bias.grad(), dy.reshape([-1, 7]).sum(0), 2e-5)
+    var residual = rng.uniform(dy.shape(), -1, 1, device)
+    var z = a.detach().matmul[compute](b.detach(), transpose_b=True, bias=residual.copy())
+    close(z, (x * w).sum(-1) + residual.detach(), 2e-5)
+    z.backward(dy)
+    assert_equal(residual.grad().values(), dy.values())
+
+
+def residual_block[compute: DType](device: Device) raises:
+    # The skip input is also the left operand. Its two gradient paths
+    # must add, and only the product rounds its incoming gradient.
+    var rng = RNG(26)
+    var x = rng.uniform([2, 33, 64], -1, 1, device)
+    var w = rng.uniform([64, 64], -0.5, 0.5, device)
+    var dy = rng.uniform(x.shape(), -1, 1, device, requires_grad=False)
+    var a = rounded(x) if compute == .bfloat16 else x.detach()
+    var b = rounded(w) if compute == .bfloat16 else w.detach()
+    var g = rounded(dy) if compute == .bfloat16 else dy.copy()
+    var y = x.matmul[compute](w, bias=x.copy())
+    close(y, (a @ b) + x.detach(), 2e-5)
+    y.backward(dy)
+    close(x.grad(), g.matmul(b, transpose_b=True) + dy, 2e-5)
+    close(w.grad(), a.reshape([-1, 64]).matmul(g.reshape([-1, 64]), transpose_a=True), 2e-5)
+    with assert_raises():
+        _ = x.matmul[compute](w, bias=x.reshape([66, 64]))
+    with assert_raises():
+        _ = x.matmul[compute](w, bias=x.reshape([2, 64, 33]))
 
 
 def products(device: Device, m: Int, n: Int, k: Int) raises:
@@ -70,6 +96,7 @@ def products(device: Device, m: Int, n: Int, k: Int) raises:
                 var plain = left.matmul(right, transpose_a=ta, transpose_b=tb)
                 var biased = left.matmul(right, transpose_a=ta, transpose_b=tb, bias=bias.copy())
                 close(biased, plain + bias)
+                close(left.matmul(right, transpose_a=ta, transpose_b=tb, bias=dy.copy()), plain + dy)
             var result = left.matmul[.bfloat16](right, transpose_a=ta, transpose_b=tb)
             close(result, output, 2e-5)
             result.backward(dy)
@@ -99,6 +126,7 @@ def bias_only(device: Device) raises:
         close(b.grad(), F32([18, 22, 26], [3], device))
         with device.no_grad():
             assert_true(not x.matmul(w, bias=b.copy()).requires_grad())
+            close(x.matmul[.bfloat16](w, bias=g.copy()), (x @ w) + g)
         with assert_raises():
             _ = x.matmul(w, bias=b.reshape([1, 3]))
         with assert_raises():
@@ -180,6 +208,8 @@ def check(device: Device) raises:
             close(left.matmul[.bfloat16](right, transpose_a=ta, transpose_b=tb), product)
 
     broadcast[.float32](device)
+    residual_block[.float32](device)
+    residual_block[.bfloat16](device)
     broadcast[.bfloat16](device)
     # Short aligned products leave some warps idle in the final K iteration.
     products(device, 1, 13, 65)
