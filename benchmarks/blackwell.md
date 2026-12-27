@@ -427,6 +427,29 @@ both forwards and two reverse passes against the dense oracle.
 | 1,021 | 287 | 64 | 4 | 2 | No |
 | 223 | 753 | 64 | 8 | 4 | No |
 
+With the library at `6e0508f`, the complete CPU and Blackwell runs each
+passed 59 probes, 118 AdamW steps and 546 directional derivative checks.
+The maximum accepted errors remained below 0.001103 on CPU and
+0.000727 on GPU. The CPU-only build also passed. The isolated package
+and compiled two-device gradient consumer passed again.
+
+The full BF16 and attention tests passed Compute Sanitizer `memcheck`,
+`initcheck` and `synccheck` with the same allocator setting. The image
+test including three changing-mask replays passed `memcheck` and
+`initcheck`. All three memory checks reported zero leaked bytes.
+An unfiltered `racecheck` on the following short attention cases
+reported zero hazards, errors and warnings. Use the same `compare`
+helper as above with noncausal attention and one KV head per query head.
+
+| Queries | Keys | Head width | Heads |
+|---:|---:|---:|---:|
+| 24 | 32 | 64 | 16 |
+| 49 | 147 | 64 | 4 |
+| 49 | 147 | 32 | 16 |
+| 64 | 192 | 32 | 6 |
+| 98 | 98 | 64 | 4 |
+| 98 | 196 | 64 | 4 |
+
 ## Reproduce
 
 Use the [locked GPU environment](reproduce.md#gpulab-storage), the
