@@ -66,8 +66,8 @@ def measure(mode, full):
     token = torch.tensor(uniform((64,), .02), device=device, requires_grad=train)
     pred, head = layer(64), weight(64, 128)
     params = [*enc, proj, token, *pred, head]
-    teacher = [p.detach().clone() for p in enc]
     if train:
+        teacher = [p.detach().clone() for p in enc]
         opt = torch.optim.AdamW(params, lr=1e-4, fused=device == "cuda", capturable=graph)
 
     def compute():

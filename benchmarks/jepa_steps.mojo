@@ -5,7 +5,7 @@ from std.memory import ArcPointer
 from std.sys import argv
 from std.time import perf_counter_ns
 
-from micromojo import AdamW, Device, RNG, update_ema
+from micromojo import AdamW, Device, LAMB, RNG, update_ema
 from micromojo.nn import smooth_l1_loss
 from jepa import BlockMask, MaskedPrediction, PatchGrid
 from ramp_common import F32
@@ -32,11 +32,13 @@ def measure(
     var x, model = sample(d, grid, 0, batch, batch)
     ref mask = model.mask
     var train = mode == "train"
-    var teacher = model.encoder.frozen()
+    var teacher = model.encoder.frozen() if train else model.encoder.copy()
     var online = model.encoder.parameters()
     var frozen = teacher.parameters()
     var params = model.parameters()
-    var opt = AdamW(params, lr=1e-4)
+    var opt: Optional[LAMB] = None
+    if train:
+        opt = AdamW(params, lr=1e-4)
     var result = ArcPointer(List[F32]())
     var variant = "full" if full else "selected"
     var label = String(t"{mode},{batch},{grid.size()},{variant}")
@@ -63,19 +65,26 @@ def measure(
             # Empty gradient slots at capture make replay overwrite the
             # gradients. AdamW advances its beta powers on the host.
             if train and not replay:
-                opt.zero_grad()
+                opt.value().zero_grad()
             run()
             if train:
-                opt.step()
+                opt.value().step()
                 update_ema(frozen, online, 0.99)
 
+        if not reps:
+            # The live allocation probe observes two training updates
+            # or one no-grad forward, without timing or host copies.
+            for _ in range(2 if train else 1):
+                step()
+            return
         if output:
             for i in range(1, 3 if train else 2):
                 step()
                 var values = result[].copy()
                 if train:
+                    ref state = opt.value()
                     for j in range(len(params)):
-                        values.extend([params[j].grad(), opt.m[j].copy(), opt.v[j].copy(), params[j].detach()])
+                        values.extend([params[j].grad(), state.m[j].copy(), state.v[j].copy(), params[j].detach()])
                     values.extend(frozen.copy())
                 save(String(t"{output}/{mode}-{i}.bin"), values)
             return
