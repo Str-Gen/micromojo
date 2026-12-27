@@ -62,6 +62,8 @@ def run(device: Device) raises:
             # Full K slices with vector-aligned tails on one or both outer axes.
             check[Bool(ta), Bool(tb)](device, 128, 68, 24, 64, 0.25)
             check[Bool(ta), Bool(tb)](device, 68, 128, 24, 64, -0.5)
+            check[Bool(ta), Bool(tb)](device, 128, 68, 48, 64, 0.25)
+            check[Bool(ta), Bool(tb)](device, 68, 128, 48, 64, -0.5)
             # The intermediate tile with partial rows, columns and K.
             check[Bool(ta), Bool(tb)](device, 68, 68, 268, 56, -0.25)
             # Unit scaling enables the SIMD-group kernel. Exercise both
@@ -114,6 +116,12 @@ def run(device: Device) raises:
     var columns = F([Float32(i) for i in range(513)], [513], device)
     var shifted = row.matmul(matrix, bias=columns.copy())
     assert_equal(shifted.values(), [Float32(i) + 127.5 for i in range(513)])
+    if device.is_gpu:
+        # Two equal K splits would leave a partial 16-wide slice. The
+        # rounded split must neither duplicate nor omit the middle entries.
+        var a = F.full([768, 528], 0.25, device)
+        var b = F.full([528, 768], -0.5, device)
+        assert_equal((a @ b).values(), List[Float32](length=768 * 768, fill=-66))
     check[False, True](device, 79, 63, 581, 2, -0.5)
     check[True, False](device, 64, 72, 1024, 1, 0.25)
     check[False, False](device, 128, 96, 768, 1, 0)

@@ -35,6 +35,9 @@ comptime _Vec = SIMD[.float32, 4]
 # 32² block has one 4×4 register tile per thread.
 comptime BK = 8
 comptime _TILE = 32
+# Deeper slices amortize barriers across the 128² product. Tail splits
+# and the vector dispatcher must use exactly this K granularity.
+comptime _depth[size: Int, vec: Bool] = 16 if size == 128 and vec else BK
 comptime _threads[size: Int, vec: Bool, ta: Bool] = (
     (128 if vec or ta else 64) if size <= _TILE else (size // 8) ** 2
 )
@@ -158,6 +161,7 @@ def _multiply_tile[transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size
     piece: Int, alpha: Float32, beta: Float32, prior: _Write,
 ):
     # Teams share small tiles, splitting K and merging within the block.
+    comptime step = _depth[size, vec]
     comptime small = size <= _TILE
     comptime edge = 4 if small else 8
     comptime pipelined = default_accelerator()._is_sm_8x_or_newer()
@@ -165,16 +169,18 @@ def _multiply_tile[transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size
     comptime groups = _threads[size, vec, transpose_a] // threads
     comptime stages = (4 if pipelined else 1) if size == _TILE else (2 if size == 128 else 3)
     var part, tid = divmod(thread_idx.x, threads)
-    var tiles = ceildiv(k_stop - k_start, BK * groups)
-    k_start += part * tiles * BK
+    var tiles = ceildiv(k_stop - k_start, step * groups)
+    k_start += part * tiles * step
     var warp, lane = divmod(tid, 32)
     # Lanes in each pair share B. Adjacent pairs share A.
     var lane_r, lane_c = lane % 2 + lane // 8 * 2, lane // 2 % 4
     var a_off = tid // (size // 4) * 4 if small else warp // (size // 32) * 64 + lane_r * 4
     var b_off = tid % (size // 4) * 4 if small else warp % (size // 32) * 32 + lane_c * 4
 
-    comptime pitch = size + 8
-    comptime slice_size = BK * pitch
+    # Shift successive K rows by one vector for the deeper, transposing
+    # copies of row-major A. This spreads their stores across shared banks.
+    comptime pitch = size + (4 if step == 16 and not transpose_a else 8)
+    comptime slice_size = step * pitch
     comptime plane = stages * slice_size
     var shared = stack_allocation[2 * groups * plane, Float32, address_space=.shared, alignment=16]()
     var As, Bs = shared.unsafe_offset(part * plane), shared.unsafe_offset((part + groups) * plane)
@@ -192,19 +198,19 @@ def _multiply_tile[transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size
         var src = (x0 if left else y0).unsafe_address_space_cast[AddressSpace.global]()
         var dst = (As if left else Bs).unsafe_offset(stage)
         comptime if left:
-            x0 = x0.unsafe_offset(BK * k_step)
+            x0 = x0.unsafe_offset(step * k_step)
         else:
-            y0 = y0.unsafe_offset(BK * k_step)
-        comptime for i in range(lanes * BK // threads):
+            y0 = y0.unsafe_offset(step * k_step)
+        comptime for i in range(lanes * step // threads):
             var index = tid + i * threads
-            var outer = index // BK if along_k else index % lanes * width
-            var inner = index % BK if along_k else index // lanes
+            var outer = index // step if along_k else index % lanes * width
+            var inner = index % step if along_k else index // lanes
             var x = src.unsafe_offset(outer * row_step + inner * k_step)
             var y = dst.unsafe_offset(inner * pitch + outer)
             var fits = start + outer < extent
             # Small vector tiles can end partway through either outer axis.
             # K always spans complete groups of slices on the vector paths.
-            var valid = (fits or (along_k and not small)) if vec else (fits and k_start + tile * BK + inner < k_stop)
+            var valid = (fits or (along_k and not small)) if vec else (fits and k_start + tile * step + inner < k_stop)
             comptime if pipelined:
                 async_copy[4 * width, fill=Float32(0)](x, y, src_size=Int32(4 * width) if valid else Int32(0))
             else:
@@ -234,9 +240,9 @@ def _multiply_tile[transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size
         # Double-buffer the fragments. Start both copies after the first
         # K step so they don't queue ahead of its shared memory reads.
         var frag = _load_frags[edge](a_tile, b_tile, 0)
-        comptime for kk in range(BK):
+        comptime for kk in range(step):
             var next = frag
-            comptime if kk + 1 < BK:
+            comptime if kk + 1 < step:
                 next = _load_frags[edge](a_tile, b_tile, (kk + 1) * pitch)
             comptime if pipelined and kk == 1:
                 if ahead < tiles:
@@ -444,7 +450,8 @@ def gpu_gemm[ta: Bool, tb: Bool](
         comptime span = max(size, _threads[size, vec, ta] // 2)
         var slots = sms if size == 128 else (256 // span) * sms
         var splits = 1 if size <= _TILE and vec else _tail_splits(blocks, slots, k, 3 * span // 2)
-        var k_chunk = max(BK, ceildiv(ceildiv(k, splits), BK) * BK)
+        comptime step = _depth[size, vec]
+        var k_chunk = max(step, ceildiv(ceildiv(k, splits), step) * step)
         splits = ceildiv(k, k_chunk)
         var tail_tiles = blocks % slots if splits > 1 else 0
         var dp_tiles = blocks - tail_tiles
@@ -487,19 +494,19 @@ def gpu_gemm[ta: Bool, tb: Bool](
         return Bool(bias)
 
     comptime if default_accelerator()._is_sm_8x_or_newer():
-        def aligned(size: Int) {imm} -> Bool:
-            return k % BK == m % (4 if ta else size) == n % (size if tb else 4) == 0
+        def aligned[size: Int]() {imm} -> Bool:
+            return k % _depth[size, True] == m % (4 if ta else size) == n % (size if tb else 4) == 0
 
         # A short product benefits from another wave of independent blocks
         # before switching to the larger register tile.
-        if 4 * sms < tiles <= 8 * sms and 32 <= k <= 256 and aligned(64):
+        if 4 * sms < tiles <= 8 * sms and 32 <= k <= 256 and aligned[64]():
             return launch[True, 64]()
         if k and (tiles > 4 * sms or (k > 1024 and tiles > sms)):
-            if aligned(128):
+            if aligned[128]():
                 return launch[True, 128]()
             return launch[False, 128]()
         # Reuse operands across a wider tile once there is enough work per SM.
-        if aligned(64) and tiles * k >= 768 * sms:
+        if aligned[64]() and tiles * k >= 768 * sms:
             return launch[True, 64]()
         # Only vector loads and stores need four-element alignment. The
         # two (32²) or eight (16²) teams each consume whole BK slices.
