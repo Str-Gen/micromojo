@@ -124,6 +124,18 @@ def run(device: Device) raises:
         var a = F.full([768, 528], 0.25, device)
         var b = F.full([528, 768], -0.5, device)
         assert_equal((a @ b).values(), List[Float32](length=768 * 768, fill=-66))
+        # Two blocks per SM on a wide GPU. Exercise an 8×16 register
+        # tile with a partial last column, then both axes and a K split.
+        var x = F.full([2048, 128], 0.25, device)
+        var y = F.full([128, 2044], -0.5, device)
+        var residual = F.full([2048, 2044], 0.125, device)
+        var z = x.matmul(y, bias=residual.copy())
+        assert_equal(z.values(), List[Float32](length=2048 * 2044, fill=-15.875))
+        var lhs = F.full([2, 784, 1020], 0.25, device)
+        var rhs = F.full([2, 784, 2172], -0.5, device)
+        var add = F([Float32(i) for i in range(2172)], [2172], device)
+        var out = lhs.matmul(rhs, transpose_a=True, bias=add.copy())
+        assert_equal(out.values(), [Float32(i % 2172) - 98 for i in range(2 * 1020 * 2172)])
     check[False, True](device, 79, 63, 581, 2, -0.5)
     check[True, False](device, 64, 72, 1024, 1, 0.25)
     check[False, False](device, 128, 96, 768, 1, 0)
