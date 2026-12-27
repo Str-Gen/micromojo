@@ -1,5 +1,9 @@
 # Training and inference measurements
 
+For later runs of the five workloads on GPULab, see the
+[updated scorecard](gpulab-steps.md#where-the-five-workloads-stand).
+The [JEPA measurements](jepa.md) cover the added visual prediction probes.
+
 These are short resident runs on five devices. The unit of training is one
 complete AdamW step with a new forward, loss, reverse pass and parameter
 update. A throughput win here says little about time to convergence on a
@@ -148,7 +152,7 @@ sources, up from 3,117. It met the 4,000-line ceiling and missed zero growth.
 
 The [aggregate suite](../tests/run.mojo) passed on all five targets during
 the matched campaign. The final rerun passed on Ryzen, Intel and RTX.
-It runs 14 test modules and 45 small networks, 90 AdamW updates and 307
+That revision ran 14 test modules and 45 small networks, 90 AdamW updates and 307
 directional checks per device. The separate FP32 comparisons cover every
 prediction at both inference batches and every prediction, loss, parameter
 gradient, first and second moment and updated weight for two training steps.

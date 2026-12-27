@@ -25,6 +25,30 @@ The last column reports the updated training p95 in µs. Speedups are
 geometric means of per-case median ratios. The inference p95 target
 requires at most 90% of the p95 of the reference with the fastest median.
 
+## Where the five workloads stand
+
+These are geometric means against the fastest measured reference for
+each case. A value above 1 means MicroMojo was faster. The GPU rows
+use replay and the CPU row uses eager execution. The per-device sections
+give the revisions, baselines, precision checks and raw windows.
+
+| Device | Precision | Training | Inference | Inference p95 goal |
+|---|---|---:|---:|---:|
+| [H200 NVL](#h200-nvl) | FP32 | 1.067× | 1.169× | 4/10 |
+| H200 NVL | Mixed | 0.961× | 1.082× | 4/10 |
+| [A100 PCIe](#a100-pcie) | Mixed | 0.969× | 1.264× | 6/10 |
+| [RTX PRO 4500](#after-tuning-the-rectangular-products-and-adamw) | FP32 | 1.107× | 1.099× | 4/10 |
+| RTX PRO 4500 | Mixed | 1.115× | 1.342× | 9/10 |
+| [Xeon Platinum 8168](#xeon-platinum-8168) | FP32 | 1.356× | 1.151× | 6/10 |
+
+No device met all the [engineering targets](../docs/astra.md). The
+five-workload training mean never reached 3× the starting version.
+The CPU cleared the 1.25× training target against references, and mixed
+inference cleared 1.20× on A100 and Blackwell. Every run missed at least
+one p95 target. The library grew from 4,063 physical Mojo lines at
+`8952468` to 5,530 in 13 files at `9655763`, above the 4,000-line goal.
+This count excludes tests, examples and benchmarks.
+
 ## H200 NVL
 
 [Windows](results/h200-steps.csv.gz) · [Snapshot checks](results/h200-steps.checks.csv) ·
