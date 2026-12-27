@@ -12,12 +12,10 @@ import tempfile
 from collections import defaultdict
 from pathlib import Path
 
-from verify import compare
-
-
 WINDOWS = [str(i) for i in range(1, 8)]
 METRICS = ["warm_ms", *WINDOWS, "mean_square"]
 SNAPSHOTS = ["encoder-1.bin", "predict-1.bin", "train-1.bin", "train-2.bin"]
+FIELDS = ["batch", "tokens", "mode", "rows", "engine"]
 
 
 def runs(args, side, check=False):
@@ -36,6 +34,8 @@ def runs(args, side, check=False):
 
 def verify(args, side, checks):
     """Keep only one grid's snapshots. All runs start at the same RNG offset."""
+    from verify import compare
+
     with tempfile.TemporaryDirectory(dir=args.scratch) as root:
         paths = {}
         for engine, variant, cmd in runs(args, side, check=True):
@@ -100,8 +100,7 @@ def sweep(args):
         return
     buf = io.StringIO()
     out = csv.writer(buf, lineterminator="\n")
-    out.writerow(["batch", "tokens", "mode", "rows", "engine", "trial", "reps", *METRICS])
-    times = defaultdict(list)
+    out.writerow([*FIELDS, "trial", "reps", *METRICS])
     for trial in range(1, args.trials + 1):
         for side in args.sides if trial % 2 else reversed(args.sides):
             jobs = list(runs(args, side))
@@ -114,21 +113,40 @@ def sweep(args):
                 print("Timing", trial, side**2, engine, variant, flush=True)
                 data = subprocess.check_output(cmd, text=True)
                 for mode, how, values in samples(data, args.batch, side, variant):
-                    key = (args.batch, side**2, mode, how, engine)
-                    out.writerow([*key, trial, args.reps, *values])
-                    times[key].extend(1000 * float(x) for x in values[1:-1])
+                    out.writerow([args.batch, side**2, mode, how, engine, trial, args.reps, *values])
     with args.out.open("xb") as file:
         file.write(gzip.compress(buf.getvalue().encode(), mtime=0))
-    print("batch,tokens,mode,rows,engine,median_us,p95_us,examples_per_s")
+    report(args.out)
+
+
+def report(path):
+    """Recompute steady-state statistics from archived windows without a GPU."""
+    times, warm, trials = defaultdict(list), defaultdict(list), set()
+    with gzip.open(path, "rt") as file:
+        for row in csv.DictReader(file):
+            key = tuple(int(row[k]) if k in ("batch", "tokens") else row[k] for k in FIELDS)
+            trial = key, int(row["trial"])
+            values = [float(row[k]) for k in WINDOWS]
+            if trial in trials or not all(math.isfinite(x) and x > 0 for x in values):
+                raise ValueError(f"duplicate trial or invalid timing for {trial}")
+            trials.add(trial)
+            times[key].extend(1000 * x for x in values)
+            warm[key].append(float(row["warm_ms"]))
+    if not times:
+        raise ValueError("empty JEPA archive")
+    print(*FIELDS, "median_us", "p95_us", "examples_per_s", "mad_pct", "warm_ms", "windows", sep=",")
     for key, values in sorted(times.items()):
         med = statistics.median(values)
         p95 = sorted(values)[math.ceil(.95 * len(values)) - 1]
-        print(*key, round(med, 3), round(p95, 3), round(args.batch * 1e6 / med), sep=",")
+        mad = statistics.median(abs(x - med) for x in values)
+        print(*key, round(med, 3), round(p95, 3), round(key[0] * 1e6 / med),
+              round(100 * mad / med, 3), round(statistics.median(warm[key]), 3), len(values), sep=",")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("out", type=Path, help="new .csv.gz path for timings and adjacent verification CSV")
+    parser.add_argument("out", type=Path, help=".csv.gz archive path for timings and adjacent verification CSV")
+    parser.add_argument("--report", action="store_true", help="summarize an existing archive without running models")
     parser.add_argument("--binary", type=Path, default=Path("build/jepa-steps"))
     parser.add_argument("--cpu", action="store_true", help="compare host implementations without graph replay")
     parser.add_argument("--before", type=Path, help="optional pre-optimization jepa-steps executable")
@@ -138,6 +156,9 @@ if __name__ == "__main__":
     parser.add_argument("--reps", type=int, default=32)
     parser.add_argument("--trials", type=int, default=3, help="zero only checks snapshots")
     options = parser.parse_args()
+    if options.report:
+        report(options.out)
+        sys.exit()
     if (options.trials < 0 or min(options.batch, options.reps, *options.sides) < 1
             or any(n % 2 for n in options.sides) or len(set(options.sides)) != len(options.sides)):
         parser.error("use positive sizes, distinct even sides and nonnegative trials")
