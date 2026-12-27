@@ -31,6 +31,16 @@ def _pack[dt: DType](
     var j = block_idx.x * _PACK
     var x, y = thread_idx.x, thread_idx.y
     var base = block_idx.z * r * k
+    comptime if dt == _BF:
+        if not transpose and k == stride and r == padded:
+            # With no padding the whole operand is contiguous. A 32x32
+            # tile becomes four adjacent elements per thread. The second
+            # operand starts its own block numbering at i == 0.
+            var block = i // _PACK * grid_dim.x + block_idx.x
+            var off = base + block * (_PACK * _PACK) + (y * _PACK + x) * 4
+            var v = src.unsafe_offset(off).unsafe_load[width=4, alignment=16]()
+            dst.unsafe_offset(off).unsafe_store[alignment=8](v.cast[dt]())
+            return
     # Extra column keeps transposed reads in distinct shared memory banks.
     var tile = stack_allocation[dtype=.float32, address_space=.shared](row_major[_PACK, _PACK + 1]())
     if transpose:
