@@ -163,6 +163,13 @@ def check(device: Device) raises:
         compare(device, 293, 199, 32, False, heads=4, kv=2)
         compare(device, 535, 271, 32, False, heads=4, kv=2)
         compare(device, 555, 257, 64, False, heads=4, kv=2)
+        # Short full tiles and the independent-row fallback on
+        # either side of the occupancy threshold on a 132-SM GPU.
+        compare(device, 128, 128, 64, False, heads=4, kv=4)
+        compare(device, 228, 295, 64, False, heads=2, kv=2)
+        compare(device, 233, 295, 64, False, heads=2, kv=2)
+        compare(device, 146, 263, 32, False, heads=4, kv=4)
+        compare(device, 151, 263, 32, False, heads=4, kv=4)
         # Partial 24- and 40-row tiles on Hopper. The key sweep counts
         # its own heads and rows, including a much shorter KV axis.
         compare(device, 273, 287, 64, False, heads=4, kv=4)

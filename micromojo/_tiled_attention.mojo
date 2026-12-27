@@ -269,10 +269,17 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
                 return False
         var sms = gpu.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
         var rows = q.numel() // d
-        if rows < (8 if d == 64 else 16) * sms or not rows:
-            return False
         var t, s = q.node[].shape[1], k.node[].shape[1]
         var kv = k.node[].shape[2] // d
+        var min_rows = 8 if d == 64 else 16
+        comptime if default_accelerator()._is_sm_9x():
+            # Full, unshared heads fill tiles earlier when K is at
+            # least as long as Q. Long width-64 rows already reuse
+            # keys across packed queries in the fallback.
+            if not causal and heads == kv and t <= s and (d == 32 or t < 512):
+                min_rows = 7 if d == 64 else 9
+        if rows < min_rows * sms or not rows:
+            return False
         var batch_heads = q.node[].shape[0] * (kv if by_key else heads)
         var length = s if by_key else t
 
