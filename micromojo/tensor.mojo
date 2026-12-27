@@ -1319,13 +1319,8 @@ def _matmul[compute: DType](
         if ta == left and tb == right:
             comptime if compute == .bfloat16:
                 comptime if gpu_target_available() and default_accelerator()._is_sm_8x_or_newer():
-                    # BF16 kernels fuse only a column bias. Add a full
-                    # residual to their FP32 output in the caller.
-                    var residual = len(inputs) == 3 and inputs[2].ndim() > 1
-                    if residual:
-                        bias = None
                     if d.is_gpu and bf16_gemm[left, right](d, x, y, z, m, n, k, batches, bias):
-                        return not residual
+                        return Bool(bias)
                 # Preserve input rounding when native execution is unavailable.
                 var rounded: List[Tensor[.float32]] = [a._unary[ROUND_BF16](), inputs[1]._unary[ROUND_BF16]()]
                 return _matmul[.float32](rounded, res, ta, tb, m, n, k)

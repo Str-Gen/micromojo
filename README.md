@@ -273,8 +273,9 @@ when the projection preserves the width. The residual receives the full
 incoming gradient, even if it is also one of the two operands.
 The portable FP32 GPU kernels add the bias or residual as they write each output.
 When several blocks share a long dot product, only the final reduction
-adds it. Most CPU and MAX matrix routines use a separate addition. BF16 products
-keep residual additions in FP32. The column bias gradient sums the FP32
+adds it. Most CPU and MAX matrix routines use a separate addition. Native
+NVIDIA BF16 products add a column bias or a full residual in FP32 when
+writing the result. The column bias gradient sums the FP32
 incoming gradient over all rows and batches.
 
 `x @ w` keeps FP32 throughout. CPU schedules include MAX matmul, SIMD

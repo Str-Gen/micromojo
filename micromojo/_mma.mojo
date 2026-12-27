@@ -23,6 +23,13 @@ comptime _Input = ImmPointer[Float32, ImmUntrackedOrigin]
 comptime _Packed = ArcPointer[DeviceBuffer[.float32]]
 
 
+def _stride(bias: Optional[_Packed], n: Int) -> Int64:
+    """A missing addend has stride -1. A column bias repeats on every row."""
+    if not bias:
+        return -1
+    return 0 if len(bias.value()[]) == n else Int64(n)
+
+
 @inline(.always)
 def _pack[dt: DType, whole: Bool](
     src: _Input, dst: MutPointer[Scalar[dt], MutUntrackedOrigin],
@@ -92,7 +99,7 @@ def _operands[dt: DType, whole: Bool](
 
 @__llvm_metadata(MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(_THREADS)))
 def _mma[bm: Int, bk: Int, stages: Int](
-    scratch: _Input, bias: _Input, add_bias: Int32,
+    scratch: _Input, bias: _Input, stride: Int64,
     c: MutPointer[Float32, MutUntrackedOrigin],
     rows: Int64, cols: Int64, depth: Int64,
 ):
@@ -131,10 +138,11 @@ def _mma[bm: Int, bk: Int, stages: Int](
             if r < m and s < n:
                 comptime frag = j * (side // 16) + i // 2
                 var pair = acc.load[width=2]((frag, (i % 2) * 2))
-                if add_bias:
-                    pair += _load[2, False](bias, 0, n, s)
+                var index = block_idx.z * m + r
+                if stride >= 0:
+                    pair += _load[2, False](bias.unsafe_offset(index * Int(stride)), 0, n, s)
                 # SAFETY: handle a single trailing column without overstore.
-                var out = c.unsafe_offset((block_idx.z * m + r) * n + s)
+                var out = c.unsafe_offset(index * n + s)
                 if n % 2 == 0:
                     out.unsafe_store[alignment=8](pair)
                 else:
@@ -174,7 +182,7 @@ def _row_kernel[team: Int, mixed: Bool = False, threads: Int = 512, w: Int = 1](
 
 def _direct[ta: Bool, tb: Bool](
     a: _Input, b: _Input, bias: _Input, c: MutPointer[Float32, MutUntrackedOrigin],
-    rows: Int64, cols: Int64, depth: Int64, use_bias: Int32,
+    rows: Int64, cols: Int64, depth: Int64, stride: Int64,
 ):
     """Load FP32 into m16n8k16 fragments and divide the dot product across warps."""
     var m, n, k = Int(rows), Int(cols), Int(depth)
@@ -203,9 +211,10 @@ def _direct[ta: Bool, tb: Bool](
         comptime for i in range(4):
             var r, s = row + group + i % 2 * 8, col + member * 2 + i // 2 * 8
             var y = result.slice[2, offset=i * 2]()
-            if use_bias:
-                y += bias.unsafe_offset(s).unsafe_load[width=2, alignment=8]()
-            c.unsafe_offset((block_idx.z * m + r) * n + s).unsafe_store[alignment=8](y)
+            var index = block_idx.z * m + r
+            if stride >= 0:
+                y += bias.unsafe_offset(index * Int(stride) + s).unsafe_load[width=2, alignment=8]()
+            c.unsafe_offset(index * n + s).unsafe_store[alignment=8](y)
 
 
 def _tile(m: Int, n: Int, batches: Int) -> Int:
@@ -246,19 +255,20 @@ def _product(
 ) raises:
     from ._hopper import hopper
     var extra = bias.value().copy() if bias else pair.copy()
+    var stride = _stride(bias, n)
 
     comptime if default_accelerator()._is_sm_9x():
         # One warp group loads and two compute. Use whole output tiles
         # only when they cover at least half the multiprocessors.
         if (batches == 1 and depth >= 512 and m % 128 == 0 and n % 256 == 0
             and 2 * (m // 128) * (n // 256) >= DeviceContext[].default_device_info.sm_count):
-            hopper(ctx, pair[], c, extra[], Bool(bias), m, n, depth, ceildiv(m, tile) * tile)
+            hopper(ctx, pair[], c, extra[], stride, m, n, depth, ceildiv(m, tile) * tile)
             return
 
     def launch[side: Int]() raises {imm}:
         comptime chunk, stages = (32, 4) if side >= 96 else (_K, _STAGES)
         ctx.enqueue_function[_mma[side, chunk, stages]](
-            pair[], extra[], Int32(Bool(bias)), c, Int64(m), Int64(n), Int64(depth),
+            pair[], extra[], stride, c, Int64(m), Int64(n), Int64(depth),
             grid_dim=(ceildiv(n, side), ceildiv(m, side), batches), block_dim=_THREADS,
             shared_mem_bytes=4 * side * chunk * stages,
         )
@@ -300,7 +310,7 @@ def bf16_gemm[ta: Bool, tb: Bool](
         if m == 1 or (not ta and ((m == 2 and k <= 512) or short)):
             def rows_kernel[team: Int, threads: Int = 512, w: Int = 1]() raises {imm}:
                 ctx.enqueue_function[_row_kernel[team, True, threads, w]](
-                    a, b, c, Int64(m), Int64(n), Int64(k), Float32(1), Float32(0),
+                    a, b, c, Int64(m), Int64(n), Int64(k), Float32(1), Float32(Int(_stride(bias, n) > 0)),
                     ptr(bias.value()) if bias else ptr(c),
                     grid_dim=(ceildiv(n, team * w), m, batches), block_dim=threads,
                 )
@@ -322,7 +332,7 @@ def bf16_gemm[ta: Bool, tb: Bool](
     var small = m * n * batches <= 2 * 16 * 16 * DeviceContext[].default_device_info.sm_count
     if small and k <= 256 and m % 16 == n % 16 == k % 16 == 0:
         ctx.enqueue_function[_direct[ta, tb]](
-            a, b, bias.value()[] if bias else b, c, Int64(m), Int64(n), Int64(k), Int32(Bool(bias)),
+            a, b, bias.value()[] if bias else b, c, Int64(m), Int64(n), Int64(k), _stride(bias, n),
             grid_dim=(n // 16, m // 16, batches), block_dim=8 * WARP_SIZE,
         )
         return True

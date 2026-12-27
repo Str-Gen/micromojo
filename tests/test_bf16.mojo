@@ -97,9 +97,8 @@ def products(device: Device, m: Int, n: Int, k: Int) raises:
                 var biased = left.matmul(right, transpose_a=ta, transpose_b=tb, bias=bias.copy())
                 close(biased, plain + bias)
                 close(left.matmul(right, transpose_a=ta, transpose_b=tb, bias=dy.copy()), plain + dy)
-                if m <= 2:
-                    var mixed = left.matmul[.bfloat16](right, transpose_a=ta, transpose_b=tb, bias=dy.copy())
-                    close(mixed, output + dy, 2e-5)
+                var mixed = left.matmul[.bfloat16](right, transpose_a=ta, transpose_b=tb, bias=dy.copy())
+                close(mixed, output + dy, 2e-5)
             var result = left.matmul[.bfloat16](right, transpose_a=ta, transpose_b=tb)
             close(result, output, 2e-5)
             result.backward(dy)
@@ -260,25 +259,32 @@ def large_replay(d: Device) raises:
     var b = operand(cols, depth, 11)
     var g = operand(rows, cols, 13)
     var bias = operand(1, cols, 3).reshape([cols])
+    var skip = F32.full(g.shape(), 0, d, requires_grad=True)
     var x = F32.full(a.shape(), 0, d, requires_grad=True)
     var w = F32.full(b.shape(), 0, d, requires_grad=True)
     var seed = g * 1.0009765625
     var y = ArcPointer(List[F32]())
 
     def compute() raises {imm}:
-        var out = x.matmul[.bfloat16](w, transpose_b=True, bias=bias.copy())
+        var out = x.matmul[.bfloat16](w, transpose_b=True, bias=skip.copy())
         out.backward(seed)
         y[].append(out.detach())
+        with d.no_grad():
+            y[].append(x.matmul[.bfloat16](w, transpose_b=True, bias=bias.copy()))
 
     var graph = d.capture(compute)
     for sign in [1.0, -1.0]:
         x.assign(a * (sign * 1.0009765625))
         w.assign(b * 1.0009765625)
+        skip.assign(seed * sign)
         graph.replay()
-        var pred = (a * sign).matmul(b, transpose_b=True) + bias
+        var pred = (a * sign).matmul(b, transpose_b=True)
         var dx = g @ b
         var dw = g.matmul(a * sign, transpose_a=True)
-        for actual, expected in [(y[][0].copy(), pred^), (x.grad(), dx^), (w.grad(), dw^)]:
+        for actual, expected in [
+            (y[][0].copy(), pred + skip.detach()), (y[][1].copy(), pred + bias),
+            (x.grad(), dx^), (w.grad(), dw^), (skip.grad(), seed.copy()),
+        ]:
             assert_equal(actual.shape(), expected.shape())
             assert_equal((actual - expected).square().sum().item(), Float32(0))
 

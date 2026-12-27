@@ -32,7 +32,7 @@ comptime Store = type_of(create_tma_tile_template[DType.float32, OUTPUT, __desc_
 @__llvm_arg_metadata(descriptor, `nvvm.grid_constant`)
 def _run(
     a: Input[M], b: Input[N], descriptor: Store, c: TileTensor[DType.float32, Layout, MutAnyOrigin],
-    rings: Int64, bias: ImmPointer[Float32, ImmUntrackedOrigin], add: Int32,
+    rings: Int64, bias: ImmPointer[Float32, ImmUntrackedOrigin], stride: Int64,
 ):
     # The MAX kernel normally specializes the entire K extent. Drive
     # one four-stage ring at a time so tensor shapes stay dynamic.
@@ -68,8 +68,9 @@ def _run(
         def apply[dt: DType, width: SIMDLength, *, alignment: Int](
             index: Coord, value: SIMD[dt, width],
         ) {var} -> SIMD[dt, width]:
-            if add:
-                return value + bias.unsafe_offset(Int(index[1])).unsafe_load[width=width]().cast[dt]()
+            if stride >= 0:
+                var offset = Int(index[0]) * Int(stride) + Int(index[1])
+                return value + bias.unsafe_offset(offset).unsafe_load[width=width]().cast[dt]()
             return value
 
         Product.consumer_output[has_compute_fn=True](
@@ -79,7 +80,7 @@ def _run(
 
 def hopper(
     ctx: DeviceContext[], pair: DeviceBuffer[.float32], output: DeviceBuffer[.float32],
-    extra: DeviceBuffer[.float32], has_bias: Bool, m: Int, n: Int, k: Int, padded: Int,
+    extra: DeviceBuffer[.float32], stride: Int64, m: Int, n: Int, k: Int, padded: Int,
 ) raises:
     # Each sub-buffer is indexed in BF16 elements. The second operand
     # starts after the padded rows of the first even for a 96-row pack.
@@ -92,7 +93,7 @@ def hopper(
     var right = create_tensor_tile[coord[N, K], swizzle_mode=SWIZZLE](ctx, b)
     var store = create_tma_tile_template[DType.float32, OUTPUT, __desc_shape=OUTPUT]()
     ctx.enqueue_function[_run](
-        left, right, store, c.as_unsafe_any_origin(), Int64(ceildiv(k, K * STAGES)), extra, Int32(has_bias),
+        left, right, store, c.as_unsafe_any_origin(), Int64(ceildiv(k, K * STAGES)), extra, stride,
         execution_config=GridBlockLaunchConfig(
             grid_dim=(n // N, m // M), block_dim=THREADS, shared_mem_bytes=Product.SMem.storage_size(),
         ),
