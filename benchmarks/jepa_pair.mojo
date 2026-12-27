@@ -21,8 +21,8 @@ struct Shard(Movable):
     var frozen: List[F32]
     var result: ArcPointer[List[F32]]
 
-    def __init__(out self, d: Device, grid: PatchGrid, first: Int, stop: Int, total: Int) raises:
-        var x, model = sample(d, grid, first, stop, total)
+    def __init__(out self, d: Device, grid: PatchGrid, first: Int, stop: Int, total: Int, width: Int) raises:
+        var x, model = sample(d, grid, first, stop, total, width)
         self.x = x^
         self.model = model^
         self.teacher = self.model.encoder.frozen()
@@ -65,15 +65,19 @@ def main() raises:
     var side = Int(args[2]) if len(args) > 2 else 24
     var batch = Int(args[3]) if len(args) > 3 else 8
     var reps = Int(args[4]) if len(args) > 4 else 16
-    if len(args) > 5 or side < 2 or side % 2 or batch < 2 or reps < 0:
-        raise Error("usage: jepa-pair [auto|peer|staged] [even side] [global batch >= 2] [reps, 0 to verify]")
+    var width = Int(args[5]) if len(args) > 5 else 128
+    if len(args) > 6 or side < 2 or side % 2 or batch < 2 or reps < 0 or width <= 0 or width % 64:
+        raise Error(
+            "usage: jepa-pair [auto|peer|staged] [even side] [global batch >= 2] "
+            "[reps, 0 to verify] [encoder width, multiple of 64]"
+        )
     var a = Device.gpu(0, cache_bytes=256 << 20)
     var b = Device.gpu(1, cache_bytes=256 << 20)
     var grid = PatchGrid(1, side, side)
     var n = batch // 2
-    var whole = Shard(a, grid, 0, batch, batch)
-    var left = Shard(a, grid, 0, n, batch)
-    var right = Shard(b, grid, n, batch, batch)
+    var whole = Shard(a, grid, 0, batch, batch, width)
+    var left = Shard(a, grid, 0, n, batch, width)
+    var right = Shard(b, grid, n, batch, batch, width)
     var opt = AdamW(whole.model.parameters(), lr=1e-4)
     var first = AdamW(left.model.parameters(), lr=1e-4)
     var second = AdamW(right.model.parameters(), lr=1e-4)
@@ -106,6 +110,8 @@ def main() raises:
             whole.update(opt)
 
     var title = String(t"jepa,{method},{grid.size()},{batch},{reps}")
+    if len(args) > 5:
+        title += String(t",{width}")
     for update in range(1, 3):
         step(0)
         step(1)

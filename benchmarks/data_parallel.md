@@ -122,10 +122,14 @@ and run the following commands on a pair of CUDA GPUs.
 pixi run --locked bench-jepa-pair -- auto 14 5 0
 build/jepa-pair peer 32 8 16
 build/jepa-pair staged 32 8 16
+build/jepa-pair auto 14 8 0 768
 ```
 
 Arguments select the transport, even patch-grid side, global batch and
 steps per window. Zero steps runs only the two verification updates.
+An optional final argument sets the encoder width, a multiple of 64
+that defaults to 128. The output includes that field when supplied.
+At width 768 the FP32 gradients span two 16 MiB buckets per replica.
 The benchmark uses the [same draws and masks](jepa_steps.mojo) on one GPU
 and on two shards. It compares predictions, targets, the weighted mean loss,
 gradients, weights, moments and the frozen teacher. The two replicas must
