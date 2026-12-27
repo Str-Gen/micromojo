@@ -128,6 +128,13 @@ def run(device: Device) raises:
     var shifted = row.matmul(matrix, bias=columns.copy())
     assert_equal(shifted.values(), [Float32(i) + 127.5 for i in range(513)])
     if device.is_gpu:
+        # Partial row and column tiles on a 32-wide schedule. The last
+        # 16-deep slice belongs to only one of the block's two teams.
+        check[False, True](device, 397, 772, 48, 2, -0.5)
+        check[True, False](device, 388, 644, 80, 2, 0.25)
+        var partial = F.full([785, 1536], 0.25, device)
+        var wide = F.full([1536, 772], -0.5, device)
+        assert_equal((partial @ wide).values(), List[Float32](length=785 * 772, fill=-192))
         # Two equal K splits would leave a partial 16-wide slice. The
         # rounded split must neither duplicate nor omit the middle entries.
         var a = F.full([768, 528], 0.25, device)

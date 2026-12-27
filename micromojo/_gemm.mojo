@@ -548,6 +548,15 @@ def gpu_gemm[ta: Bool, tb: Bool](
         return Bool(bias)
 
     comptime if default_accelerator()._is_sm_8x_or_newer():
+        comptime if default_accelerator()._is_sm_8x() and (
+            DeviceContext[].default_device_info.shared_memory_per_multiprocessor >= 128 * 1024
+        ):
+            # At most six 32² blocks per SM, or two waves when the
+            # 128² path would need scalar copies for the last rows.
+            var partial = not ta and m % 128 != 0
+            if (sms < tiles <= (12 if partial else 6) * sms and 32 <= k <= (1536 if partial else 1024)
+                and k % _depth[_TILE, True] == m % (4 if ta else 1) == n % 4 == 0):
+                return launch[True, _TILE]()
         # A long reduction needs a nearly full wave of 32×64 panels.
         # Beyond the first wave a transposed right operand benefits
         # from splitting K on larger tiles sooner.
