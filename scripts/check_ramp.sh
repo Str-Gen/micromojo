@@ -8,7 +8,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 "$ramp" "$device" > "$tmp/full"
-test "$(grep -c '^PASS ' "$tmp/full")" -eq 59
+test "$(grep -c '^PASS ' "$tmp/full")" -eq 60
 
 # Reference checks between probes are reported before the next RUN line.
 # Compare each training record from RUN through PASS, including refinements.
@@ -39,13 +39,13 @@ check_selection() {
 }
 
 # Deliberately request out of order. Both halves span the two RNG streams.
-for first in 59 58; do
+for first in 60 59; do
     ids=()
     for ((i=first; i>0; i-=2)); do ids+=("$i"); done
     check_selection "${ids[*]}" "${ids[@]}"
 done
-check_selection '49 58 59' jepa 59 49 58
-for invalid in '0' '60' '3 3' 'jepa 45' 'jepa 59 59'; do
+check_selection '49 54 58 59 60' jepa 59 60 49 54 58
+for invalid in '0' '61' '3 3' 'jepa 45' 'jepa 60 60'; do
     read -r -a ids <<< "$invalid"
     if "$ramp" "$device" "${ids[@]}" > "$tmp/error" 2>&1; then
         echo "accepted invalid selection $invalid" >&2
@@ -53,4 +53,4 @@ for invalid in '0' '60' '3 3' 'jepa 45' 'jepa 59 59'; do
     fi
     grep -q 'expected distinct' "$tmp/error"
 done
-echo "Ramp selections matched all 59 probes on $device"
+echo "Ramp selections matched all 60 probes on $device"

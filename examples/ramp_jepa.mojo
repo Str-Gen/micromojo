@@ -6,7 +6,7 @@ from micromojo.nn import l1_loss, mse_loss, smooth_l1_loss
 from jepa import BlockMask, MaskedPrediction, PatchEncoder, PatchGrid, patchify
 from dense_jepa import DenseVideo
 from jepa_actions import ActionPredictor
-from lejepa import LeJEPA
+from lejepa import LeJEPA, local_crops
 from ramp_common import BATCH, F32, I32, Model, Objective, probe, run_probe
 
 
@@ -94,7 +94,21 @@ def _dense_video(device: Device, patches: F32, grid: PatchGrid, probes: List[Int
         run_probe(name, model, patches, Objective(weights, _weighted_sum), advance)
 
 
-def _views(device: Device) raises:
+@fieldwise_init
+struct _MultiCrop(Model):
+    var network: LeJEPA
+    var crops: F32
+    var positions: F32
+
+    def __call__(self, x: F32) raises -> F32:
+        var z = self.network.project_crops(x, self.crops, self.positions)
+        return self.network.loss(z, x.shape()[0])
+
+    def parameters(self) -> List[F32]:
+        return self.network.parameters()
+
+
+def _views(device: Device, *, multi_crop: Bool = False) raises:
     var rng = RNG(712)
     var images = rng.uniform([6, 8, 8, 3], -1, 1, device, requires_grad=False)
     var flip = I32([Int32(7 - i) for i in range(8)], [8], device)
@@ -103,8 +117,20 @@ def _views(device: Device) raises:
     var model = LeJEPA(PatchGrid(1, 4, 4), 12, 12, 8, 16, device, rng)
     var weights = F32([0.95, 0.05], [2], device)
 
+    var sketch = model.regularizer.copy()
+
     def redraw(step: Int) raises {mut rng, imm}:
-        model.regularizer.resample(rng)
+        sketch.resample(rng)
+
+    if multi_crop:
+        # Keep the global views, weights and draws from probe 54.
+        var positions = PatchGrid(1, 2, 2).positions(12, device)
+        var multi = _MultiCrop(model^, local_crops(images, 2), positions^)
+        run_probe(
+            "LeJEPA / two global views and six local crops",
+            multi, views, Objective(weights, _weighted_sum), redraw,
+        )
+        return
 
     run_probe(
         "LeJEPA / view consistency + sketched Gaussian regularization",
@@ -205,3 +231,5 @@ def run_jepa(device: Device, probes: List[Int] = []) raises:
             "I-JEPA / resample four target strips between updates",
             MaskedPrediction(grid, strips, 12, 12, 8, device, changing), x, smooth_l1_loss[.float32], redraw=grid,
         )
+    if take(60):
+        _views(device, multi_crop=True)

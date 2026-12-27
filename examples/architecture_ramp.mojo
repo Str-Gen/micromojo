@@ -28,13 +28,13 @@ def main() raises:
     var probes = List[Int]()
     for i in range(3 if jepa else 2, len(args)):
         var number = Int(args[i])
-        if not (46 if jepa else 1) <= number <= 59 or number in probes:
+        if not (46 if jepa else 1) <= number <= 60 or number in probes:
             if jepa:
-                raise Error("expected distinct JEPA probe numbers from 46 to 59")
-            raise Error("expected distinct probe numbers from 1 to 59")
+                raise Error("expected distinct JEPA probe numbers from 46 to 60")
+            raise Error("expected distinct probe numbers from 1 to 60")
         probes.append(number)
     if jepa and not probes:
-        probes = List(range(46, 60))
+        probes = List(range(46, 61))
     run(len(args) == 1 or args[1] == "gpu", probes)
 
 

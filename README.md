@@ -12,14 +12,15 @@ pixi run --locked test-package      # isolated compiled consumers
 pixi run --locked ramp -- cpu
 pixi run --locked ramp -- gpu       # requires a GPU
 pixi run --locked ramp -- gpu 38 42 49
-pixi run --locked ramp -- gpu jepa  # just the 14 visual prediction probes
+pixi run --locked ramp -- gpu jepa  # just the 15 visual prediction probes
 pixi run --locked ramp -- gpu jepa 49 58 59
+pixi run --locked ramp -- gpu jepa 54 60
 pixi run --locked bench-jepa -- replay 24 14 4 selected
 pixi run --locked bench-jepa -- replay 16 24 4 selected --width 768 --blocks 8
 pixi run --locked bench-lejepa -- 8
 ```
 
-The lockfile pins Mojo 1.3.0 and MAX 26.8.0. The suite includes 59 small
+The lockfile pins Mojo 1.3.0 and MAX 26.8.0. The suite includes 60 small
 [training probes](#architecture-ramp). See the [JEPA measurements](benchmarks/jepa.md#fp32-at-a-glance),
 [two-GPU results](benchmarks/data_parallel.md#image-prediction-on-two-h200-nvls),
 [complete GPULab steps](benchmarks/gpulab-steps.md),
@@ -574,7 +575,7 @@ and two AdamW updates. `pixi run --locked ramp` requires a GPU.
 `pixi run --locked ramp -- cpu` runs the same probes on the host. Neither
 needs a dataset or Python framework.
 
-Append distinct probe numbers from 1 to 59 after the device to run a
+Append distinct probe numbers from 1 to 60 after the device to run a
 subset. For example, `pixi run --locked ramp -- cpu 41 42 43 49` runs
 the online attention reference, causal and windowed attention, then
 two-block I-JEPA. Probes run in table order. The ramp still initializes
@@ -623,9 +624,12 @@ All other fields must match exactly.
 | 57 | Multi-level prediction | Keep that encoder and supervise three intermediate levels as well |
 | 58 | I-JEPA, four strips | Split each target from probe 49 into two independent rows and share the context projections |
 | 59 | I-JEPA, changing masks | Repeat probe 58 with the same initial weights and first step, then redraw the four strips |
+| 60 | Multi-crop LeJEPA | Add six local crops to probe 54 and train all eight views to predict the mean of the two global views |
 
-All 59 probes passed on the GPULab host CPU, A100 PCIe and RTX PRO 4500 Blackwell.
-Each ran 118 optimizer steps and 546 directional derivative checks.
+All 60 probes passed on the GPULab Xeon Silver 4108 and RTX 4090.
+Each ran 120 optimizer steps and 557 directional derivative checks.
+The first 59 passed on A100 PCIe and RTX PRO 4500 Blackwell, with
+118 steps and 546 checks.
 The first 57 probes also passed on H200 NVL with 114 steps
 and 514 checks. The earlier 45 probes ran on each of five
 targets with 90 optimizer steps and 307 checks per target. The worst
@@ -645,11 +649,12 @@ The ramp splits its checks and models across
 ### Joint-embedding prediction
 
 Run `pixi run --locked ramp -- cpu jepa` or replace `cpu` with `gpu`.
-Append any distinct probe numbers from 46 to 59 to run a subset in
+Append any distinct probe numbers from 46 to 60 to run a subset in
 ramp order. For example, `jepa 49 58 59` compares two rectangles, four
 strips and a change of mask between updates. The inputs and initial
 weights are the same as in the full ramp. Use `jepa 52 53` for the
-two action predictors or `jepa 55 56 57` for dense video.
+two action predictors, `jepa 55 56 57` for dense video or `jepa 54 60`
+to add local crops to LeJEPA.
 
 The [image and video example](examples/jepa.mojo) uses channels-last
 images or clips. `patchify(x, patch, tube)` groups pixels in time, row,
@@ -763,7 +768,7 @@ preallocates keys and values for all action steps. The
 recomputing each prefix.
 
 [LeJEPA](https://arxiv.org/abs/2511.08544) trains a single encoder and
-projector on two augmented views. The [example](examples/lejepa.mojo)
+projector. Probe 54 starts with two augmented views. The [example](examples/lejepa.mojo)
 combines their mean squared deviation from the view average with
 sketched isotropic Gaussian regularization (SIGReg). Following the
 [reference implementation](https://github.com/galilai-group/lejepa/blob/main/MINIMAL.md),
@@ -773,6 +778,19 @@ integrates the squared error against a Gaussian window. The probe draws
 FP64 draws, keeping them fixed through finite differences. For a captured
 step, call `model.regularizer.resample(rng)` before each replay. This
 changes the projection values at the same address.
+
+Probe 60 keeps those two views, weights and draws. It adds six
+deterministic half-size crops, following the [authors' view counts](https://github.com/galilai-group/lejepa/blob/main/README.md).
+`model.project_crops(views, crops, positions)` encodes each resolution
+in a separate batch with shared weights and its own fixed positions.
+Pooling before concatenation lets the projector process all eight views
+at once. The smaller crops keep four tokens each instead of padding to 16.
+`model.loss(z, global_views=2)` uses the mean of the first two views as
+the target for all eight, with gradients through the target, as in the
+[paper's pseudocode and equation 7](https://arxiv.org/html/2511.08544v1).
+SIGReg still sees every view. The test compares features, both loss terms,
+input gradients and all parameter gradients to eight separate passes.
+
 `pixi run --locked test-lejepa` checks the value and
 gradients against scalar FP64 quadrature on the full interval. The
 [LeJEPA benchmark](benchmarks/lejepa.md) times fresh directions and
