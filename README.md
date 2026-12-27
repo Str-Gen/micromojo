@@ -11,10 +11,10 @@ pixi run --locked test-cpu          # explicit accelerator-free build
 pixi run --locked test-package      # isolated compiled consumers
 pixi run --locked ramp -- cpu
 pixi run --locked ramp -- gpu       # requires a GPU
-pixi run --locked ramp -- gpu jepa  # just the nine visual prediction probes
+pixi run --locked ramp -- gpu jepa  # just the 12 visual prediction probes
 ```
 
-The lockfile pins Mojo 1.3.0 and MAX 26.8.0. The suite includes 54 small
+The lockfile pins Mojo 1.3.0 and MAX 26.8.0. The suite includes 57 small
 [training probes](#architecture-ramp). See [measurements](benchmarks/steps.md)
 for full-step times, correctness checks and bottlenecks on Ryzen, Intel,
 Apple silicon and NVIDIA. The [persistent engineering prompt](docs/astra.md)
@@ -522,9 +522,12 @@ needs a dataset or Python framework.
 | 52 | Action-conditioned next frame | Frozen features per frame, state and action tokens, attention causal across time steps |
 | 53 | Action-conditioned rollout | Start from one frame and backpropagate through three predictions |
 | 54 | LeJEPA | Align two views with shared weights and regularize their projected distribution |
+| 55 | V-JEPA 2.1, dense prediction | Predict every tubelet and downweight visible rows far from a hidden patch |
+| 56 | Deeper video encoder | Stack four blocks, supervise the final features |
+| 57 | Multi-level prediction | Keep that encoder and supervise three intermediate levels as well |
 
-The 54 probes ran on a GPULab CPU and an H200 NVL with 108 optimizer steps
-and 427 directional derivative checks per device. The earlier 45 probes
+The 57 probes ran on a GPULab CPU and an H200 NVL with 114 optimizer steps
+and 514 directional derivative checks per device. The earlier 45 probes
 ran on each of five targets with 90 optimizer steps and
 307 directional derivative checks per target. The worst accepted absolute
 directional error was `1.11e-3` rounded up. See the [scorecard](benchmarks/steps.md)
@@ -590,8 +593,22 @@ integrates the squared error against a Gaussian window. The probe draws
 finite differences. `pixi run --locked test-lejepa` checks the value and
 gradients against scalar FP64 quadrature on the full interval.
 
-These are synthetic one-block models with fixed masks, designed to test
-training mechanics. They do not measure representation quality or planning.
+The [dense video example](examples/dense_jepa.mojo) follows the
+[V-JEPA 2.1 dense loss](https://arxiv.org/html/2603.14482v1#S2.SS3).
+It adds the mean masked L1 error to 0.2 times the mean visible L1
+error. Each visible patch contributes its error divided by the square
+root of its Euclidean distance to the nearest masked patch in time, row
+and column coordinates. The [reference code](https://github.com/facebookresearch/vjepa2/blob/main/app/vjepa_2_1/models/utils/masks_dist.py)
+computes pairwise distances. Here a [separable distance transform](https://cs.brown.edu/people/pfelzens/papers/dt-final.pdf)
+computes the same weights in linear time and space when building the mask.
+With `multi=True`, the predictor receives and predicts the concatenated
+normalized features of all four blocks. `pixi run --locked test-dense-jepa`
+checks distances against all pairs, both loss terms and their gradients,
+feature order, hidden-pixel isolation and the teacher update.
+
+These are synthetic models with one to four encoder blocks, fixed masks
+and small feature widths. They test training mechanics. They do not
+measure representation quality or planning.
 
 ### What a pass establishes
 

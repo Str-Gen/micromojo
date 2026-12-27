@@ -4,6 +4,7 @@ from std.testing import assert_equal, assert_true
 from micromojo import Device, Linear, RNG, update_ema
 from micromojo.nn import l1_loss, mse_loss, smooth_l1_loss
 from jepa import BlockMask, MaskedPrediction, PatchEncoder, PatchGrid, patchify
+from dense_jepa import DenseVideo
 from jepa_actions import ActionPredictor
 from lejepa import LeJEPA
 from ramp_common import BATCH, F32, I32, Model, Objective, probe, run_probe
@@ -24,6 +25,18 @@ struct PatchClassifier(Model):
         return self.encoder.parameters() + self.head.parameters()
 
 
+def _advance(online: List[F32], frozen: List[F32], step: Int) raises:
+    var decay = 0.9 if step == 0 else 0.95
+    var before = [p.values() for p in frozen]
+    update_ema(frozen, online, decay)
+    for i in range(len(frozen)):
+        var actual = frozen[i].values()
+        var source = online[i].values()
+        for j in range(len(actual)):
+            var expected = decay * Float64(before[i][j]) + (1 - decay) * Float64(source[j])
+            assert_true(abs(Float64(actual[j]) - expected) < 2e-6, "incorrect teacher update")
+
+
 def _feature_probe(
     name: String, model: MaskedPrediction, x: F32, loss: Objective[.float32].Loss,
 ) raises:
@@ -36,15 +49,7 @@ def _feature_probe(
         assert_equal(frozen[i].values(), online[i].values())
 
     def update(step: Int) raises {imm}:
-        var decay = 0.9 if step == 0 else 0.95
-        var before = [p.values() for p in frozen]
-        update_ema(frozen, online, decay)
-        for i in range(len(frozen)):
-            var actual = frozen[i].values()
-            var source = online[i].values()
-            for j in range(len(actual)):
-                var expected = decay * Float64(before[i][j]) + (1 - decay) * Float64(source[j])
-                assert_true(abs(Float64(actual[j]) - expected) < 2e-6, "incorrect teacher update")
+        _advance(online, frozen, step)
         # Objective holds the same tensor handle. All finite differences for
         # the next step must use the same detached targets.
         var next = teacher.targets(x, model.mask)
@@ -57,6 +62,27 @@ def _feature_probe(
 
 def _weighted_sum(terms: F32, weights: F32) raises -> F32:
     return (terms * weights).sum()
+
+
+def _dense_video(device: Device, patches: F32, grid: PatchGrid) raises:
+    # Vary only the depth, then the supervised levels of that same stack.
+    # Unlike masked-only prediction, the predictor must evaluate every row.
+    var hidden: List[List[Int]] = [grid.quadrant(0), grid.quadrant(3)]
+    var weights = F32([1, 0.2], [2], device)
+    for depth, multi, name in [
+        (1, False, "V-JEPA 2.1 / weighted visible and masked patches"),
+        (4, False, "V-JEPA 2.1 / deeper encoder, final targets"),
+        (4, True, "V-JEPA 2.1 / three intermediate levels + final features"),
+    ]:
+        var rng = RNG(455)
+        var model = DenseVideo(grid, hidden, 24, 12, 8, device, rng, depth=depth, multi=multi)
+        var online = model.encoder.parameters()
+        var frozen = model.teacher.parameters()
+
+        def advance(step: Int) raises {imm}:
+            _advance(online, frozen, step)
+
+        run_probe(name, model, patches, Objective(weights, _weighted_sum), advance)
 
 
 def _views(device: Device) raises:
@@ -138,3 +164,4 @@ def run_jepa(device: Device) raises:
             predictor, frames.narrow(1, 0, 1 if rollout else 3), Objective(next_frames, l1_loss[.float32]),
         )
     _views(device)
+    _dense_video(device, video, space_time)
