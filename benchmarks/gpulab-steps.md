@@ -3,7 +3,8 @@
 This comparison uses the [same five workloads](steps.md) as the historical
 scorecard. The starting revision here is `8952468`. The [JEPA runs](jepa.md)
 have their own baseline because that revision had no visual prediction
-harness. All runs used Mojo 1.3.0, MAX 26.8.0 and PyTorch 2.8.0+cu126.
+harness. All runs used Mojo 1.3.0, MAX 26.8.0 and PyTorch 2.8.0
+with CUDA 12.6 or, on Blackwell, CUDA 12.8.
 FP32 comparisons also include tinygrad at `62d89639`.
 
 Every training iteration clears gradients, runs the model and loss,
@@ -193,6 +194,63 @@ Use the [GPU commands](#reproduce-the-gpu-run) with `241d4bc` as the
 archive, affinity `43,91` on this worker and only the `--bf16` run.
 To recompute the scores, run
 `python3 benchmarks/score.py benchmarks/results/a100-steps.csv.gz --detail`.
+
+## RTX PRO 4500 Blackwell
+
+[Windows](results/blackwell-steps.csv.gz) · [Snapshot checks](results/blackwell-steps.checks.csv) ·
+[Hardware and matrix products](blackwell.md)
+
+GPULab cluster 104, driver 615.71.09, GPU 1, Xeon w5-3535X, logical
+CPUs 17 and 37. Use the H200 commands above with that affinity and
+`CUDA_VISIBLE_DEVICES=1`. The two Mojo columns use replay. The
+control is `8952468`. The updated build used `968dab6` plus the
+SM120 attention schedule of `757a7a9`. We used the same reference
+modes, warmup and 64 calls per window as on H200. Tinygrad used
+its CUDA backend and Clang 15.0.7 for the host.
+
+| Precision, model and batch | Infer one | Infer batch | Train batch | Train p95 |
+|---|---:|---:|---:|---:|
+| FP32 residual 1,024 | 6.2 / 6.2 / 6.5 | 92.2 / 87.9 / 92.1 | 187.3 / 185.7 / 184.3 | 196.4 |
+| FP32 MLP 1,024 | 6.9 / 6.2 / 6.2 | 41.3 / 41.0 / 34.8 | 114.8 / 112.2 / 97.6 | 112.9 |
+| FP32 ragged MLP 127 | 8.3 / 6.2 / 7.3 | 16.4 / 18.5 / 16.5 | 47.2 / 51.0 / 49.3 | 51.2 |
+| FP32 CNN 16 | 10.3 / 10.3 / 8.3 | 10.3 / 10.3 / 10.3 | 30.8 / 32.8 / 35.9 | 32.8 |
+| FP32 decoder 4 | 24.6 / 24.6 / 39.0 | 31.6 / 29.4 / 45.1 | 91.9 / 86.9 / 116.9 | 87.2 |
+| Mixed residual 1,024 | 8.3 / 6.2 / 10.4 | 32.0 / 24.6 / 24.8 | 78.3 / 65.2 / 55.4 | 65.5 |
+| Mixed MLP 1,024 | 8.3 / 6.2 / 9.9 | 18.5 / 16.4 / 24.6 | 55.4 / 51.3 / 74.0 | 52.6 |
+| Mixed ragged MLP 127 | 8.3 / 6.2 / 14.4 | 10.3 / 10.3 / 16.4 | 33.5 / 33.1 / 45.9 | 33.8 |
+| Mixed CNN 16 | 10.3 / 9.9 / 10.3 | 12.3 / 12.3 / 10.3 | 34.9 / 36.2 / 33.8 | 36.8 |
+| Mixed decoder 4 | 20.5 / 20.5 / 28.8 | 28.7 / 28.7 / 29.0 | 81.7 / 80.1 / 82.0 | 80.4 |
+
+| Execution | Train vs original | Train vs ref | Wins | Infer vs original | Infer vs ref | Wins | Infer p95 goal |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| FP32 replay | 0.989× | 1.042× | 2/5 | 1.041× | 1.069× | 7/10 | 4/10 |
+| FP32 eager | 0.984× | 0.940× | 2/5 | 1.026× | 1.007× | 5/10 | 3/10 |
+| Mixed replay | 1.052× | 1.102× | 3/5 | 1.137× | 1.340× | 9/10 | 6/10 |
+| Mixed eager | — | 0.943× | 2/5 | — | 1.247× | 7/10 | 5/10 |
+
+The FP32 ragged MLP and CNN training regressions exceeded 5%.
+Replay relative median absolute deviations were below 0.84% in
+FP32 and 1.64% in mixed precision. Warming the FP32 decoder training
+step took a median 1.19 ms in eager Mojo, 1.24 ms on replay, 19.88 ms
+in eager PyTorch with fused AdamW and 342.79 ms with Inductor,
+graph capture and fused AdamW.
+
+All 288,857,376 FP32 comparisons passed with maximum absolute error
+below `1.50e-6`. Both precisions matched their eager Mojo snapshots
+bit for bit. Against fused PyTorch the mixed residual had the same
+149 second-step predictions outside the FP32 band as on H200. Seven
+weights and then 198 gradient seeds rounded differently. The FP64
+reconstruction using each run's own inputs matched predictions within
+`1.27e-6` and weights within `1.89e-9`. After the first update, taking
+the FP64 AdamW result through FP32 to BF16 matched all 1,048,576
+rounded Mojo weights and differed at seven PyTorch weights.
+
+The same three compiled PyTorch variants as on H200 failed the strict
+check at one residual weight. We kept them in the reference scores.
+Removing them from that case alone would move the mixed training
+reference from 55.4 to 153.5 µs and the replay ratio from 1.102× to
+1.351×. The complete file retains all 234,696,618 mixed comparisons,
+including the other PyTorch differences.
 
 ## Xeon Platinum 8168
 
