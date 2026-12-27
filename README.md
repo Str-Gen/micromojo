@@ -313,6 +313,13 @@ KV heads and one KV head per query all use the same code. Causal queries
 align to the last `T` positions of the prefix. A positive window counts
 the current token. The default window of zero includes the entire prefix.
 
+For several tokens per time step, set `causal=True, causal_block_size=K`.
+Query `i` sees key `j` exactly when `j // K <= (S - T + i) // K`. This lets
+all patches, actions and state tokens in one frame interact while hiding
+future frames. Suffixes can start midway through a frame, and the final
+frame can be partial. Blocks larger than one exclude sliding windows.
+Both passes compute row bounds directly, with no dense mask.
+
 For equal head widths up to 128 and no explicit mask, the kernel maintains
 a running maximum, normalizer and weighted output in small tiles. It saves
 three FP32 scalars per query head for backward, including a slot for

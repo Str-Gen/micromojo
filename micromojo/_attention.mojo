@@ -48,7 +48,24 @@ def _dots[width: Int, team: Int, w: Int, depth: Int](
     return result
 
 
-def online[width: Int, pack: Int = 1](q: F, k: F, v: F, causal: Bool, window: Int, heads: Int) raises -> F:
+@inline(.always)
+def _causal_range[by_key: Bool](pos: Int, outer: Int, inner: Int, window: Int, group: Int) -> Tuple[Int, Int]:
+    # Q occupies the suffix of K. Every query in a time block can see
+    # every key in that block, including a partial last block.
+    var edge = pos + inner - outer
+    comptime if by_key:
+        var first = edge - pos % group if group > 1 else edge
+        return max(0, first), edge + min(window, inner - edge) if window else inner
+    else:
+        var stop = edge + 1
+        if group > 1:
+            stop += min(inner - stop, group - 1 - edge % group)
+        return max(0, stop - window) if window else 0, stop
+
+
+def online[width: Int, pack: Int = 1](
+    q: F, k: F, v: F, causal: Bool, window: Int, heads: Int, causal_block_size: Int,
+) raises -> F:
     """Pack adjacent rows only for full, unmasked tiles. Each then reuses the loaded key and value."""
     var t, s = q.node[].shape[1], k.node[].shape[1]
     comptime capacity = width if width else 128
@@ -71,8 +88,9 @@ def online[width: Int, pack: Int = 1](q: F, k: F, v: F, causal: Bool, window: In
         comptime tile = 8 if pack > 1 else (16 if lanes == 1 and width else 4)
         var col = rank * w
         var pos, base, first = _pair[pack, lanes](row, rows // pack, t, heads, s, kv_heads, causal and not window)
-        var hi = pos + s - t + 1 if pack == 1 and causal else s
-        var lo = max(0, hi - window) if pack == 1 and window else 0
+        var lo, hi = 0, s
+        if pack == 1 and causal:
+            lo, hi = _causal_range[False](pos, t, s, window, causal_block_size)
         comptime Frag = StaticTuple[SIMD[.float32, w], pack]
         var query, acc = Frag(fill=0), Frag(fill=0)
         var m, denom = SIMD[.float32, pack](0), SIMD[.float32, pack](0)
@@ -121,7 +139,10 @@ def online[width: Int, pack: Int = 1](q: F, k: F, v: F, causal: Bool, window: In
     q.node[].device.rows[block_threshold=8192](rows // pack, d * (min(window, s) if window else s), forward)
     if not tracked:
         return y^
-    return q._result(y^, CUSTOM, [q.copy(), k.copy(), v.copy(), stats^], [Int(causal), window, heads], vjp=_backward[width, min(2, pack)])
+    return q._result(
+        y^, CUSTOM, [q.copy(), k.copy(), v.copy(), stats^],
+        [Int(causal), window, heads, causal_block_size], vjp=_backward[width, min(2, pack)],
+    )
 
 
 def _backward[width: Int, pack: Int](y: F, dy: F, inputs: List[F]) raises -> List[Optional[F]]:
@@ -131,6 +152,7 @@ def _backward[width: Int, pack: Int](y: F, dy: F, inputs: List[F]) raises -> Lis
     ref k = inputs[1]
     ref v = inputs[2]
     var heads = y.node[].args[2]
+    var causal_block_size = y.node[].args[3]
     var t, s = q.node[].shape[1], k.node[].shape[1]
     comptime capacity = width if width else 128
     var d = width if width else q.node[].shape[2] // heads
@@ -164,13 +186,9 @@ def _backward[width: Int, pack: Int](y: F, dy: F, inputs: List[F]) raises -> Lis
             var pos, base, first = _pair[pack, lanes, by_key](
                 row, count, outer, sources, inner, targets, causal and not window,
             )
-            var edge = pos + inner - outer
             var lo, hi = 0, inner
             if pack == 1 and causal:
-                comptime if by_key:
-                    lo, hi = max(0, edge), min(inner, edge + window) if window else inner
-                else:
-                    lo, hi = max(0, edge + 1 - window) if window else 0, edge + 1
+                lo, hi = _causal_range[by_key](pos, outer, inner, window, causal_block_size)
 
             comptime V = SIMD[.float32, w]
             comptime Tile = StaticTuple[V, pack]

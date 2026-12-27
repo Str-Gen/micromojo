@@ -226,7 +226,7 @@ comptime softmax = _probabilities[PROBS, ...]
 
 def scaled_dot_product_attention(
     q: F32, k: F32, v: F32, *, mask: Optional[F32] = None,
-    causal: Bool = False, window: Int = 0, heads: Int = 1,
+    causal: Bool = False, window: Int = 0, heads: Int = 1, causal_block_size: Int = 1,
 ) raises -> F32:
     """Attend from Q[B,T,D] to K[B,S,D] and V[B,S,Vd], returning [B,T,Vd].
 
@@ -235,6 +235,8 @@ def scaled_dot_product_attention(
     attention also supports a different value width.
     Causal queries align to the final T keys. A positive
     window limits each query to that many keys including its current key.
+    Alternatively, set causal_block_size to the number of tokens per
+    time step. A query sees its entire step and all earlier steps.
     An explicit additive mask must broadcast to [B,T,S] and uses dense ops.
     """
     ref shape = q.node[].shape
@@ -251,16 +253,18 @@ def scaled_dot_product_attention(
         raise Error("attention needs compatible Q[B,T,D], K[B,S,D] and V[B,S,Vd]")
     if window < 0 or (window and not causal) or (causal and (mask or shape[1] > ks[1])):
         raise Error("causal attention needs T <= S and no explicit mask. Windows require causal attention")
+    if causal_block_size < 1 or (causal_block_size > 1 and (not causal or window)):
+        raise Error("causal blocks need a positive size and causal attention without a window")
     if not mask and vs[2] == ks[2] and d <= 128:
         # Full tiles at D=64 share 8 keys per 8-lane group across 4 queries.
         var t, s = shape[1], ks[1]
         if d == 64 and not causal and t % 64 == s % 128 == 0 and min(t, s) >= (512 if q.node[].device.is_gpu else 1024):
-            return online[64, 4](q, k, v, causal, window, heads)
+            return online[64, 4](q, k, v, causal, window, heads, causal_block_size)
         comptime for i in range(3):
             comptime width = 32 << i
             if d == width:
-                return online[width](q, k, v, causal, window, heads)
-        return online[0](q, k, v, causal, window, heads)
+                return online[width](q, k, v, causal, window, heads, causal_block_size)
+        return online[0](q, k, v, causal, window, heads, causal_block_size)
     if causal or heads > 1:
         raise Error("causal or grouped attention needs equal head widths up to 128 and no explicit mask")
     var scale = 1 / sqrt(Float64(shape[2]))

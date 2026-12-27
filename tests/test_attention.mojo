@@ -37,16 +37,21 @@ def single_key(device: Device) raises:
         close(v.grad(), seed)
 
 
-def compare(device: Device, t: Int, s: Int, d: Int, causal: Bool, window: Int = 0, only: Int = -1, heads: Int = 1, kv: Int = 1) raises:
+def compare(
+    device: Device, t: Int, s: Int, d: Int, causal: Bool, window: Int = 0,
+    only: Int = -1, heads: Int = 1, kv: Int = 1, group: Int = 1,
+) raises:
     var rng = RNG(27)
     var q = rng.uniform([2, t, heads * d], -2, 2, device, requires_grad=only in (-1, 0))
     var k = rng.uniform([2, s, kv * d], -2, 2, device, requires_grad=only in (-1, 1))
     var v = rng.uniform([2, s, kv * d], -1, 1, device, requires_grad=only in (-1, 2))
     var g = rng.uniform(q.shape(), -1, 1, device, requires_grad=False)
-    var actual = scaled_dot_product_attention(q, k, v, causal=causal, window=window, heads=heads)
+    var actual = scaled_dot_product_attention(q, k, v, causal=causal, window=window, heads=heads, causal_block_size=group)
     assert_equal(len(actual.node[].parents), 4)
     assert_equal(actual.node[].parents[3][].shape, [2 * t * heads, 3])
-    var output = scaled_dot_product_attention(q.detach(), k.detach(), v.detach(), causal=causal, window=window, heads=heads)
+    var output = scaled_dot_product_attention(
+        q.detach(), k.detach(), v.detach(), causal=causal, window=window, heads=heads, causal_block_size=group,
+    )
     assert_equal(len(output.node[].parents), 0)
     close(actual, output)
     # Dense oracle materializes each head independently and explicitly
@@ -62,7 +67,7 @@ def compare(device: Device, t: Int, s: Int, d: Int, causal: Bool, window: Int = 
         for i in range(t):
             for j in range(s):
                 var distance = s - t + i - j
-                var keep = distance >= 0 and (window == 0 or distance < window)
+                var keep = j // group <= (s - t + i) // group and (window == 0 or distance < window)
                 mask.append(Float32(0) if keep else Float32(-1e9))
         scores = scores + F(mask, [1, t, s], device)
     var context = log_softmax(scores).exp() @ split(v, kv)
@@ -104,7 +109,13 @@ def check(device: Device) raises:
     compare(device, 17, 47, 32, True, heads=6, kv=2)
     compare(device, 1, 41, 64, True, 5, heads=4)
     compare(device, 65, 73, 128, True, 70, heads=4, kv=2)
+    # Suffix starts mid-block, last block is partial and some KV heads are shared.
+    compare(device, 15, 15, 9, True, heads=2, kv=2, group=5)
+    compare(device, 63, 73, 32, True, heads=4, kv=2, group=7)
+    compare(device, 1, 13, 64, True, group=17)
+    compare(device, 127, 131, 64, True, group=16)
     for only in range(3):
+        compare(device, 4, 17, 7, True, only=only, heads=2, group=6)
         compare(device, 5, 11, 7, True, 2, only=only, heads=4)
         compare(device, 69, 73, 128, True, only=only)
         if device.is_gpu:
@@ -119,6 +130,12 @@ def check(device: Device) raises:
         _ = scaled_dot_product_attention(q, q, q, window=1)
     with assert_raises():
         _ = scaled_dot_product_attention(q, q, q, causal=True, window=-1)
+    with assert_raises():
+        _ = scaled_dot_product_attention(q, q, q, causal=True, causal_block_size=0)
+    with assert_raises():
+        _ = scaled_dot_product_attention(q, q, q, causal_block_size=2)
+    with assert_raises():
+        _ = scaled_dot_product_attention(q, q, q, causal=True, window=1, causal_block_size=2)
     with assert_raises():
         _ = scaled_dot_product_attention(q, q, q, causal=True, mask=q.copy())
     with assert_raises():
