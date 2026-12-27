@@ -416,3 +416,14 @@ eager executions bit for bit. Across precisions 14,048,594 of
 251,982,866 values exceeded the FP32 bound, with maximum absolute
 error below 0.009868. The largest change in either scalar training
 loss was below 0.000166.
+
+[Matched PyTorch repeat](results/blackwell-jepa-cutoff-mixed-torch.csv.gz) · [Checks](results/blackwell-jepa-cutoff-mixed-torch.checks.csv)
+
+We also repeated the [matched projection comparison](#short-attention-with-matched-projection-precision)
+with `6e0508f` for the two affected width-128 shapes. At 64 patches
+the updated training step took 163.75 µs versus 337.83 µs for PyTorch.
+At 196 patches the times were 235.69 and 422.50 µs. All four inference
+and both training medians and p95s met their timing targets. Of
+3,997,700 selected-query values, 98,203 crossed the FP32 bound against
+eager PyTorch. The two Mojo builds reproduced their own eager snapshots
+bitwise across 15,990,800 values.

@@ -499,6 +499,17 @@ with maximum absolute error below `1.67e-6`. All three builds matched
 their own eager snapshots bitwise. To repeat, pass the binaries in
 the order above with `--sides 8 10 12 14 16`.
 
+[PyTorch repeat](results/blackwell-jepa-cutoff-torch.csv.gz) · [Checks](results/blackwell-jepa-cutoff-torch.checks.csv)
+
+Of the nine shapes in the PyTorch table, the lower threshold changes
+dispatch at width 128 for 64 and 196 patches. We repeated those two
+comparisons with `6e0508f`. At 64 patches the encoder took 28.98 µs
+versus 43.92 µs for PyTorch. At 196 patches, prediction and training
+took 72.01 and 265.31 µs versus 99.68 and 506.38 µs. All six median
+and p95 comparisons met their targets. All 79,022,160 checks passed,
+with maximum absolute error below `4.06e-6`. These separate repeats
+leave the original nine-shape score intact.
+
 #### Sharing the predictor context
 
 | Target blocks | Prediction | Prediction p95 | Training | Training p95 | Windows and verification |
