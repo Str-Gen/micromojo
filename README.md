@@ -611,10 +611,10 @@ needs a dataset or Python framework.
 | 58 | I-JEPA, four strips | Split each target from probe 49 into two independent rows and share the context projections |
 | 59 | I-JEPA, changing masks | Repeat probe 58 with the same initial weights and first step, then redraw the four strips |
 
-All 59 probes passed on the GPULab host CPU and RTX PRO 4500 Blackwell.
+All 59 probes passed on the GPULab host CPU, A100 PCIe and RTX PRO 4500 Blackwell.
 Each ran 118 optimizer steps and 546 directional derivative checks.
-The first 57 probes also passed on H200 NVL and A100 PCIe with 114 steps
-and 514 checks per GPU. The earlier 45 probes ran on each of five
+The first 57 probes also passed on H200 NVL with 114 steps
+and 514 checks. The earlier 45 probes ran on each of five
 targets with 90 optimizer steps and 307 checks per target. The worst
 accepted absolute directional error was `1.11e-3` rounded up.
 See the [scorecard](benchmarks/steps.md)
@@ -817,7 +817,7 @@ The ramp uses algebraic references and finite differences.
 
 ### Scope and execution boundaries
 
-These probes use FP32, batch 2, sequence length 5, vocabulary 11, and tiny hidden
+The language probes use FP32, batch 2, sequence length 5, vocabulary 11, and tiny hidden
 widths. The autoencoders are deterministic. Diffusion uses a ten-step
 linear beta schedule, two distinct timesteps, Gaussian forward noising, and a
 learned timestep-conditioned noise predictor. It does not run reverse sampling
