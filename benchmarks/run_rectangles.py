@@ -11,6 +11,7 @@ from pathlib import Path
 
 CASES = {"partial": 360, "aligned": 297, "narrow": 203}
 MIXED = {"bf16-partial": 240, "bf16-aligned": 240, "bf16-odd": 120}
+PATCHES = {name.replace("bf16", "fp32"): count for name, count in MIXED.items()}
 HEADER = ["trial", "build", "group", "m", "n", "k", "layout", "window", "us"]
 
 
@@ -49,7 +50,7 @@ def report(path):
     first, *rest = timings
     cases = timings[first].keys()
     counts = Counter(key[0] for key in cases)
-    if counts not in (CASES, MIXED):
+    if counts not in (CASES, MIXED, PATCHES):
         raise ValueError("missing or unexpected shapes")
     summary = {}
     for build, rows in timings.items():
@@ -71,12 +72,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--binaries", type=Path, nargs="+", help="create a fresh archive with the baseline first")
-    parser.add_argument("--bf16", action="store_true", help="create a BF16 archive including the packing cost")
+    grid = parser.add_mutually_exclusive_group()
+    grid.add_argument("--bf16", action="store_true", help="measure BF16 patch projections including packing")
+    grid.add_argument("--patches", action="store_true", help="measure the same patch projections in FP32")
     args = parser.parse_args()
     if args.binaries:
         if len(args.binaries) < 2 or len({p.name for p in args.binaries}) != len(args.binaries):
             parser.error("provide at least two binaries with distinct file names")
-        sweep(args.archive, args.binaries, MIXED if args.bf16 else CASES)
-    elif args.bf16:
-        parser.error("--bf16 applies to new measurements with --binaries")
+        sweep(args.archive, args.binaries, MIXED if args.bf16 else PATCHES if args.patches else CASES)
+    elif args.bf16 or args.patches:
+        parser.error("choose a grid only for new measurements with --binaries")
     report(args.archive)

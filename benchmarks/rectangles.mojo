@@ -48,18 +48,19 @@ def main() raises:
     var reps = Int(args[1]) if len(args) > 1 else 28
     var group = String(args[2]) if len(args) > 2 else "partial"
     var mixed = group in ["bf16-partial", "bf16-aligned", "bf16-odd"]
-    if len(args) > 3 or reps < 1 or (not mixed and group not in ["partial", "aligned", "narrow"]):
-        raise Error("usage: rectangles [positive reps] [partial|aligned|narrow|bf16-partial|bf16-aligned|bf16-odd]")
+    var patches = group in ["fp32-partial", "fp32-aligned", "fp32-odd"]
+    if len(args) > 3 or reps < 1 or (not mixed and not patches and group not in ["partial", "aligned", "narrow"]):
+        raise Error("use positive reps and partial|aligned|narrow or (fp32|bf16)-(partial|aligned|odd)")
     var rows: List[Int] = [207, 253, 301, 345, 434, 492, 575, 721, 831, 1001, 1287, 1667, 1899, 2111, 2753]
     var axes: List[Tuple[Int, Int]] = [(256, 256), (320, 640), (640, 320)]
     if group == "aligned":
         rows = [256, 384, 512, 768, 896, 1024, 1152, 1536, 2048]
         axes = [(256, 512), (512, 256)]
-    if mixed:
+    if mixed or patches:
         rows = [196, 392, 588, 784, 1176, 1568, 2352, 3136]
-        if group == "bf16-aligned":
+        if group in ["bf16-aligned", "fp32-aligned"]:
             rows = [128, 256, 384, 512, 768, 1152, 2304, 3456]
-        if group == "bf16-odd":
+        if group in ["bf16-odd", "fp32-odd"]:
             rows = [171, 273, 515, 1047, 1361, 2021]
         axes = [
             (192, 192), (192, 384), (384, 384), (384, 768), (768, 384),
@@ -85,5 +86,5 @@ def main() raises:
                     continue
                 measure[False, False](d, m, n, k, reps)
                 measure[False, True](d, m, n, k, reps)
-                if m % 16 == 0:
+                if m % (4 if patches else 16) == 0:
                     measure[True, False](d, k, n, m, reps)
