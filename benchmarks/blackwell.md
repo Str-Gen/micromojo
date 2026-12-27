@@ -358,6 +358,57 @@ CUDA_VISIBLE_DEVICES=1 taskset -c 17,37 python3 -S benchmarks/short_attention.py
 python3 -S benchmarks/short_attention.py benchmarks/results/blackwell-attention-cutoff.csv.gz --sms 82
 ```
 
+### Narrow heads with longer keys
+
+[Cutoff sweep](results/blackwell-attention-boundary.csv.gz) · [Original grid](results/blackwell-attention-single.csv.gz)
+
+The 121-query regression motivated a second grid. It fixes batch one
+and samples 330 shapes between the old and new cutoffs with up to 1,024
+keys. Each build ran three trials of seven windows with 48 calls per
+window. The width-32 forward at `f2dd84f` assigns one query to each of
+16 teams if every block can run in a single wave of 82 blocks. When
+that split adds a wave, the kernel still uses two queries per team.
+The reverse kernels did not change.
+
+On GPU 0 the table compares the new build to `6e0508f`. Ratios are
+geometric means of the old latency divided by the new latency.
+
+| Shapes | Forward median | Forward p95 | Wins | With reverse median | With reverse p95 | Wins |
+|---|---:|---:|---:|---:|---:|---:|
+| Width 32, one wave | 1.166× | 1.165× | 168/168 | 1.061× | 1.060× | 168/168 |
+| Width 32, extra wave | 1.000× | 1.000× | 5/18 | 0.996× | 0.997× | 8/18 |
+| Width 64, unchanged | 0.997× | 0.997× | 62/144 | 0.996× | 0.999× | 67/144 |
+
+Across all 330 cases the gains over the earlier row kernel at
+`7de4aa6` were 1.661× forward and 1.832× with reverse. There was one
+loss. At 112 queries, 1,024 keys and six narrow heads the forward took
+23.86 µs in the row kernel, 30.75 µs with two queries per team and
+24.65 µs with one. All 1,650 mean squares passed. The larger differences
+on the unchanged width-64 path included one forward and four reverse
+medians below 95% of the throughput at `6e0508f`.
+
+GPU 1 repeated the original 448 shapes against `94ee0ef`, with 32 calls
+per window. Forward improved by 1.898× and forward with reverse by
+1.852×. All 2,240 mean squares passed. The tiled path won 310/311
+forwards and 311/311 with reverse. The 121-query, 363-key case still
+lost on this device (10.97 to 12.34 µs). GPU 0 measured 12.25 to
+10.35 µs against its row control. The other two forward and five
+reverse medians below 95% on GPU 1 used unchanged kernels.
+
+Build `benchmarks/attention.mojo` at `4ff7dfd` with the packages at
+`7de4aa6` (`boundaryhi`), `6e0508f` (`boundarylo`), `f2dd84f` (`boundary`)
+and `94ee0ef` (`shortbase`). The two boundary controls used the same
+loop as standalone entry points. Use the runner at `9433d24`.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 taskset -c 16,36 python3 -S benchmarks/short_attention.py \
+    build/boundary.csv.gz --boundary --binaries build/boundaryhi build/boundarylo build/boundary
+python3 -S benchmarks/short_attention.py benchmarks/results/blackwell-attention-boundary.csv.gz \
+    --boundary --control boundarylo
+CUDA_VISIBLE_DEVICES=1 taskset -c 17,37 python3 -S benchmarks/short_attention.py \
+    build/single.csv.gz --sms 82 --binaries build/shortbase build/boundary
+```
+
 ## Repeat checks after the image optimizations
 
 [Five workloads](results/blackwell-classic-repeat.csv.gz) · [Square products](results/blackwell-products-repeat.csv.gz)
