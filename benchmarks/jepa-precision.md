@@ -242,6 +242,40 @@ inputs, maximum error below `5.61e-6`. With each framework using
 its own preceding outputs, 1,032, 36,932 and 328,242 final encoder
 values exceeded the FP32 bound, with maximum change below 0.00243.
 
+### After vectorizing incomplete panels
+
+[Raw windows](results/blackwell-jepa-packing.csv.gz) · [Checks](results/blackwell-jepa-packing.checks.csv)
+
+The [BF16 panel changes](blackwell.md#rectangular-bf16-projections)
+preserved every bit of the 251,982,866 values produced by the earlier
+mixed build. Both precisions also matched their own eager snapshots
+bitwise. The two precisions differed beyond the FP32 band in 14,048,436
+values. The maximum absolute difference was below 0.009868 and the
+maximum loss change was below 0.000166.
+
+The largest gains came at 196 patches. The table shows medians in µs
+for FP32, the earlier mixed build and the new mixed build, in order.
+
+| Width | Encoder | Predict | Train |
+|---:|---:|---:|---:|
+| 128 | 49.39 / 42.57 / 39.07 | 76.07 / 76.08 / 68.45 | 290.33 / 277.07 / 258.37 |
+| 384 | 135.31 / 83.88 / 80.02 | 191.22 / 143.55 / 136.61 | 786.98 / 582.13 / 563.92 |
+| 768 | 361.73 / 198.84 / 189.43 | 464.81 / 307.80 / 301.88 | 2,214.26 / 1,431.49 / 1,409.62 |
+
+Across all nine shapes the updated mixed build reached 1.015× for
+training and 1.022× for inference over its mixed predecessor. It won
+9/9 and 14/18 medians. The lowest inference ratio was 0.991×. Against
+the FP32 build the geometric means were 1.366× and 1.516× respectively.
+
+Use the harness at `aa36eac` with the library at `94ee0ef` for the
+FP32 and earlier BF16 builds, then `a4144ef` for the new BF16 build.
+Use the default widths, sides and trial counts.
+
+```bash
+CUDA_VISIBLE_DEVICES=1 taskset -c 17,37 python benchmarks/jepa_precision.py build/packing.csv.gz \
+    --fp32 build/jfinal --before-bf16 build/jfbf --bf16 build/jprec --scratch /dev/shm
+```
+
 ### Matched BF16 projections in PyTorch
 
 [Raw windows](results/blackwell-jepa-mixed-torch.csv.gz) · [Per-file checks](results/blackwell-jepa-mixed-torch.checks.csv)
