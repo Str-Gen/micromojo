@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
-# From the checkout root, use `pixi run --locked bash benchmarks/baseline.sh`.
+# From the checkout root, use `bash benchmarks/baseline.sh`.
 set -euo pipefail
 baseline=f7270bc515441744cdf8419aa5a04fc7b8e7ea6a
 src=$(mktemp -d)
 trap 'rm -rf -- "$src"' EXIT
 git archive "$baseline" micromojo | tar -xf - -C "$src"
+# The original DeviceContext requires MAX 26.7. Keep its dynamic
+# libraries beside the comparison build for subsequent runs.
+env_dir="$PWD/build/${baseline:0:7}"
+mkdir -p "$env_dir"
+git archive "$baseline" pixi.toml pixi.lock | tar -xf - -C "$env_dir"
 # Expand the APIs the starting commit lacks. Keep all data, shapes,
 # equations, timing boundaries and verification output identical.
 # Both compile-time arms are type-checked by the pinned compiler.
@@ -19,5 +24,5 @@ sed -e 's/attention, swiglu/attention, silu/' \
     -e 's/matmul\[COMPUTE\](w\[2\], bias=w\[3\].copy())/matmul[COMPUTE](w[2]) + w[3]/' \
     -e 's/gelu(x.matmul\[COMPUTE\](w\[0\]), bias=w\[1\].copy())/gelu(x.matmul[COMPUTE](w[0]) + w[1])/' \
     benchmarks/steps.mojo >"$src/steps.mojo"
-mkdir -p build
-mojo build -O3 -D BASELINE=1 -I "$src" "$src/steps.mojo" -o build/steps-before
+pixi run --locked --manifest-path "$env_dir/pixi.toml" mojo build -O3 \
+    -D BASELINE=1 -I "$src" "$src/steps.mojo" -o "$PWD/build/steps-before"

@@ -61,14 +61,18 @@ tell you how close the container is to its writable-layer limit.
 pixi run --locked test
 mkdir -p build/check/mm
 pixi run --locked mojo build -O3 -I . benchmarks/steps.mojo -o build/steps
-pixi run --locked bash benchmarks/baseline.sh
+bash benchmarks/baseline.sh
 device=cpu                    # or gpu
 build/steps "$device" 2 all build/check/mm
 ```
 
 The baseline script extracts the package at `f7270bc` into a temporary
-directory. It expands the fused residual loss, bias, GELU, convolution
-layout and SwiGLU into equivalent operations and uses the original dense
+directory. It keeps that revision's locked Mojo 1.2.0 and MAX 26.7
+environment under `build/f7270bc` because `steps-before` links to its
+libraries. Include that second environment in the storage budget if
+you run this historical comparison. The script expands the fused
+residual loss, bias, GELU, convolution layout and SwiGLU into equivalent
+operations and uses the original dense
 causal mask and split heads. It compiles the same timing harness and
 leaves the checkout intact. Use a fresh output directory per device.
 
