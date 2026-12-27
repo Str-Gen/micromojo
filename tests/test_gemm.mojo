@@ -45,6 +45,7 @@ def run(device: Device) raises:
             # Sixteen-wide tiles with eight teams, including a partial ring.
             check[Bool(ta), Bool(tb)](device, 112, 48, 192, 1, 0.25)
             check[Bool(ta), Bool(tb)](device, 64, 48, 128, 2, -0.5)
+            check[Bool(ta), Bool(tb)](device, 116, 124, 1024, 2, 0.25)
             # Mask all three axes and include idle teams on the final K slice.
             check[Bool(ta), Bool(tb)](device, 31, 127, 33, 2, -0.25)
             check[Bool(ta), Bool(tb)](device, 127, 257, 511, 1, 0.5)
@@ -150,6 +151,7 @@ def run(device: Device) raises:
         assert_equal(out.values(), [Float32(i % 2172) - 98 for i in range(2 * 1020 * 2172)])
     check[False, True](device, 79, 63, 581, 2, -0.5)
     check[True, False](device, 64, 72, 1024, 1, 0.25)
+    check[True, False](device, 128, 256, 2048, 1, -0.5)
     check[False, False](device, 128, 96, 768, 1, 0)
     check[True, True](device, 64, 68, 640, 1, -0.25)
     check[False, True](device, 65, 131, 581, 12, 0.25)

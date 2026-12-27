@@ -577,13 +577,16 @@ def gpu_gemm[ta: Bool, tb: Bool](
                         return launch[True, 128, True]()
                 return launch[True, 128]()
             return launch[False, 128]()
-        # A half wave of 32² blocks can handle the reduction locally.
-        # The smaller 16² blocks need eight complete slices per iteration.
-        var limit = 1024 if 2 * tiles > sms else 256
-        if 32 <= k <= limit and k % _depth[_TILE, True] == m % (4 if ta else 1) == n % 4 == 0:
-            if 2 * tiles <= sms and k % (8 * BK) == 0:
+        # With at most half a wave of 32² blocks, use eight complete
+        # K slices per 16² block. Transposed B needs scalar copies and
+        # benefits from the wider tile sooner.
+        if 32 <= k and k % _depth[_TILE, True] == m % (4 if ta else 1) == n % 4 == 0:
+            var small = 2 * tiles <= sms
+            var limit = (256 if 4 * tiles > sms else 1024) if tb else 2048
+            if small and k <= limit and k % (8 * BK) == 0:
                 return launch[True, 16]()
-            return launch[True, _TILE]()
+            if k <= (256 if small else 1024):
+                return launch[True, _TILE]()
         # A partial wave of ragged products can expose four times as
         # many blocks without a separate split-K reduction.
         if tiles <= sms and 32 <= k <= 512:
