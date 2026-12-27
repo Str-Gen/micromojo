@@ -19,7 +19,7 @@ from max.gpu.primitives import warp
 from max.gpu.host import DeviceAttribute, DeviceBuffer, DeviceContext
 from layout import Coord, TileTensor, row_major
 from .device import Device, _load, _merge, _store, ptr
-from ._mma import _BLOCK, _PACK, _pack_pair
+from ._mma import _BLOCK, _PACK, _pack_pair, _row_kernel
 from linalg.bmm import batched_matmul
 from linalg.gemv import gevm_kernel
 from linalg.matmul import matmul
@@ -84,28 +84,6 @@ def _store4[vec: Bool](c: _Write, index: Int, col: Int, remaining: Int, var valu
         dst.unsafe_store[alignment=16](value)
     else:
         _store[4](dst, 0, remaining, 0, value)
-
-
-def _row_kernel[team: Int](
-    a: _Read, b: _Read, c: _Write, m: Int64, n: Int64, k: Int64, alpha: Float32, beta: Float32, prior: _Write,
-):
-    """Use adjacent columns of B when a warp per dot would stride through rows."""
-    comptime groups = 512 // team
-    var rows, cols, depth = Int(m), Int(n), Int(k)
-    var group, lane = divmod(thread_idx.x, team)
-    var row = block_idx.z * rows + block_idx.y
-    var col = block_idx.x * team + lane
-    var acc = Float32(0)
-    if col < cols:
-        for t in range(group, depth, groups):
-            acc += a[unsafe_offset=row * depth + t] * b[unsafe_offset=(block_idx.z * depth + t) * cols + col]
-    var total = _merge[groups, team, 1](acc)
-    if not group and col < cols:
-        var index = row * cols + col
-        var add = beta * prior[unsafe_offset=index] if beta != 0 else Float32(0)
-        if beta == 0 and prior != c:
-            add = prior[unsafe_offset=col]
-        c[unsafe_offset=index] = alpha * total + add
 
 
 def _outer_kernel(

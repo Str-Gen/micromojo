@@ -211,8 +211,11 @@ def check(device: Device) raises:
     residual_block[.float32](device)
     residual_block[.bfloat16](device)
     broadcast[.bfloat16](device)
-    # Short aligned products leave some warps idle in the final K iteration.
+    # Adjacent columns, a partially occupied team and two distinct rows.
     products(device, 1, 13, 65)
+    products(device, 1, 513, 255)
+    products(device, 2, 97, 257)
+    # Short aligned products leave some warps idle in the final K iteration.
     products(device, 16, 32, 16)
     products(device, 32, 144, 48)
     products(device, 64, 48, 128)

@@ -1,6 +1,6 @@
-"""Shared GPU operand packing and BF16 Tensor Core products with FP32 accumulation."""
+"""GPU operand packing, row products and BF16 Tensor Core products with FP32 accumulation."""
 
-from .device import Device, _load, _merge, _store
+from .device import Device, Ptr, _load, _merge, _store, ptr
 from max.gpu.compute.mma import mma
 from std.memory import ArcPointer
 from std.math import align_up, ceildiv
@@ -141,6 +141,34 @@ def _mma[bm: Int, bk: Int, stages: Int](
                     _store[2](out, 0, n - s, 0, pair)
 
 
+def _row_kernel[team: Int, mixed: Bool = False, threads: Int = 512](
+    a: _Input, b: _Input, c: Ptr[.float32], m: Int64, n: Int64, k: Int64,
+    alpha: Float32, beta: Float32, prior: Ptr[.float32],
+):
+    """Use adjacent columns of B when a warp per dot would stride through rows."""
+    comptime groups = threads // team
+    var rows, cols, depth = Int(m), Int(n), Int(k)
+    var group, lane = divmod(thread_idx.x, team)
+    var row = block_idx.z * rows + block_idx.y
+    var col = block_idx.x * team + lane
+    var acc = Float32(0)
+    if col < cols:
+        for t in range(group, depth, groups):
+            var x = a[unsafe_offset=row * depth + t]
+            var y = b[unsafe_offset=(block_idx.z * depth + t) * cols + col]
+            comptime if mixed:
+                x = x.cast[_BF]().cast[DType.float32]()
+                y = y.cast[_BF]().cast[DType.float32]()
+            acc += x * y
+    var total = _merge[groups, team, 1](acc)
+    if not group and col < cols:
+        var index = row * cols + col
+        var add = beta * prior[unsafe_offset=index] if beta != 0 else Float32(0)
+        if beta == 0 and prior != c:
+            add = prior[unsafe_offset=col]
+        c[unsafe_offset=index] = alpha * total + add
+
+
 def _direct[ta: Bool, tb: Bool](
     a: _Input, b: _Input, bias: _Input, c: MutPointer[Float32, MutUntrackedOrigin],
     rows: Int64, cols: Int64, depth: Int64, use_bias: Int32,
@@ -259,6 +287,25 @@ def bf16_gemm[ta: Bool, tb: Bool](
         rows // _PACK > ctx.device().get_attribute(DeviceAttribute.MAX_GRID_DIM_Y)
     ):
         return False
+    comptime if not tb:
+        # A single left row is contiguous in either orientation. Round
+        # operands as they arrive, without packing a mostly empty tile.
+        if m == 1 or (not ta and m == 2 and k <= 512):
+            def rows_kernel[team: Int, threads: Int = 512]() raises {imm}:
+                ctx.enqueue_function[_row_kernel[team, True, threads]](
+                    a, b, c, Int64(m), Int64(n), Int64(k), Float32(1), Float32(0),
+                    ptr(bias.value()) if bias else ptr(c),
+                    grid_dim=(ceildiv(n, team), m, batches), block_dim=threads,
+                )
+
+            comptime sms = DeviceContext[].default_device_info.sm_count
+            if m * n * batches <= 3 * sms or k > 2048:
+                rows_kernel[4]()
+            elif m * n * batches <= 8 * sms:
+                rows_kernel[8]()
+            else:
+                rows_kernel[16, 1024]()
+            return True
     # Up to two waves of 16x16 blocks. Avoid the packing launch for short products.
     var small = m * n * batches <= 2 * 16 * 16 * DeviceContext[].default_device_info.sm_count
     if small and k <= 256 and m % 16 == n % 16 == k % 16 == 0:
