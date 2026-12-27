@@ -210,7 +210,9 @@ For a momentum encoder, initialize each target weight with
 `p.cast[.float32]()` to make an independent, frozen copy. After `opt.step()`,
 call `update_ema(target, source, decay=0.99)` from `micromojo` on the two
 parameter lists. This keeps 99% of each target and mixes in 1% of the
-updated source in one pass per tensor. `detach()` alone shares storage
+updated source in one pass per tensor. On a shared GPU stream, EMA and
+AdamW each group up to eight adjacent tensors into one launch, without
+packing their storage. `detach()` alone shares storage
 and is rejected. Complete backward before mutating any saved weights.
 
 ## 1-cycle training

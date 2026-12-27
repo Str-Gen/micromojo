@@ -249,7 +249,15 @@ def test_groups(device: Device) raises:
             assert_equal(len(actual), counts[i])
             for value in actual:
                 close(Float64(value), pair[1], 2e-6)
-    print("PASS grouped AdamW", device.name())
+    # Cross the same group boundaries in the independent teacher weights.
+    var teacher = [F32.full([n], 1, device) for n in counts]
+    update_ema(teacher, params, 0.75)
+    for i in range(len(teacher)):
+        var src = params[i].values()
+        var dst = teacher[i].values()
+        for j in range(len(dst)):
+            close(Float64(dst[j]), 0.75 + 0.25 * Float64(src[j]), 1e-7)
+    print("PASS grouped AdamW and EMA", device.name())
 
 
 def test_clipping(device: Device) raises:
@@ -335,6 +343,16 @@ def test_ema(device: Device) raises:
     if device.is_gpu:
         with assert_raises():
             update_ema([avg.copy()], [F32.full([17], 1, Device())], 0.9)
+        # A list can span streams as long as each individual pair matches.
+        var cpu = Device()
+        var local = F32.full([4], 0, cpu)
+        update_ema(
+            [avg.copy(), local.copy(), other.copy()],
+            [y.copy(), F32.full([4], 8, cpu), x.copy()], 0.5,
+        )
+        assert_equal(local.values(), List[Float32](length=4, fill=4))
+        assert_equal(avg.values(), List[Float32](length=17, fill=-0.5))
+        assert_equal(other.values(), List[Float32](length=17, fill=-0.5))
     print("PASS EMA", device.name())
 
 
