@@ -194,6 +194,11 @@ def check(device: Device) raises:
     compare(device, 49, 147, 32, False, heads=16, kv=16)
     compare(device, 64, 192, 32, False, heads=6, kv=6)
     compare(device, 98, 98, 64, False, heads=4, kv=4)
+    # On a 128-SM Ada GPU, straddle the full and selected-query
+    # thresholds and use a partial tile on each side.
+    for t in range(31, 33):
+        compare(device, t, 65, 64, False, heads=8, kv=8)
+        compare(device, t, 47, 32, False, heads=16, kv=16)
     compare(device, 98, 196, 64, False, heads=4, kv=4)
     # Straddle the 10 and 6 rows per SM cutoffs on a 108-SM A100.
     for t in range(89, 91):

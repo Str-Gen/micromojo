@@ -33,6 +33,12 @@ def gpu_target_available() -> Bool:
     return try_default_accelerator_succeeds()
 
 
+def _ada() -> Bool:
+    comptime if gpu_target_available():
+        return DeviceContext[].default_device_info.version == "sm_89"
+    return False
+
+
 def _large_ampere() -> Bool:
     """Ampere targets with at least 128 KiB of shared memory per SM."""
     comptime if gpu_target_available():

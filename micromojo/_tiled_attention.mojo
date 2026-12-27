@@ -10,7 +10,7 @@ from max.gpu.primitives import warp
 from max.gpu.sync import syncwarp
 from max.gpu.host import DeviceAttribute
 from max.gpu.host.info import default_accelerator
-from .device import _large_ampere, gpu_target_available
+from .device import _ada, _large_ampere, gpu_target_available
 from .tensor import Tensor
 
 comptime F = Tensor[.float32]
@@ -269,12 +269,12 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
         if not q.node[].device.is_gpu or 0 < window < d:
             return False
         comptime sm120 = default_accelerator()._is_sm_120x()
-        comptime large_ampere = _large_ampere()
+        comptime ampere_or_ada = _large_ampere() or _ada()
         var kv = k.node[].shape[2] // d
         # A short noncausal grid can still fill the device across images
         # and heads. Require enough rows to reuse a shared panel.
         var short = min(t, s) < 128
-        if short and not ((sm120 or large_ampere) and not causal and heads == kv and 24 <= t <= s and s >= 32):
+        if short and not ((sm120 or ampere_or_ada) and not causal and heads == kv and 24 <= t <= s and s >= 32):
             return False
         var gpu = q.device().gpu_context().device()
         # Bound local tiles, both streamed pairs and the score
@@ -287,10 +287,15 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
         var rows = q.numel() // d
         var min_rows = 8 if d == 64 else 16
         if short:
-            comptime if large_ampere:
+            comptime if ampere_or_ada:
                 # With fewer than 64 keys, width-64 rows cannot
                 # amortize the shared panel on a sparse grid.
-                min_rows = 10 if d == 32 else 6 if s >= 64 else 8
+                comptime if d == 32:
+                    min_rows = 8 if _ada() else 10
+                else:
+                    min_rows = 6 if s >= 64 else 8
+                    if _ada() and s >= max(64, 2 * t):
+                        min_rows = 4
             else:
                 min_rows //= 2
         comptime if default_accelerator()._is_sm_9x():
@@ -318,7 +323,7 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
                 shared_mem_bytes=16 * depth * (d + 4) + 4 * exchange,
             )
 
-        comptime if (sm120 or large_ampere) and d == 32 and not backward:
+        comptime if (sm120 or ampere_or_ada) and d == 32 and not backward:
             # One query per team exposes more independent blocks. Keep
             # two queries per team if the smaller tiles add a wave.
             if short and tiles(16) <= sms:
@@ -365,7 +370,7 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
                     if ceildiv(tiles(24), 3 * sms) < waves:
                         launch[3]()
                         return True
-        comptime if large_ampere or sm120:
+        comptime if ampere_or_ada or sm120:
             def waves(size: Int) {imm} -> Int:
                 return ceildiv(tiles(size), sms)
 
@@ -375,12 +380,12 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
                 comptime if d == 64:
                     if tiles(16) > sms:
                         if tiles(24) <= sms:
-                            launch[3, depth=32 if backward and (by_key or large_ampere) else 64]()
+                            launch[3, depth=32 if backward and (by_key or ampere_or_ada) else 64]()
                             return True
                         if sm120 and tiles(32) <= sms:
                             launch[4]()
                             return True
-                        comptime if backward and large_ampere:
+                        comptime if backward and ampere_or_ada:
                             var count = waves(32)
                             if waves(24) == count:
                                 launch[3, depth=32]()
@@ -410,7 +415,7 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
                                     if 7 * waves(56) < 2 * best:
                                         launch[7]()
                                         return True
-                                comptime if large_ampere:
+                                comptime if ampere_or_ada:
                                     if 3 * waves(48) < best:
                                         launch[3, teams=16]()
                                         return True
