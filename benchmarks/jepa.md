@@ -358,6 +358,42 @@ below `4.92e-6`. The two builds matched their own eager snapshots
 bit for bit across 980,748,336 values. The updated selected and full
 query variants agreed to within `3.34e-6` across 245,187,084 values.
 
+#### Partial row panels
+
+[Raw windows](results/blackwell-jepa-rows.csv.gz) · [Per-file checks](results/blackwell-jepa-rows.checks.csv)
+
+The [FP32 panel changes](blackwell.md#partial-rows-and-short-grids)
+addressed the 196-patch case. At batch four the full encoder uses 784
+rows. The visible branch uses 392 and each of the two target blocks
+uses 196. None fills an integral number of 32-row tiles.
+
+On GPU 1, each cell below gives the median µs for the baseline
+(`939a527`), masked copies (`be73201`) and the additional 64×128 panel
+(`35b53aa`). Each replay measurement covers three trials of seven
+windows with 16 calls per window.
+
+| Width | Encoder | Predict | Train |
+|---:|---:|---:|---:|
+| 128 | 49.39 / 49.39 / 49.39 | 76.08 / 76.08 / 76.07 | 290.48 / 290.61 / 290.15 |
+| 384 | 178.81 / 135.51 / 135.50 | 198.42 / 191.96 / 191.93 | 820.50 / 790.99 / 790.88 |
+| 768 | 525.21 / 420.50 / 363.13 | 558.95 / 464.02 / 466.03 | 2,466.27 / 2,231.19 / 2,225.27 |
+
+Across all 11 shapes, both candidates passed 261,478,422 comparisons
+each against the original, with maximum absolute error below `2.60e-6`.
+All three matched their own eager snapshots bitwise. At width 768 and
+196 patches the final encoder reached 1.45× the original throughput
+and training reached 1.11×. The smaller panel mainly helped the
+encoder. Prediction was slightly faster with masked copies alone.
+
+To repeat, build `jepa_steps.mojo` at each revision with
+`-O3 -I . -I examples`, in the order above. Run
+
+```bash
+CUDA_VISIBLE_DEVICES=1 taskset -c 17,37 python benchmarks/compare_jepa.py \
+    build/rows.csv.gz --scratch /dev/shm --binaries build/jepa-steps build/jmask build/jhalf
+python3 benchmarks/run_jepa.py benchmarks/results/blackwell-jepa-rows.csv.gz --report
+```
+
 ### Xeon Platinum 8168
 
 [Raw windows](results/xeon-jepa.csv.gz) · [Snapshot checks](results/xeon-jepa.checks.csv)
