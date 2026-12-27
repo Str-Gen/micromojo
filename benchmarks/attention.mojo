@@ -1,10 +1,12 @@
-"""Exact attention and its VJP, one 64-wide head. No global mask or host work."""
+"""Exact attention and its VJP. Optional GPU replay for multi-head workloads."""
 
 from std.math import isfinite
+from std.memory import ArcPointer
 from std.sys import argv
 from std.time import perf_counter_ns
 from micromojo import Device, RNG, Tensor
 from micromojo.nn import scaled_dot_product_attention, softmax
+from steps import windows
 
 comptime F = Tensor[.float32]
 
@@ -44,9 +46,59 @@ def run(d: Device, length: Int, method: String, train: Bool, once: Bool, *, repo
         _ = y^
 
 
+def replay(d: Device, length: Int, width: Int, group: Int, window: Int, train: Bool, reps: Int) raises:
+    """Two heads per image, one stream. Each replay writes fresh gradients."""
+    var rng = RNG(855)
+    var shape: List[Int] = [4, length, 2 * width]
+    var q = rng.uniform(shape.copy(), -1, 1, d, requires_grad=train)
+    var k = rng.uniform(shape.copy(), -1, 1, d, requires_grad=train)
+    var v = rng.uniform(shape.copy(), -1, 1, d, requires_grad=train)
+    var g = rng.uniform(shape.copy(), -1, 1, d, requires_grad=False) if train else q.copy()
+    var result = ArcPointer(List[F]())
+
+    def step() raises {imm}:
+        var y = scaled_dot_product_attention(
+            q, k, v, heads=2, causal=group > 0, window=window, causal_block_size=max(1, group),
+        )
+        if train:
+            y.backward(g)
+        result[].append(y.detach())
+
+    d.synchronize()
+    var start = perf_counter_ns()
+    var graph = d.capture(step)
+    var setup = perf_counter_ns() - start
+
+    def play() raises {imm}:
+        graph.replay()
+
+    var mode = "vjp" if train else "infer"
+    var label = String(t"{length},{width},{group},{window},{mode}")
+    windows(d, label, reps, play, setup)
+    var checks = result[].copy()
+    if train:
+        checks.extend([q.grad(), k.grad(), v.grad()])
+    for i in range(len(checks)):
+        var value = checks[i].square().mean().item()
+        if not isfinite(value):
+            raise Error("nonfinite attention output or gradient")
+        print(label, String(t"mean_square_{i}"), value, sep=",")
+
+
 def main() raises:
     var args = argv()
     var methods = ["dense", "online", "causal", "window"]
+    if len(args) > 1 and args[1] == "replay":
+        var reps = Int(args[2]) if len(args) > 2 else 16
+        if len(args) > 3 or reps <= 0:
+            raise Error("usage: attention replay [positive reps]")
+        var device = Device.gpu(cache_bytes=256 << 20)
+        for size in [128, 288, 512, 1024, 2048]:
+            for width in [32, 64]:
+                for block, window in [(0, 0), (1, 0), (66, 0), (1, 64)]:
+                    for train in [False, True]:
+                        replay(device, size, width, block, window, train, reps)
+        return
     if len(args) < 2 or (args[1] != "cpu" and args[1] != "gpu"):
         raise Error("usage: attention cpu|gpu [dense|online|causal|window] [length] [once]")
     var selected = String(args[2]) if len(args) > 2 else ""
