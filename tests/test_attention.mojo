@@ -1,6 +1,7 @@
 """Check online attention against the original dense equation, including VJPs."""
 
 from std.math import sqrt
+from max.gpu.host.info import default_accelerator
 from micromojo import gpu_target_available
 from std.testing import assert_equal, assert_raises, assert_true
 from micromojo import Device, RNG, Tensor
@@ -93,8 +94,13 @@ def compare(
     var v = rng.uniform([2, s, kv * d], -1, 1, device, requires_grad=only in (-1, 2))
     var g = rng.uniform(q.shape(), -1, 1, device, requires_grad=False)
     var actual = scaled_dot_product_attention(q, k, v, causal=causal, window=window, heads=heads, causal_block_size=group)
-    assert_equal(len(actual.node[].parents), 4)
-    assert_equal(actual.node[].parents[3][].shape, [2 * t * heads, 3])
+    var registers = False
+    comptime if gpu_target_available():
+        registers = (device.is_gpu and default_accelerator()._is_sm_120x() and heads == kv and not causal
+                     and t == s and ((t == 4 and d in (32, 64)) or (t == 8 and d == 32)))
+    assert_equal(len(actual.node[].parents), 3 if registers else 4)
+    if not registers:
+        assert_equal(actual.node[].parents[3][].shape, [2 * t * heads, 3])
     var output = scaled_dot_product_attention(
         q.detach(), k.detach(), v.detach(), causal=causal, window=window, heads=heads, causal_block_size=group,
     )
@@ -150,6 +156,11 @@ def prefix(d: Device, width: Int, t: Int, s: Int) raises:
         assert_true(not k.device().grad_enabled())
         cache.append(k.narrow(1, 0, t), v.narrow(1, 0, t))
         assert_equal(len(cache), t)
+        # Matching self-attention lengths still need the capacity stride.
+        var plain = q.narrow(2, 0, 2 * width)
+        close(cache.attend(plain, heads=2), scaled_dot_product_attention(
+            plain, k.narrow(1, 0, t), v.narrow(1, 0, t), heads=2,
+        ))
         var short = cache.attend(q, heads=4, causal=True, window=3)
         close(short, scaled_dot_product_attention(
             q, k.narrow(1, 0, t), v.narrow(1, 0, t), heads=4, causal=True, window=3,
@@ -179,6 +190,7 @@ def prefix(d: Device, width: Int, t: Int, s: Int) raises:
 
 def check(device: Device) raises:
     prefix(device, 7, 5, 23)
+    prefix(device, 64, 4, 9)
     prefix(device, 32, 257, 353)
     prefix(device, 64, 256, 384)
     single_key(device)
@@ -187,6 +199,15 @@ def check(device: Device) raises:
     compare(device, 17, 17, 32, True)
     compare(device, 63, 65, 33, True, 7)
     compare(device, 64, 64, 64, False)
+    for t, d in [(4, 32), (4, 64), (8, 32)]:
+        for only in range(-1, 3):
+            compare(device, t, t, d, False, only=only, heads=5, kv=5)
+        compare(device, t, t, d, True, heads=4, kv=4)
+        compare(device, t, t, d, False, heads=4, kv=2)
+    if device.is_gpu:
+        for d in [32, 64]:
+            for t, s in [(4, 16), (5, 5), (8, 8), (9, 9), (12, 16), (15, 15), (16, 16), (16, 17)]:
+                compare(device, t, s, d, False, heads=192, kv=192)
     # Short full and selected-query attention with enough independent
     # heads for the tiled path, including a partial first panel.
     compare(device, 24, 32, 64, False, heads=16, kv=16)

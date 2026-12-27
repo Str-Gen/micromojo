@@ -9,7 +9,7 @@ from max.gpu import WARP_SIZE
 from max.gpu.primitives import block, warp
 from .device import Ptr, _load, _merge, _store
 from .tensor import CUSTOM, Tensor
-from ._tiled_attention import _causal_range, try_tiled
+from ._tiled_attention import _causal_range, try_tiled, warp_attention, warp_heads
 
 comptime F = Tensor[.float32]
 comptime _WIDE_CPU = simd_width_of[DType.float32]() >= 16
@@ -182,6 +182,16 @@ def online[width: Int, pack: Int = 1, reverse_pack: Int = min(2, pack), host_pan
     var scale = Float32(1 / sqrt(Float64(d)))
     var tracked = q.node[].device.grad_enabled() and (q.requires_grad() or k.requires_grad() or v.requires_grad())
     var y = F.unsafe_empty(q.device(), q.shape())
+    comptime if warp_heads[width]:
+        if (q.node[].device.is_gpu and not causal and heads == kv_heads and t == s == stride
+            and (t == 4 or (width == 32 and t == 8))):
+            warp_attention[width, False](q, k, v, y, y, y, y)
+            if not tracked:
+                return y^
+            # Recompute the entire short row in backward. No stats buffer.
+            return q._result(
+                y^, CUSTOM, [q.copy(), k.copy(), v.copy()], vjp=_backward[width, reverse_pack, host_panels],
+            )
     # Save the maximum and reciprocal denominator separately for accuracy at
     # large score offsets. The third slot holds dot(dY,Y) during backward.
     var stats = F.unsafe_empty(q.device(), [rows, 3]) if tracked else y.copy()
@@ -269,11 +279,21 @@ def online[width: Int, pack: Int = 1, reverse_pack: Int = min(2, pack), host_pan
 
 
 def _backward[width: Int, pack: Int, host_panels: Bool](y: F, dy: F, inputs: List[F]) raises -> List[Optional[F]]:
-    # One writer per gradient row. Revisit scores in the opposite direction
-    # for dK and dV, avoiding atomics, partial buffers and ordering dependence.
     ref q = inputs[0]
     ref k = inputs[1]
     ref v = inputs[2]
+    ref parents = y.node[].parents
+    var need_q, need_k, need_v = parents[0][].tracked, parents[1][].tracked, parents[2][].tracked
+    var dq = F.unsafe_empty(q.device(), q.shape()) if need_q else q.copy()
+    var dk = F.unsafe_empty(k.device(), k.shape()) if need_k else k.copy()
+    var dv = F.unsafe_empty(v.device(), v.shape()) if need_v else v.copy()
+    comptime if warp_heads[width]:
+        if len(inputs) == 3:
+            warp_attention[width, True](q, k, v, dy, dq, dk, dv, need_q, need_k, need_v)
+            return [dq^, dk^, dv^]
+
+    # One writer per gradient row. Revisit scores in the opposite direction
+    # for dK and dV, avoiding atomics, partial buffers and ordering dependence.
     ref stats = inputs[3]
     var heads = y.node[].args[2]
     var causal_block_size = y.node[].args[3]
@@ -283,11 +303,6 @@ def _backward[width: Int, pack: Int, host_panels: Bool](y: F, dy: F, inputs: Lis
     var kv_heads = k.node[].shape[2] // d
     var scale = Float32(1 / sqrt(Float64(d)))
     var causal, window = Bool(y.node[].args[0]), y.node[].args[1]
-    ref parents = y.node[].parents
-    var need_q, need_k, need_v = parents[0][].tracked, parents[1][].tracked, parents[2][].tracked
-    var dq = F.unsafe_empty(q.device(), q.shape()) if need_q else q.copy()
-    var dk = F.unsafe_empty(k.device(), k.shape()) if need_k else k.copy()
-    var dv = F.unsafe_empty(v.device(), v.shape()) if need_v else v.copy()
     var pq, pk, pv = q.unsafe_ptr(), k.unsafe_ptr(), v.unsafe_ptr()
     var py, ps, g = y.unsafe_ptr(), stats.unsafe_ptr(), dy.unsafe_ptr()
     var gq, gk, gv = dq.unsafe_ptr(), dk.unsafe_ptr(), dv.unsafe_ptr()

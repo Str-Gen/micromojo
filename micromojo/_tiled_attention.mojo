@@ -252,6 +252,79 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Boo
                 dv.unsafe_offset(idx * d + lane * 4).unsafe_store[alignment=16](av[i])
 
 
+@inline(.always)
+def _peer[mask: Int, w: Int](x: SIMD[.float32, w]) -> SIMD[.float32, w]:
+    var y = x
+    comptime if mask:
+        comptime for i in range(w):
+            y[i] = warp.shuffle_xor(x[i], UInt32(mask))
+    return y
+
+
+comptime warp_heads[d: Int] = d in (32, 64) and gpu_target_available() and default_accelerator()._is_sm_120x()
+
+
+def warp_attention[d: Int, backward: Bool](
+    q: F, k: F, v: F, g: F, dst: F, dk: F, dv: F,
+    write: Bool = True, write_k: Bool = False, write_v: Bool = False,
+) raises:
+    """Keep a whole unmasked head in a warp, including its softmax and VJP."""
+    comptime scale = Float32(1 / sqrt(Float64(d)))
+    var heads = q.node[].shape[2] // d
+    var pq, pk, pv, pg = q.unsafe_ptr(), k.unsafe_ptr(), v.unsafe_ptr(), g.unsafe_ptr()
+    var out_q, out_k, out_v = dst.unsafe_ptr(), dk.unsafe_ptr(), dv.unsafe_ptr()
+
+    def launch[length: Int]() raises {imm}:
+        def apply[lanes: Int](pair: Int, lane: Int) {var}:
+            comptime if lanes == 32:
+                comptime group = lanes // length
+                comptime w = d // group
+                var batch, head = divmod(pair, heads)
+                var row, part = divmod(lane, group)
+                var idx = ((batch * length + row) * heads + head) * d + part * w
+                var a = pq.unsafe_offset(idx).unsafe_load[width=w, alignment=16]()
+                var b = pk.unsafe_offset(idx).unsafe_load[width=w, alignment=16]()
+                var c = pv.unsafe_offset(idx).unsafe_load[width=w, alignment=16]()
+                var seed = SIMD[.float32, w](0)
+                comptime if backward:
+                    seed = pg.unsafe_offset(idx).unsafe_load[width=w, alignment=16]()
+                # Slot i of row r holds the score for key r XOR i. Exchanging
+                # the same groups again transposes that slot for dK and dV.
+                var scores = SIMD[.float32, length](0)
+                var dp = SIMD[.float32, length](0)
+                comptime for i in range(length):
+                    scores[i] = warp.lane_group_sum[num_lanes=group]((a * _peer[i * group](b)).reduce_add())
+                    comptime if backward:
+                        dp[i] = warp.lane_group_sum[num_lanes=group]((seed * _peer[i * group](c)).reduce_add())
+                var p = exp((scores - scores.reduce_max()) * scale)
+                p /= p.reduce_add()
+                var y, gk, gv = SIMD[.float32, w](0), SIMD[.float32, w](0), SIMD[.float32, w](0)
+                comptime if backward:
+                    var ds = p * (dp - (dp * p).reduce_add()) * scale
+                    comptime for i in range(length):
+                        comptime mask = i * group
+                        y += ds[i] * _peer[mask](b)
+                        gk += _peer[mask, 1](ds[i]) * _peer[mask](a)
+                        gv += _peer[mask, 1](p[i]) * _peer[mask](seed)
+                    if write_k:
+                        out_k.unsafe_offset(idx).unsafe_store[alignment=16](gk)
+                    if write_v:
+                        out_v.unsafe_offset(idx).unsafe_store[alignment=16](gv)
+                else:
+                    comptime for i in range(length):
+                        y += p[i] * _peer[i * group](c)
+                if write:
+                    out_q.unsafe_offset(idx).unsafe_store[alignment=16](y)
+
+        q.device().rows(q.node[].shape[0] * heads, d * length, apply)
+
+    comptime if d == 32:
+        if q.node[].shape[1] == 8:
+            launch[8]()
+            return
+    launch[4]()
+
+
 def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
     q: F, k: F, v: F, y: F, g: F, dst: F, dv: F, stats: F, heads: Int, *,
     causal: Bool, window: Int, group: Int, write: Bool, second: Bool, prefix: Int = 0,
@@ -274,8 +347,12 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
         # A short noncausal grid can still fill the device across images
         # and heads. Require enough rows to reuse a shared panel.
         var short = min(t, s) < 128
-        if short and not ((sm120 or ampere_or_ada) and not causal and heads == kv and 24 <= t <= s and s >= 32):
-            return False
+        var small = sm120 and (4 if d == 32 else 8) <= t <= s <= 16
+        if short:
+            if causal or heads != kv:
+                return False
+            if not small and not ((sm120 or ampere_or_ada) and 24 <= t <= s and s >= 32):
+                return False
         var gpu = q.device().gpu_context().device()
         # Bound local tiles, both streamed pairs and the score
         # exchange together, including the 56-row forward tile on SM120.
@@ -322,6 +399,20 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
                 Int64(group), Int64(window), grid_dim=tiles(size), block_dim=teams * (d // 4),
                 shared_mem_bytes=16 * depth * (d + 4) + 4 * exchange,
             )
+
+        comptime if sm120:
+            # Share a single 16-key slice across the active queries. The
+            # reverse sweep can have a longer outer axis than the forward.
+            if small:
+                comptime if d == 32:
+                    if length <= 4:
+                        launch[1, teams=4, depth=16]()
+                        return True
+                if length <= 8:
+                    launch[1, depth=16]()
+                else:
+                    launch[2, depth=16]()
+                return True
 
         comptime if (sm120 or ampere_or_ada) and d == 32 and not backward:
             # One query per team exposes more independent blocks. Keep
