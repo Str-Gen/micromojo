@@ -249,3 +249,49 @@ taskset -c 12,28 python3 -S benchmarks/run_rectangles.py build/general.csv.gz \
 taskset -c 12,28 python3 -S benchmarks/run_rectangles.py build/patches.csv.gz \
   --patches --binaries build/rstock build/rada1
 ```
+
+## Decoder residuals
+
+The decoder [ramp examples](../examples/ramp_models.mojo) add the skip
+tensor in the output projections. For a routed feed-forward block the
+second add still follows the scatter. The [resident decoder](steps.mojo)
+has two dense projections that accept a skip. With `-D FUSE_RESIDUAL=1`,
+their multiplications consume the full residual tensor as an addend.
+The comparison used the package at `e6e978a` with that harness switch
+as the only change. The FP32 skip remains FP32 in both precision modes.
+
+[GPU 0 windows](results/ada-decoder-0.csv.gz) ·
+[GPU 1 windows](results/ada-decoder-1.csv.gz) ·
+[Workload](reproduce.md#what-counts-as-one-step)
+
+Each row gives replay medians in µs for separate and fused adds.
+The last column uses the same order for p95 on GPU 0. GPU 1 ran on
+logical CPUs 12 and 28. Each synchronized window used 64 calls.
+In each precision on each GPU, all 1,417,218 inference and two-step
+values agreed bit for bit, including both AdamW moments.
+
+| Projection | Batch | Mode | GPU 0 median | GPU 1 median | GPU 0 p95 |
+|---|---:|---|---:|---:|---:|
+| FP32 | 1 | Inference | 25.503 / 24.124 | 25.520 / 24.093 | 25.648 / 24.194 |
+| FP32 | 4 | Inference | 30.094 / 28.717 | 30.141 / 28.714 | 30.178 / 28.821 |
+| FP32 | 4 | Training | 88.437 / 87.468 | 88.415 / 87.406 | 88.677 / 87.648 |
+| BF16 | 1 | Inference | 21.046 / 19.139 | 21.065 / 19.125 | 21.133 / 19.252 |
+| BF16 | 4 | Inference | 29.180 / 27.303 | 29.190 / 27.287 | 29.340 / 27.448 |
+| BF16 | 4 | Training | 82.126 / 80.012 | 81.859 / 79.836 | 82.209 / 80.093 |
+
+Run the following on each GPU. Repeat with `-D BF16=1` on both build
+commands and a fresh snapshot directory. The CSV files store warmup
+and per-call times in milliseconds.
+
+```bash
+mkdir -p build/check/{skip,add}
+pixi run --locked mojo build -O3 -I . benchmarks/replay.mojo -o build/add
+pixi run --locked mojo build -O3 -I . -D FUSE_RESIDUAL=1 benchmarks/replay.mojo -o build/skip
+build/add 1 decoder build/check/add
+build/skip 1 decoder build/check/skip
+python benchmarks/verify.py build/check/skip build/check/add --case decoder --exact
+for exe in add skip skip add skip add
+do
+    "build/$exe" 64 decoder
+done
+```
