@@ -226,3 +226,77 @@ The archive prefixes each benchmark line with trial and binary name.
 ```sh
 taskset -c 16,36 build/lejepa-pair auto moments 512 1024 8
 ```
+
+## Computing both moments in one pass
+
+[32 images](results/blackwell-lejepa-32.csv.gz) ([checks](results/blackwell-lejepa-32.checks.csv)) ·
+[128 images](results/blackwell-lejepa-128.csv.gz) ([checks](results/blackwell-lejepa-128.checks.csv)) ·
+[512 images](results/blackwell-lejepa-512.csv.gz) ([checks](results/blackwell-lejepa-512.checks.csv)) ·
+[Recorded buffer requests](results/blackwell-lejepa-memory.csv)
+
+The previous two-GPU experiment exposed the cost of the single-GPU
+baseline at large batch sizes. The original implementation created an
+angle, cosine and sine for every sample, direction and frequency. At
+512 images, two views, 1,024 directions and 17 knots, each such FP32
+tensor is 68 MiB. Parallelizing the strided reductions alone helped the
+old model but added overhead at larger sizes after fusion. The final
+implementation leaves those general reductions unchanged.
+
+[Fourier means](../examples/fourier.mojo) use the existing custom VJP
+API. One worker accumulates both means at a fixed frequency for one
+channel and view. In reverse, one worker recomputes all frequencies
+for a single sample and channel. For angle `t * x` and incoming real
+and imaginary gradients `a` and `b`, its contribution is
+`t * (b * cos(t * x) - a * sin(t * x)) / batch`. Frequency gradients
+are unsupported and passing tracked frequencies raises an error.
+This still evaluates every sample at every knot. The operation retains
+the input and fixed frequencies and writes just two means per view,
+direction and knot. It never writes the full angle grid.
+
+### One RTX PRO 4500 Blackwell
+
+Same host and versions as the staged comparison, GPU 1 and logical CPUs
+17 and 37. Both versions use fresh device draws. Each step includes
+the draw, forward, loss, reverse pass and AdamW. Entries give median /
+p95 µs over 21 windows of eight steps, and the sum of tensor storage
+requests made **during capture** in MiB before / after. That sum excludes
+inputs, weights, work outside the recording and driver overhead. It is
+not peak GPU memory.
+
+| Batch | Directions | Original | Fused | Speedup | Captured MiB |
+|---:|---:|---:|---:|---:|---:|
+| 32 | 64 | 238.22 / 238.60 | 211.94 / 212.26 | 1.12× | 21.45 / 19.07 |
+| 32 | 256 | 254.93 / 255.26 | 211.44 / 212.03 | 1.21× | 28.94 / 19.42 |
+| 32 | 1,024 | 361.72 / 362.68 | 235.52 / 236.29 | 1.54× | 58.91 / 20.81 |
+| 128 | 64 | 535.47 / 536.40 | 452.78 / 453.36 | 1.18× | 90.74 / 81.19 |
+| 128 | 256 | 628.95 / 630.32 | 458.53 / 459.33 | 1.37× | 120.03 / 81.82 |
+| 128 | 1,024 | 1,026.96 / 1,047.58 | 492.13 / 493.23 | 2.09× | 238.44 / 85.59 |
+| 512 | 64 | 1,606.86 / 1,616.57 | 1,357.08 / 1,358.84 | 1.18× | 339.19 / 300.95 |
+| 512 | 256 | 2,058.03 / 2,065.95 | 1,450.73 / 1,460.18 | 1.42× | 455.67 / 302.71 |
+| 512 | 1,024 | 4,538.91 / 4,566.57 | 1,522.39 / 1,528.95 | 2.98× | 921.58 / 309.73 |
+
+Two updates per shape compared 15,658,038 values, all within the FP32
+bounds. Direction matrices were identical. The largest differences
+were `1.53e-5` in the unscaled terms, `9.54e-7` in the loss and `8.95e-8`
+in the gradients and optimizer state, rounded up. The
+[direct test](../tests/test_lejepa.mojo) also compares against scalar
+FP64 means and derivatives with irregular frequencies and independent
+upstream gradients for each component.
+
+Use the harness at `0f30990` against both examples. Only
+`examples/lejepa.mojo` needs to be overridden for the single-device
+control. Use an empty directory for the original example.
+
+```sh
+mkdir -p build/control
+git show 04d0f28:examples/lejepa.mojo > build/control/lejepa.mojo
+pixi run --locked mojo build -O3 -I . -I build/control -I examples benchmarks/lejepa_steps.mojo -o build/ljref
+pixi run --locked mojo build -O3 -I . -I examples benchmarks/lejepa_steps.mojo -o build/ljfusion
+export CUDA_VISIBLE_DEVICES=1
+for n in 32 128 512; do
+    taskset -c 17,37 python benchmarks/run_lejepa.py build/lj-$n.csv.gz \
+        --before build/ljref --binary build/ljfusion --scratch /dev/shm --batch "$n"
+    build/ljref 0 "" "$n"
+    build/ljfusion 0 "" "$n"
+done
+```
