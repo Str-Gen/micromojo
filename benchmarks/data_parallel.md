@@ -223,6 +223,38 @@ and 52,202,496 bytes per step. The largest case required two exchanges,
 updates passed with exact replica agreement and a maximum difference
 of `2.75e-6` rounded up from the unsplit computation.
 
+### Wider attention tiles on the same pair
+
+[Raw windows and checks](results/blackwell-jepa-pair-tiled.csv.gz)
+
+We repeated all 12 shapes at `757a7a9` on the same devices, with
+the same affinity, staging path and number of repetitions. The
+[new attention schedule](jepa.md#rtx-pro-4500-blackwell) reduced
+the 2,304-patch step from 4.58 to 4.05 ms on one device and from
+2.51 to 2.27 ms on two. The crossover with eight images stayed
+between 64 and 196 patches. With five images, staging and the
+uneven split still cost more than the parallel work saved.
+
+| Width | Patches | Images per GPU | One GPU, µs median / p95 | Two, staged, µs median / p95 | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 64 | 4 + 4 | 215 / 216 | 261 / 262 | 0.83× |
+| 128 | 196 | 2 + 3 | 304 / 304 | 327 / 328 | 0.93× |
+| 128 | 196 | 4 + 4 | 404 / 405 | 355 / 356 | 1.14× |
+| 128 | 576 | 4 + 4 | 689 / 692 | 503 / 505 | 1.37× |
+| 128 | 1,024 | 4 + 4 | 1,298 / 1,358 | 857 / 878 | 1.51× |
+| 128 | 2,304 | 4 + 4 | 4,046 / 4,073 | 2,266 / 2,280 | 1.79× |
+| 384 | 64 | 4 + 4 | 515 / 517 | 595 / 597 | 0.87× |
+| 384 | 196 | 4 + 4 | 1,391 / 1,443 | 1,056 / 1,069 | 1.32× |
+| 384 | 576 | 4 + 4 | 2,697 / 2,720 | 1,736 / 1,746 | 1.55× |
+| 768 | 64 | 4 + 4 | 1,343 / 1,346 | 1,852 / 1,866 | 0.73× |
+| 768 | 196 | 4 + 4 | 3,752 / 3,775 | 3,243 / 3,254 | 1.16× |
+| 768 | 576 | 4 + 4 | 6,814 / 7,005 | 4,711 / 4,803 | 1.45× |
+
+The 72 update comparisons kept both replica states bitwise equal.
+The maximum absolute difference from a full batch was below `3.09e-6`.
+The isolated gradient package consumer and the unequal local batch
+tests for both image objectives also passed.
+
 ## Earlier H200 SXM measurements
 
 The original measurements used Flywheel from mojopps at
