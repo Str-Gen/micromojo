@@ -250,6 +250,23 @@ python3 benchmarks/instructions.py build/mxfinal --match _mma__mma
 python3 benchmarks/run_rectangles.py benchmarks/results/blackwell-rectangles-bf16.csv.gz
 ```
 
+### Odd row counts with a contiguous inner axis
+
+The [next rotation](results/blackwell-rectangles-outer.csv.gz)
+uses `mxbase:8d3eac6`, `mxfinal:a4144ef` and `mxflex:61bab32` in
+that order with the same commands and a new output file. Only the
+contiguous axis of each source needs to be a multiple of four. That
+condition aligns the start of every physical row and the batch stride.
+Transposing the source changes which dimension needs the check.
+
+On the 120 odd-row shapes this improved 113 medians over `a4144ef`
+and raised throughput by 1.048× on geometric mean. Across all 600
+products the new build reached 1.041× the initial throughput, with
+467 wins and a p95 ratio of 1.038×. Every trial again matched cuBLAS
+exactly. Small launches varied across runs. The largest relative
+regression was NN at 515 × 384 with reduction length 48, at 4.44 µs
+versus 4.08 µs initially and 4.00 µs with the preceding build.
+
 ## Short image attention
 
 [Raw windows and checksums](results/blackwell-attention-short.csv.gz) · [Harness](attention.mojo) ·
