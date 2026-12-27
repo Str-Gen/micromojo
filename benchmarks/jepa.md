@@ -276,6 +276,44 @@ snapshots. Use `python benchmarks/jepa_reference.py gpu --batch 4 --side SIDE --
 to check that output, and `python -S benchmarks/run_jepa.py --report benchmarks/results/a100-jepa-panels.csv.gz`
 for medians and p95.
 
+#### Short attention and FP32 tiles on A100
+
+[Raw windows](results/a100-jepa-short.csv.gz) · [Snapshot checks](results/a100-jepa-short.checks.csv)
+
+We compared three builds on five image sizes at each width, batch
+four and two independent target blocks. The control (`jbase`) uses
+`9fe4d68`. The middle build (`jatt`) enables only the [new attention
+schedule](a100.md#short-attention). The last build (`jsel2`) also
+uses the [updated projection tiles](a100.md#partial-rows-in-fp32).
+At **196 patches**, median µs for **control / attention / both** were
+as follows.
+
+| Width | Encoder | Predict | Train |
+|---:|---:|---:|---:|
+| 128 | 76.41 / 76.56 / 76.50 | 133.31 / 132.69 / 132.56 | 520.42 / 507.36 / 506.68 |
+| 384 | 241.87 / 242.50 / 241.71 | 326.58 / 301.54 / 301.10 | 1,305.77 / 1,178.72 / 1,135.67 |
+| 768 | 694.59 / 694.84 / 687.14 | 711.55 / 653.54 / 653.25 | 3,043.55 / 2,784.37 / 2,553.08 |
+
+Across 64, 100, 144, 196 and 256 patches, attention alone reached
+1.036× the control for training and 1.024× for inference. With both
+changes, the geometric means rose to 1.053× and 1.026×. Training won
+14 of 15 medians, inference 21 of 30. The lowest ratios were 0.99997×
+and 0.9963× rounded down. The largest gains came at width 768, where
+training improved by 1.093× and inference by 1.043× on average.
+
+Each build's replay matched its own eager execution bitwise over
+408,622,110 values. Both updated builds also passed against control
+replay, with maximum absolute error below `1.38e-6`. The comparison
+includes the encoder, prediction, two losses and both updates with
+gradients, weights, moments and teacher parameters.
+
+```sh
+taskset -c 43,91 python benchmarks/compare_jepa.py build/short.csv.gz \
+    --binaries build/jbase build/jatt build/jsel2 --sides 8 10 12 14 16 \
+    --reps 16 --scratch /dev/shm
+python -S benchmarks/run_jepa.py --report benchmarks/results/a100-jepa-short.csv.gz
+```
+
 #### A100 kernel trace at 196 patches
 
 [Original trace](results/a100-graph-base.tsv.gz) · [Short attention](results/a100-graph-attention.tsv.gz) ·
