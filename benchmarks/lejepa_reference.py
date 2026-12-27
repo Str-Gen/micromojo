@@ -22,6 +22,10 @@ def measure(args, count):
     views = torch.stack((images, images.flip(2) * 0.8 + 0.1))
     patches = views.reshape(2 * b, 4, 4, 4, 4, 3).transpose(2, 3).reshape(2 * b, 16, 48)
     pos = positions(4, WIDTH, target="cuda")
+    if args.crops:
+        crops = torch.stack([images[:, r:r + 8, c:c + 8] for r in (0, 8) for c in (0, 4, 8)])
+        small = crops.reshape(6 * b, 2, 4, 2, 4, 3).transpose(2, 3).reshape(6 * b, 4, 48)
+        local_pos = positions(2, WIDTH, target="cuda")
 
     def parameter(rows, cols):
         return torch.tensor(uniform((rows, cols), 1 / np.sqrt(rows)), device="cuda", requires_grad=True)
@@ -46,8 +50,12 @@ def measure(args, count):
 
     def compute(directions):
         h = norm(block(patches @ patch + pos, enc, heads=2)).mean(1)
-        z = F.linear(F.gelu(F.linear(h, *up), approximate="tanh"), *down).reshape(2, b, WIDTH)
-        consistency = (z - z.mean(0, keepdim=True)).square().mean()
+        if args.crops:
+            local = norm(block(small @ patch + local_pos, enc, heads=2)).mean(1)
+            h = torch.cat((h, local))
+        z = F.linear(F.gelu(F.linear(h, *up), approximate="tanh"), *down).reshape(-1, b, WIDTH)
+        anchors = z[:2] if args.crops else z
+        consistency = (z - anchors.mean(0, keepdim=True)).square().mean()
         angles = (z @ directions).unsqueeze(-1) * t
         real = angles.cos().mean(1) - gaussian
         imag = angles.sin().mean(1)
@@ -138,6 +146,7 @@ if __name__ == "__main__":
     parser.add_argument("engine", choices=["eager", "graph", "compile-graph"])
     parser.add_argument("--batch", type=int, default=32)
     parser.add_argument("--reps", type=int, default=8)
+    parser.add_argument("--crops", action="store_true", help="add six local crops to the two global views")
     parser.add_argument("--check", type=Path, help="directory of Mojo snapshots containing the two direction draws")
     options = parser.parse_args()
     if min(options.reps, options.batch) <= 0:

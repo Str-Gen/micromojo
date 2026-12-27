@@ -7,24 +7,26 @@ from std.time import perf_counter_ns
 
 from micromojo import AdamW, Device, RNG
 from jepa import PatchGrid, patchify
-from lejepa import LeJEPA
+from lejepa import LeJEPA, local_crops
 from ramp_common import F32, I32
 from steps import save, windows
 
 
-def measure(d: Device, batch: Int, sketches: Int, reps: Int, output: String) raises:
+def measure(d: Device, batch: Int, sketches: Int, reps: Int, output: String, multi: Bool) raises:
     var rng = RNG(712)
     var images = rng.uniform([batch, 16, 16, 3], -1, 1, d, requires_grad=False)
     var flip = I32([Int32(15 - i) for i in range(16)], [16], d)
     var other = images.gather(flip, axis=2) * 0.8 + 0.1
     var views = F32.stack([patchify(images, 4), patchify(other, 4)])
     var model = LeJEPA(PatchGrid(1, 4, 4), 48, 128, 128, sketches, d, rng)
+    var crops = local_crops(images, 4) if multi else views.copy()
+    var positions = PatchGrid(1, 2, 2).positions(128, d) if multi else model.encoder.position.copy()
     var opt = AdamW(model.parameters(), lr=1e-4)
     var weights = F32([0.95, 0.05], [2], d)
     var result = ArcPointer(List[F32]())
 
     def compute() raises {imm}:
-        var terms = model(views)
+        var terms = model.loss(model.project_crops(views, crops, positions), 2) if multi else model(views)
         var loss = (terms * weights).sum()
         result[].extend([terms.detach(), loss.detach()])
         loss.backward()
@@ -73,8 +75,9 @@ def main() raises:
     var reps = Int(args[1]) if len(args) > 1 else 8
     var output = String(args[2]) if len(args) > 2 else ""
     var batch = Int(args[3]) if len(args) > 3 else 32
-    if reps < 0 or batch < 1 or len(args) > 4 or (not reps and output):
-        raise Error("usage: lejepa-steps [reps, 0 for storage] [snapshot directory or empty string] [batch]")
+    var multi = len(args) == 5 and args[4] == "crops"
+    if reps < 0 or batch < 1 or (len(args) > 4 and not multi) or (not reps and output):
+        raise Error("usage: lejepa-steps [reps, 0 for storage] [snapshot directory or empty string] [batch] [crops]")
     var d = Device.gpu(cache_bytes=128 << 20)
     for count in [64, 256, 1024]:
-        measure(d, batch, count, reps, output)
+        measure(d, batch, count, reps, output, multi)

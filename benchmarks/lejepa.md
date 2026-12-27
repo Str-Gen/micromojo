@@ -126,6 +126,46 @@ for order in 0 1 0; do taskset -c 44,45 build/sampling cpu "$order"; done
 for order in 0 1 0; do taskset -c 43,91 build/sampling gpu "$order"; done
 ```
 
+## Two resolutions in one update
+
+The `--crops` option in [the runner](run_lejepa.py) adds the six local
+views from [probe 60](../README.md#joint-embedding-prediction) to each
+pair of global views. In both implementations, each 16×16 image supplies
+two views on a 4×4 patch grid and six 8×8 crops on a 2×2 grid. The crops
+start at rows 0 and 8 and columns 0, 4 and 8. They stay fixed during the run.
+This tests the [multi-crop objective](https://arxiv.org/html/2511.08544v1)
+with synthetic inputs. It does not measure augmentation or decoding.
+
+The two encoder calls share all trainable tensors and process 56 tokens
+per image, with 608 query-key pairs per head. The projector operates once
+on all eight pooled outputs. The two global projections supply the mean
+that all eight predict. Local crops contribute to its gradient. Each
+view has a separate characteristic function over the batch, using the
+same fresh directions. Weighting, optimizer and two-step checks match
+the two-view comparison. The raw timing column `local_views` is six here
+and zero for the original workload.
+
+```sh
+pixi run --locked bench-lejepa -- 0 '' 32 crops
+python benchmarks/run_lejepa.py build/crops.csv.gz --batch 32 --torch --crops
+```
+
+On one RTX 4090, the eight-view model in `3f9c265` passed 19,501,128
+FP32 comparisons to PyTorch 2.8 eager and CUDA graph at batches 32
+and 128. This includes 64, 256 and 1,024 directions and two updates per
+case. The largest absolute difference was `1.785e-5` rounded up.
+
+At batch 512 both PyTorch runs failed the first update with 256
+directions. One of 812,547 values exceeded the same FP32 bound. The
+gradient of element 26,833 of the encoder feed-forward output matrix
+was `-1.979e-9` in Mojo and `1.630e-9` in PyTorch eager. With AdamW's
+`1e-8` epsilon, that changed the first updated weight by `3.054e-5`.
+Recomputing AdamW in FP64 from each run's own moments reproduced all
+updated weights within `1.5e-8` on both steps. A separate diagnostic
+found that the same weight still exceeded tolerance on step two.
+The benchmark stops on a failed check before timing. These comparisons
+use a serial sum per Fourier coefficient.
+
 ## Two-GPU training
 
 [SketchShard](../examples/sketch_pair.mojo) · [Unequal-shard check](../tests/test_lejepa_pair.mojo) · [Full update](lejepa_pair.mojo)

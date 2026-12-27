@@ -26,6 +26,8 @@ TORCH = ("eager", "graph", "compile-graph")
 def command(args, exe, path=""):
     # Keep the original fixed-batch binaries usable as controls.
     cmd = [exe, str(args.reps)]
+    if args.crops:
+        return [*cmd, path, str(args.batch), "crops"]
     if args.batch != 32:
         return [*cmd, path, str(args.batch)]
     return [*cmd, path] if path else cmd
@@ -65,6 +67,8 @@ def verify(args, programs):
 def reference(args, engine, path=None):
     cmd = [sys.executable, Path(__file__).with_name("lejepa_reference.py"), engine,
            "--batch", str(args.batch), "--reps", str(args.reps)]
+    if args.crops:
+        cmd.append("--crops")
     return [*cmd, "--check", path] if path else cmd
 
 
@@ -113,7 +117,7 @@ def sweep(args):
         verify(args, programs)
     buf = io.StringIO()
     out = csv.writer(buf, lineterminator="\n")
-    out.writerow(["version", "batch", "trial", "reps", "sketches", "mode", "key", "value"])
+    out.writerow(["version", "batch", "trial", "reps", "sketches", "mode", "key", "value", "local_views"])
     times = defaultdict(list)
     for trial in range(1, args.trials + 1):
         order = programs if trial % 2 else programs[::-1]
@@ -123,7 +127,7 @@ def sweep(args):
             cmd = command(args, exe) if exe else reference(args, version)
             output = subprocess.check_output(cmd, text=True)
             for n, mode, key, value in samples(output, torch=exe is None):
-                out.writerow([version, args.batch, trial, args.reps, n, mode, key, value])
+                out.writerow([version, args.batch, trial, args.reps, n, mode, key, value, 6 if args.crops else 0])
                 if key in WINDOWS:
                     times[int(n), mode, version].append(float(value) * 1000)
     with args.out.open("xb") as file:
@@ -143,6 +147,7 @@ if __name__ == "__main__":
     comparison.add_argument("--torch", action="store_true", help="compare PyTorch eager, CUDA graph and compiled graph")
     parser.add_argument("--scratch", type=Path)
     parser.add_argument("--batch", type=int, default=32)
+    parser.add_argument("--crops", action="store_true", help="add six local crops to the two global views")
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--reps", type=int, default=8)
     options = parser.parse_args()
