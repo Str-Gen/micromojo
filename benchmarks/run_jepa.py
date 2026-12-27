@@ -257,12 +257,23 @@ def score(path):
             print(batch, tokens, width, mode, engine, f"{med:.2f} us", *reference, f"{best:.2f} us", f"{best / med:.3f}x")
     if not groups:
         raise ValueError("no measurements of the default query strategy")
-    print("batch width engine mode before_gmean reference_gmean wins p95_pass")
-    for key, ratios in sorted(groups.items()):
+
+    def summary(key, ratios):
         before, ref, tail = zip(*ratios)
         base = f"{statistics.geometric_mean(before):.3f}" if all(before) else "n/a"
         print(*key, base, f"{statistics.geometric_mean(ref):.3f}",
               f"{sum(x > 1 for x in ref)}/{len(ref)}", f"{sum(tail)}/{len(tail)}")
+
+    print("batch width engine mode before_gmean reference_gmean wins p95_pass")
+    combined = defaultdict(list)
+    for key, ratios in sorted(groups.items()):
+        summary(key, ratios)
+        batch, width, engine, mode = key
+        combined[batch, "all", engine, mode].append(ratios)
+    for key, widths in sorted(combined.items()):
+        if len(widths) > 1:
+            # Each measured shape counts once, including extra lengths at one width.
+            summary(key, [case for cases_at_width in widths for case in cases_at_width])
 
 
 if __name__ == "__main__":

@@ -446,7 +446,7 @@ PyTorch median in each case came from a compiled CUDA graph.
 | 768 | 196 | 518.79 / 357.57 / 420.56 | 571.36 / 410.88 / 453.96 | 2,419.06 / 1,867.16 / 2,342.41 | 1,877.62 |
 | 768 | 576 | 1,044.76 / 1,041.85 / 1,012.64 | 923.07 / 920.79 / 925.61 | 3,959.37 / 3,966.47 / 4,514.90 | 3,985.29 |
 
-Across these nine shapes, training reached **1.544×** the throughput
+Across these nine shapes, training reached **1.543×** the throughput
 of the fastest measured PyTorch runs and inference **1.193×** by
 geometric mean. The medians won 9/9 and 16/18 cases. The p95 goal
 held in 9/9 and 12/18. PyTorch led the two wider encoders at 576
@@ -651,7 +651,9 @@ Use `python3 benchmarks/run_jepa.py --report build/b4.csv.gz` for all
 medians, p95s, examples per second, relative median absolute deviations
 and warmup times. Replace `--report` with `--score` for the fastest reference
 per case, geometric mean speedups and the count of p95s within 90% of
-that reference's p95. Both commands use only the Python standard library.
+that reference's p95. For multiple widths, the `all` rows count each
+measured shape once. A width with extra patch counts contributes more
+cases. Both commands use only the Python standard library.
 
 ### Live tensor storage
 
