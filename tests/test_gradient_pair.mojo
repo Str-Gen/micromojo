@@ -60,6 +60,28 @@ def check_buckets(a: Device, b: Device, method: StringSpan, pack: Bool) raises:
     assert_equal(prior.item(), 5)
 
 
+def check_many(a: Device, b: Device, method: StringSpan) raises:
+    # One vectorized group, a ragged group and a split at an unaligned
+    # offset in the last weight. Test the final partial group too.
+    var sizes = [4 for _ in range(16)]
+    sizes.extend([0, 1, 3, 5, 2, 4, 7, 9, 3, 1, 52])
+    var x = [parameter(a, n) for n in sizes]
+    var y = [parameter(b, n) for n in sizes]
+    var link = GradientPair(x, y, method=method, bucket_bytes=101 * 4)
+    assert_equal(link.exchanges(), 2)
+    for i in range(len(x)):
+        var n = sizes[i]
+        x[i].backward(F([Float32(i + j) / 7 for j in range(n)], [n], a))
+        y[i].backward(F([Float32(2 * i - j) / 3 for j in range(n)], [n], b))
+    link.average(3, 5)
+    for i in range(len(x)):
+        var values = x[i].grad().values()
+        assert_equal(values, y[i].grad().values())
+        for j in range(sizes[i]):
+            var expected = (Float32(i + j) / 7 * 3 + Float32(2 * i - j) / 3 * 5) / 8
+            assert_true(abs(values[j] - expected) < 1e-6)
+
+
 def check_errors(a: Device, b: Device, method: StringSpan) raises:
     var u = parameter(a, 2)
     var v = parameter(b, 2)
@@ -203,6 +225,7 @@ def main() raises:
     check_recording(a, b, method)
     check_buckets(a, b, method, False)
     check_buckets(a, b, method, True)
+    check_many(a, b, method)
     train[False](a, b, method)
     train[True](a, b, method)
     print("Gradient and optimizer checks passed", 0, other, method)

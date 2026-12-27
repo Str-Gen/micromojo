@@ -57,6 +57,10 @@ second.step()
 - `bucket_bytes` defaults to 16 MiB per buffer. The plan splits large
   parameters across buckets and optionally combines adjacent gradients.
   Buckets containing a single parameter slice use that storage directly.
+  Otherwise a packing kernel reads up to 16 adjacent slices per launch.
+  A second grouped kernel blends received slices into each local gradient.
+  Both streams fuse the multiply by the first shard's weight into the
+  final addition to keep replicas bitwise equal for unequal shard sizes.
   `pack=False` disables combining small parameters. Each replica holds one
   receive buffer and at most one gather buffer. `device_bytes()` reports
   requested scratch across both replicas, `staged_bytes()` counts retained

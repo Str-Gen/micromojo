@@ -2,11 +2,10 @@
 
 from std.collections import Set
 from std.sys import size_of
-from layout import Coord
 from max.gpu.host import DeviceBuffer
 from flywheel import DeviceLink, LinkMethod
 from micromojo import Device, Tensor
-from micromojo.device import Ptr, ptr
+from micromojo.device import Ptr, _apply_spans, _Span, ptr
 
 comptime _Tensor = Tensor[DType.float32]
 comptime _Buffer = DeviceBuffer[DType.float32]
@@ -29,27 +28,44 @@ struct _Bucket(TrivialRegisterPassable):
     var elements: Int
 
 
-def _blend(
-    device: Device,
-    dst: Ptr[.float32],
-    a: Ptr[.float32],
-    b: Ptr[.float32],
-    n: Int,
-    alpha: Float32,
-    beta: Float32,
-) raises:
-    # SAFETY: dst is one of the inputs. Each thread loads its entire
-    # disjoint range before writing, including a possible scalar tail.
-    # Preserve the same operand order on the two devices.
-    def body[w: Int, al: Int = 1](c: Coord) {var}:
-        var i = Int(c[0])
-        var x = a.unsafe_offset(i).unsafe_load[width=w, alignment=1]()
-        var y = b.unsafe_offset(i).unsafe_load[width=w, alignment=1]()
-        dst.unsafe_offset(i).unsafe_store[width=w, alignment=1](
-            x * alpha + y * beta
-        )
+@fieldwise_init
+struct _Slice(TrivialRegisterPassable):
+    var gradient: Ptr[.float32]
+    var buffer: Ptr[.float32]
 
-    device.launch[.float32, gpu_width=4](n, body)
+
+def _transfer[pack: Bool, left: Bool = True](
+    device: Device, bucket: _Bucket, pieces: List[_Piece],
+    gradients: List[_Tensor], buffer: _Buffer, alpha: Float32 = 0, beta: Float32 = 0,
+) raises:
+    def part(i: Int) raises {imm} -> _Span[_Slice]:
+        var p = pieces[i]
+        var local = gradients[p.parameter].unsafe_ptr().unsafe_offset(p.offset)
+        return _Span[_Slice](_Slice(local, ptr(buffer).unsafe_offset(p.start)), p.count)
+
+    def visit[w: Int](piece: _Slice, i: Int) {var}:
+        # Fragments can begin at any FP32 offset. The span iterator
+        # keeps vector loads and stores inside one piece.
+        var local = piece.gradient.unsafe_offset(i)
+        var remote = piece.buffer.unsafe_offset(i)
+        var x = local.unsafe_load[width=w]()
+        comptime if pack:
+            remote.unsafe_store(x)
+        else:
+            var y = remote.unsafe_load[width=w]()
+            # Explicitly contract the same term on both devices, even
+            # with unequal shards and different local/remote pointers.
+            var a, b = (x, y) if left else (y, x)
+            local.unsafe_store(
+                a.fma(SIMD[.float32, w](alpha), b * beta)
+            )
+
+    var i = bucket.first
+    while i < bucket.stop:
+        if i + 1 == bucket.stop:
+            i = _apply_spans[1, _Slice](device, i, bucket.stop, part, visit)
+        else:
+            i = _apply_spans[16, _Slice](device, i, bucket.stop, part, visit)
 
 
 def _device(parameters: List[_Tensor]) raises -> Device:
@@ -235,26 +251,8 @@ struct GradientPair(Movable):
                 else:
                     ref pack_a = self._from_a.value()
                     ref pack_b = self._from_b.value()
-                    for i in range(bucket.first, bucket.stop):
-                        var p = self._pieces[i]
-                        a.enqueue_copy(
-                            pack_a.create_sub_buffer[.float32](
-                                p.start, p.count
-                            ),
-                            x[p.parameter]
-                            .node[]
-                            .buf[]
-                            .create_sub_buffer[.float32](p.offset, p.count),
-                        )
-                        b.enqueue_copy(
-                            pack_b.create_sub_buffer[.float32](
-                                p.start, p.count
-                            ),
-                            y[p.parameter]
-                            .node[]
-                            .buf[]
-                            .create_sub_buffer[.float32](p.offset, p.count),
-                        )
+                    _transfer[True](self._a, bucket, self._pieces, x, pack_a)
+                    _transfer[True](self._b, bucket, self._pieces, y, pack_b)
                     self._link.exchange(
                         pack_a.create_sub_buffer[.float32](0, n),
                         pack_b.create_sub_buffer[.float32](0, n),
@@ -263,32 +261,12 @@ struct GradientPair(Movable):
                     )
                 # The completed exchange makes remote contributions immutable
                 # until their consumers finish on these same two streams.
-                for i in range(bucket.first, bucket.stop):
-                    var p = self._pieces[i]
-                    var left = (
-                        x[p.parameter].unsafe_ptr().unsafe_offset(p.offset)
-                    )
-                    var right = (
-                        y[p.parameter].unsafe_ptr().unsafe_offset(p.offset)
-                    )
-                    _blend(
-                        self._a,
-                        left,
-                        left,
-                        ptr(u).unsafe_offset(p.start),
-                        p.count,
-                        alpha,
-                        beta,
-                    )
-                    _blend(
-                        self._b,
-                        right,
-                        ptr(v).unsafe_offset(p.start),
-                        right,
-                        p.count,
-                        alpha,
-                        beta,
-                    )
+                _transfer[False, True](
+                    self._a, bucket, self._pieces, x, u, alpha, beta
+                )
+                _transfer[False, False](
+                    self._b, bucket, self._pieces, y, v, alpha, beta
+                )
         finally:
             # Join before dropping any borrowed gradient or packing view,
             # including on errors after only one stream has launched.
