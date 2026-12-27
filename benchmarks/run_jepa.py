@@ -75,6 +75,12 @@ def verify(args, side, checks):
         validate((candidate, "selected"), (candidate, "full"))
 
 
+def cases_for(strategies):
+    return {("encoder", "unmasked")} | {
+        (mode, strategy) for mode in ("predict", "train") for strategy in strategies
+    }
+
+
 def samples(data, batch, side, variant):
     rows = defaultdict(dict)
     for mode, b, tokens, how, key, value in csv.reader(data.splitlines()):
@@ -85,9 +91,7 @@ def samples(data, batch, side, variant):
             raise ValueError(f"invalid sample {mode} {key} {value}")
         series[key] = value
     methods = ["full", "selected"] if variant == "both" else [variant]
-    expected = {(mode, method) for mode in ["predict", "train"] for method in methods}
-    expected.add(("encoder", "unmasked"))
-    if expected != rows.keys() or any(len(row) != len(METRICS) for row in rows.values()):
+    if cases_for(methods) != rows.keys() or any(len(row) != len(METRICS) for row in rows.values()):
         raise ValueError("incomplete JEPA measurements")
     for (mode, method), series in rows.items():
         # Both variants run the same unmasked encoder.
@@ -128,24 +132,42 @@ def sweep(args):
     report(args.out)
 
 
-def summaries(path):
+def summaries(path, *, matched=False):
     """Pool synchronized window averages. Never average precomputed ratios."""
-    times, warm, trials = defaultdict(list), defaultdict(list), set()
+    times, warm, trials = defaultdict(list), defaultdict(list), defaultdict(dict)
     with gzip.open(path, "rt") as file:
         for row in csv.DictReader(file):
             key = tuple(int(row[k]) if k in ("batch", "tokens") else row[k] for k in FIELDS)
-            trial = key, int(row["trial"])
+            trial, reps = int(row["trial"]), int(row["reps"])
             values = [float(row[k]) for k in WINDOWS]
-            if trial in trials or not all(math.isfinite(x) and x > 0 for x in values):
-                raise ValueError(f"duplicate trial or invalid timing for {trial}")
+            if (trial in trials[key] or min(trial, reps) < 1
+                    or not all(math.isfinite(x) and x > 0 for x in values)):
+                raise ValueError(f"duplicate trial or invalid timing for {key} trial {trial}")
             warm_ms = float(row["warm_ms"])
-            if not math.isfinite(warm_ms) or warm_ms < 0:
-                raise ValueError(f"invalid warmup for {trial}")
-            trials.add(trial)
+            if not all(math.isfinite(x) and x >= 0 for x in (warm_ms, float(row["mean_square"]))):
+                raise ValueError(f"invalid warmup or output for {key} trial {trial}")
+            trials[key][trial] = reps
             times[key].extend(1000 * x for x in values)
             warm[key].append(warm_ms)
     if not times:
         raise ValueError("empty JEPA archive")
+    if matched:
+        # A dropped row must not remove a slow case or a fast reference.
+        programs = defaultdict(set)
+        schedules = {}
+        for (batch, tokens, mode, strategy, engine), runs in trials.items():
+            group = batch, engine.endswith("-cpu")
+            programs[group, tokens].add((engine, mode, strategy))
+            if runs != schedules.setdefault(group, runs) or max(runs) != len(runs):
+                raise ValueError(f"unmatched trials or repetitions for batch {batch}")
+        layouts = {}
+        for (group, tokens), actual in programs.items():
+            engines = {e for e, _, _ in actual}
+            if engines != layouts.setdefault(group, engines) or not any(e.startswith("mojo-") for e in engines):
+                raise ValueError(f"unmatched engines at {tokens} tokens")
+            expected = {(e, *case) for e in engines for case in cases_for(["selected", "full"])}
+            if actual != expected:
+                raise ValueError(f"incomplete or unexpected measurements at {tokens} tokens")
     for key, values in sorted(times.items()):
         med = statistics.median(values)
         p95 = sorted(values)[math.ceil(.95 * len(values)) - 1]
@@ -164,7 +186,7 @@ def report(path):
 def score(path):
     """Compare the default query strategy with the fastest reference for each case."""
     cases = defaultdict(dict)
-    for (batch, tokens, mode, strategy, engine), med, p95, _, _, count in summaries(path):
+    for (batch, tokens, mode, strategy, engine), med, p95, _, _, count in summaries(path, matched=True):
         cases[batch, tokens, mode][engine, strategy] = med, p95, count
     groups = defaultdict(list)
     for (batch, tokens, mode), runs in sorted(cases.items()):
