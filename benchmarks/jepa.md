@@ -3,8 +3,9 @@
 The [architecture ramp](../README.md#joint-embedding-prediction) checks
 small training problems. These larger synthetic workloads measure resident
 execution with Mojo 1.3.0 and MAX 26.8.0. The GPU measurements use
-GPULab cluster 11 with H200 NVLs and driver 580.196.11, and cluster 101
-with an A100 80 GB PCIe and driver 615.71.09. The CPU measurements use
+GPULab cluster 11 with H200 NVLs and driver 580.196.11, cluster 101
+with an A100 80 GB PCIe and cluster 104 with an RTX PRO 4500 Blackwell.
+The latter two use driver 615.71.09. The CPU measurements use
 a Xeon Platinum 8168 on cluster 103. All masks, inputs and model parameters
 are already on the device. Process startup and ahead-of-time compilation
 are outside the timed regions. A [separate experiment](jepa-stream.md)
@@ -272,6 +273,47 @@ snapshots. Use `python benchmarks/jepa_reference.py gpu --batch 4 --side SIDE --
 to check that output, and `python -S benchmarks/run_jepa.py --report benchmarks/results/a100-jepa-panels.csv.gz`
 for medians and p95.
 
+### RTX PRO 4500 Blackwell
+
+[Raw windows](results/blackwell-jepa.csv.gz) · [Snapshot checks](results/blackwell-jepa.checks.csv) ·
+[Earlier windows](results/blackwell-jepa-initial.csv.gz) · [Earlier checks](results/blackwell-jepa-initial.checks.csv)
+
+Each cell gives **control / updated / fastest PyTorch** median µs for
+four images at width 128. The last column gives the updated training p95.
+The Mojo columns use replay. The control is `3648193`. The updated
+build uses the matrix products from `968dab6` and the SM120 attention
+schedule in `757a7a9`. We checked that limiting dynamic scratch to
+SM120 in the final source preserved every selected eager and replay
+snapshot from the timed build at all five lengths.
+
+| Patches | Encoder | Predict | Train | Train p95 |
+|---:|---:|---:|---:|---:|
+| 64 | 30.89 / 30.89 / 43.81 | 57.55 / 57.54 / 84.98 | 194.80 / 194.84 / 435.24 | 194.92 |
+| 196 | 54.94 / 49.30 / 62.54 | 75.99 / 75.97 / 99.80 | 288.21 / 288.52 / 508.16 | 288.88 |
+| 576 | 100.44 / 94.33 / 97.64 | 114.82 / 106.41 / 138.72 | 480.82 / 445.46 / 695.03 | 446.89 |
+| 1,024 | 235.69 / 192.51 / 188.26 | 194.74 / 180.50 / 188.21 | 883.57 / 825.15 / 943.18 | 835.25 |
+| 2,304 | 852.34 / 657.68 / 656.22 | 512.29 / 456.55 / 431.47 | 2,480.57 / 2,251.22 / 2,376.91 | 2,258.07 |
+
+For long sequences the full-attention kernel shares each 32-key
+panel across up to 128 queries. A shorter sequence can fill the device
+with fewer queries per block. The dispatcher estimates how many waves
+each tile needs, including partial tiles. The 64-token case uses the
+same short-sequence path as before.
+
+The geometric mean speedups over the control were 1.049× in training
+and 1.094× in inference. The corresponding ratios against PyTorch
+were **1.493×** (5/5 medians) and **1.163×** (7/10). The p95 goal
+held for 4/5 training and 5/10 inference cases. PyTorch led the two
+longest encoders and the longest masked prediction. The 2,304-patch
+encoder medians differed by just 0.22%. With eager Mojo the ratios
+against the fastest reference were 1.290× and 1.109×. In the earlier
+independent control sweep, replay won 4/5 and 5/10 medians respectively.
+
+All 310,902,984 FP32 comparisons in the paired run passed, with maximum
+absolute error below `4.89e-6`. The two Mojo versions each matched
+their own eager snapshots bit for bit. The updated selected and full
+query strategies agreed within `1.17e-6` across 16,291,338 values.
+
 ### Xeon Platinum 8168
 
 [Raw windows](results/xeon-jepa.csv.gz) · [Snapshot checks](results/xeon-jepa.checks.csv)
@@ -362,6 +404,10 @@ taskset -c 33,81 python benchmarks/run_jepa.py build/b4.csv.gz --before build/je
 taskset -c 33,81 python benchmarks/run_jepa.py build/b1.csv.gz --before build/jepa-baseline \
     --scratch /dev/shm --sides 8 14 24 32 --batch 1 --reps 32 --trials 3
 ```
+
+For [Blackwell](#rtx-pro-4500-blackwell) use logical CPUs `16,36` on
+the Xeon w5-3535X, GPU 0, PyTorch 2.8.0+cu128 and the batch-four
+command with `--reps 24`. Build the control with `3648193`.
 
 For the [A100](#a100-pcie) use CPU affinity `43,91` on this worker,
 `c559807` in the control build and the batch-four command above.
