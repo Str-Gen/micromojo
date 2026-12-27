@@ -9,8 +9,8 @@ import roots and revisions.
 
 The timings below used Mojo 1.3.0, MAX 26.8.0 and `-O3`. The driver
 process ran on logical CPUs 11 and 27, siblings of one physical core,
-with two OpenMP threads. Other builds could run on the other two assigned
-cores. Both GPUs were dedicated to the pair during timing. Each table
+with two OpenMP threads unless indicated. Other builds could run on the
+other two assigned cores. The pair tests used both GPUs. Each table
 reports the median and nearest-rank p95 over 21 synchronized windows,
 seven per trial in three fresh processes.
 
@@ -119,4 +119,56 @@ taskset -c 11,27 python3 -S benchmarks/run_pair.py build/pair.csv.gz \
   --model jepa --binaries build/jepa-pair --method auto --reps 10
 taskset -c 11,27 python3 -S benchmarks/run_pair.py build/batches.csv.gz \
   --model jepa --binaries build/jepa-pair --method auto --reps 4 --batch-sweep
+```
+
+## Short image attention
+
+[Main grid](results/ada-short.csv.gz) ·
+[Boundary grid](results/ada-short-boundary.csv.gz) ·
+[Replay harness](attention.mojo) · [Scorer](short_attention.py)
+
+Short image sequences used the independent-row kernels on Ada in
+`e6e978a` (`sstock`). Build `34f5cc0` (`sship`) uses shared-memory tiles
+for some of these grids. In both paths the forward pass computes exact
+softmax attention and backward recomputes probabilities from saved row
+statistics. The VJP columns include the forward pass.
+
+Divide batch × heads × queries by the number of SMs (128 here).
+The new tiles need at least eight rows per SM at head width 32.
+At width 64, they need eight rows with fewer than 64 keys, four
+when there are at least 64 keys and twice as many keys as queries,
+and six otherwise. Both widths require at least 24 queries and 32 keys,
+at least as many keys as queries, equal head counts and no causal mask.
+These thresholds apply when the shorter sequence has fewer than 128
+tokens. For width 32, the forward pass uses one query per team when
+16-row tiles fit in one wave.
+
+| Grid | Shapes | Forward median / p95 | Wins | Forward + VJP median / p95 | Wins |
+|---|---:|---:|---:|---:|---:|
+| Main, all | 448 | 1.809× / 1.801× | 383 | 1.700× / 1.691× | 388 |
+| Main, newly tiled | 254 | 2.773× / 2.611× | 252 | 2.544× / 2.517× | 254 |
+| Boundary, all | 324 | 2.039× / 1.943× | 316 | 1.966× / 1.961× | 320 |
+| Boundary, newly tiled | 305 | 2.131× / 2.034× | 305 | 2.051× / 2.044× | 305 |
+
+Ratios are geometric means of baseline time divided by candidate time.
+Wins count smaller medians. On the main grid 28 forward medians fell
+below 0.95×. Two used the new tiles, both with four images and 32
+queries, keys and channels per head. With eight heads the median rose
+from 4.56 to 4.85 µs. With twelve it rose from 5.37 to 6.53 µs.
+The other 26 followed the same independent-row path in both builds.
+All 559 newly tiled forward-plus-backward cases improved across the
+two grids, counting each grid independently.
+
+The scorer checks mean squares of the output and all three input
+gradients across builds and trials. For elementwise checks against a
+separate dense implementation, see [test_attention.mojo](../tests/test_attention.mojo).
+Each synchronized window contains 32 replays on the main grid and
+48 at the boundary. Compile `benchmarks/attention.mojo` with `-O3` and
+`-I` pointing to each package, then run
+
+```bash
+taskset -c 11,27 python3 -S benchmarks/short_attention.py build/short.csv.gz \
+  --sms 128 --binaries build/sstock build/sship
+taskset -c 11,27 python3 -S benchmarks/short_attention.py build/boundary.csv.gz \
+  --boundary --sms 128 --binaries build/sstock build/sship
 ```
