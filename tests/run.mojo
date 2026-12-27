@@ -9,6 +9,7 @@ import test_dense_jepa
 import test_fusion
 import test_gemm
 import test_jepa
+import test_jepa_mixed
 import test_lejepa
 import test_moe
 import test_movement
@@ -28,6 +29,7 @@ def main() raises:
     test_fusion.main()
     test_nn.main()
     test_jepa.main()
+    test_jepa_mixed.main()
     test_dense_jepa.main()
     test_lejepa.main()
     test_attention.main()

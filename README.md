@@ -654,6 +654,15 @@ The two 32×32 images each give 64 patches of 48 values. The mask hides
 two 4×4 quadrants per image. The final unmasked features have shape
 `[2, 64, 128]`.
 
+The example defaults to FP32. To round both matrix operands to BF16,
+use `teacher.targets[.bfloat16](patches, mask)` and
+`model.predict[.bfloat16](patches)` together. For unmasked inference
+use `model.encoder[.bfloat16](patches)`. The projections accumulate in
+FP32. Attention, normalization, residuals, AdamW and the teacher update
+also use FP32. `pixi run --locked test-jepa-mixed` checks two updates
+against a full-row model that rounds each forward and backward product's
+operands explicitly.
+
 The [V-JEPA](https://arxiv.org/abs/2404.08471) probes use space-time patches.
 The [action predictor](examples/jepa_actions.mojo) takes a different input
 from the video encoder. It encodes each frame separately to prevent future

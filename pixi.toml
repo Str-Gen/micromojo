@@ -41,6 +41,7 @@ test-recompute = "mkdir -p build && mojo build -O3 -I . -I examples tests/test_r
 test-bf16 = "mojo run -I . tests/test_bf16.mojo"
 test-gemm = "mojo run -I . tests/test_gemm.mojo"
 test-jepa = "mojo run -I . -I examples tests/test_jepa.mojo"
+test-jepa-mixed = "mojo run -I . -I examples tests/test_jepa_mixed.mojo"
 test-dense-jepa = "mojo run -I . -I examples tests/test_dense_jepa.mojo"
 test-lejepa = "mojo run -I . -I examples tests/test_lejepa.mojo"
 test-nn = "mojo run -I . tests/test_nn.mojo"

@@ -2,6 +2,8 @@
 
 Images and clips share the same model once patchified. All indices and
 positional features are resident tensors during training and inference.
+The optional compute dtype only changes the matrix projections. Attention,
+normalization, residuals, training state and output features stay FP32.
 """
 
 from std.math import cos, exp, log, sin, sqrt
@@ -165,21 +167,26 @@ struct VisionBlock(Copyable):
             self.out_proj.cast[.float32](), self.up.cast[.float32](), self.down.cast[.float32](), self.heads,
         )
 
-    def __call__(self, x: F32, queries: F32, *, causal_block: Int = 0) raises -> F32:
+    def __call__[compute: DType = .float32](self, x: F32, queries: F32, *, causal_block: Int = 0) raises -> F32:
         # Only the last layer may skip output rows. Every key and value
         # still participates, and the residual follows the query order.
         var h = layer_norm(x)
         var q = h.copy() if queries.is_same(x) else layer_norm(queries)
-        return self.attend(queries, q @ self.q, h @ self.k, h @ self.v, causal_block=causal_block)
+        return self.attend[compute](
+            queries, q.matmul[compute](self.q), h.matmul[compute](self.k), h.matmul[compute](self.v),
+            causal_block=causal_block,
+        )
 
-    def attend(self, residual: F32, q: F32, k: F32, v: F32, *, causal_block: Int = 0) raises -> F32:
+    def attend[compute: DType = .float32](
+        self, residual: F32, q: F32, k: F32, v: F32, *, causal_block: Int = 0,
+    ) raises -> F32:
         """Finish a block from projected heads, including any earlier keys and values."""
         var context = scaled_dot_product_attention(
             q, k, v, heads=self.heads,
             causal=causal_block > 0, causal_block_size=max(causal_block, 1),
         )
-        var z = context.matmul(self.out_proj, bias=residual.copy())
-        return gelu(layer_norm(z) @ self.up).matmul(self.down, bias=z.copy())
+        var z = context.matmul[compute](self.out_proj, bias=residual.copy())
+        return gelu(layer_norm(z).matmul[compute](self.up)).matmul[compute](self.down, bias=z.copy())
 
     def parameters(self) -> List[F32]:
         return [self.q.copy(), self.k.copy(), self.v.copy(), self.out_proj.copy(), self.up.copy(), self.down.copy()]
@@ -201,36 +208,36 @@ struct PatchEncoder(Copyable):
     def frozen(self) raises -> Self:
         return Self(self.projection.cast[.float32](), self.position.copy(), self.block.frozen())
 
-    def _project(self, patches: F32) raises -> F32:
+    def _project[compute: DType = .float32](self, patches: F32) raises -> F32:
         var shape = patches.shape()
         if len(shape) != 3 or shape[1] != self.position.shape()[0]:
             raise Error("expected one patch per grid position")
-        return patches @ self.projection + self.position
+        return patches.matmul[compute](self.projection) + self.position
 
-    def __call__(self, patches: F32) raises -> F32:
+    def __call__[compute: DType = .float32](self, patches: F32) raises -> F32:
         """Full-image features for evaluation, without a mask or predictor."""
-        var z = self._project(patches)
-        return layer_norm(self.block(z, z))
+        var z = self._project[compute](patches)
+        return layer_norm(self.block[compute](z, z))
 
-    def _visible_input(self, patches: F32, mask: BlockMask) raises -> F32:
+    def _visible_input[compute: DType = .float32](self, patches: F32, mask: BlockMask) raises -> F32:
         if mask.tokens != self.position.shape()[0]:
             raise Error("mask must match the encoder grid")
         var x = mask.select(patches, visible=True)
-        return x.matmul(self.projection, bias=self.position.gather(mask.context_pos))
+        return x.matmul[compute](self.projection, bias=self.position.gather(mask.context_pos))
 
-    def visible(self, patches: F32, mask: BlockMask) raises -> F32:
-        var z = self._visible_input(patches, mask)
-        return layer_norm(self.block(z, z))
+    def visible[compute: DType = .float32](self, patches: F32, mask: BlockMask) raises -> F32:
+        var z = self._visible_input[compute](patches, mask)
+        return layer_norm(self.block[compute](z, z))
 
-    def targets(self, patches: F32, mask: BlockMask, *, full: Bool = False) raises -> F32:
+    def targets[compute: DType = .float32](self, patches: F32, mask: BlockMask, *, full: Bool = False) raises -> F32:
         """Encode with full context and stop gradients into both input and teacher."""
         var features = patches.copy()
         with patches.device().no_grad():
             if full:
-                features = mask.select(self(patches))
+                features = mask.select(self[compute](patches))
             else:
-                var z = self._project(patches)
-                features = layer_norm(self.block(z, mask.select(z)))
+                var z = self._project[compute](patches)
+                features = layer_norm(self.block[compute](z, mask.select(z)))
         return mask.split_targets(features)
 
     def parameters(self) -> List[F32]:
@@ -267,8 +274,8 @@ struct MaskedPrediction(Model):
     def __call__(self, patches: F32) raises -> F32:
         return self.predict(patches)
 
-    def predict(self, patches: F32, *, full: Bool = False) raises -> F32:
-        var context = self.encoder.visible(patches, self.mask).matmul(
+    def predict[compute: DType = .float32](self, patches: F32, *, full: Bool = False) raises -> F32:
+        var context = self.encoder.visible[compute](patches, self.mask).matmul[compute](
             self.project, bias=self.position.gather(self.mask.context_pos)
         )
         var shape = context.shape()
@@ -279,9 +286,9 @@ struct MaskedPrediction(Model):
         var queries = self.position.gather(self.mask.target_pos) + self.mask_token
         var tokens = F32.cat([context^, queries.copy()], axis=1)
         if full:
-            var output = self.predictor(tokens, tokens)
-            return layer_norm(output.narrow(1, c, queries.shape()[1])) @ self.head
-        return layer_norm(self.predictor(tokens, queries)) @ self.head
+            var output = self.predictor[compute](tokens, tokens)
+            return layer_norm(output.narrow(1, c, queries.shape()[1])).matmul[compute](self.head)
+        return layer_norm(self.predictor[compute](tokens, queries)).matmul[compute](self.head)
 
     def parameters(self) -> List[F32]:
         var params = self.encoder.parameters()
