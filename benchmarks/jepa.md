@@ -314,6 +314,50 @@ absolute error below `4.89e-6`. The two Mojo versions each matched
 their own eager snapshots bit for bit. The updated selected and full
 query strategies agreed within `1.17e-6` across 16,291,338 values.
 
+#### Wider encoders and rectangular projections
+
+[Wider windows](results/blackwell-jepa-wide.csv.gz) · [Wider checks](results/blackwell-jepa-wide.checks.csv) ·
+[Tile comparison](results/blackwell-jepa-rectangular.csv.gz) · [Changes from the earlier schedule](results/blackwell-jepa-rectangular.checks.csv)
+
+The [rectangular products](blackwell.md#rectangular-products-and-short-optimizer-lists)
+in `5be915d` also changed some image projections. We first compared
+against `757a7a9` on GPU 1, logical CPUs 17 and 37. The same 128-wide
+batch of four used selected queries, 24 iterations per window, three
+trials and alternating build order. The largest change was at 1,024
+patches. Prediction fell from 182.88 to 166.31 µs and training from
+820.38 to 781.37 µs. The other four training medians moved by less
+than 0.2%. Across the five shapes plus the six below, all 522,956,844
+eager and replay values agreed with the previous schedule to within
+`1.20e-6`.
+
+We then reran the PyTorch comparison with six and twelve heads on
+the same GPU. Each cell gives **control / updated / fastest PyTorch**
+median µs with four images and 16 calls per window. The last column
+gives the updated replay training p95. Use the batch-four command
+with `--sides 8 14 24 --reps 16`, once with `--width 384` and once with
+`--width 768`. Build the control at `3648193` and the update at
+`5be915d`.
+
+| Width | Patches | Encoder | Predict | Train | Train p95 |
+|---:|---:|---:|---:|---:|---:|
+| 384 | 64 | 83.03 / 83.04 / 115.64 | 104.72 / 104.72 / 120.05 | 374.66 / 374.54 / 716.16 | 375.51 |
+| 384 | 196 | 187.31 / 176.72 / 177.45 | 195.48 / 195.22 / 202.70 | 876.51 / 849.41 / 1,061.11 | 854.01 |
+| 384 | 576 | 435.12 / 418.21 / 395.49 | 364.39 / 354.28 / 399.50 | 1,581.41 / 1,554.76 / 1,919.15 | 1,586.62 |
+| 768 | 64 | 183.65 / 183.42 / 181.45 | 205.06 / 204.96 / 208.77 | 1,018.58 / 1,018.14 / 1,380.39 | 1,021.06 |
+| 768 | 196 | 535.89 / 521.67 / 423.93 | 576.70 / 578.62 / 457.74 | 2,462.96 / 2,457.19 / 2,367.00 | 2,473.79 |
+| 768 | 576 | 1,109.17 / 1,055.03 / 1,019.47 | 948.12 / 936.37 / 933.67 | 4,082.07 / 4,004.92 / 4,571.59 | 4,032.70 |
+
+At width 384 the geometric mean ratios against PyTorch were **1.434×**
+for training (3/3 wins) and **1.100×** for inference (5/6). At 768
+they were **1.142×** (2/3) and **0.924×** (1/6). PyTorch led all
+three 768-wide operations at 196 patches. The largest relative median
+absolute deviation among these replay cases was 0.582%.
+
+All 4,876,775,664 FP32 comparisons passed with maximum absolute error
+below `4.92e-6`. The two builds matched their own eager snapshots
+bit for bit across 980,748,336 values. The updated selected and full
+query variants agreed to within `3.34e-6` across 245,187,084 values.
+
 ### Xeon Platinum 8168
 
 [Raw windows](results/xeon-jepa.csv.gz) · [Snapshot checks](results/xeon-jepa.checks.csv)
