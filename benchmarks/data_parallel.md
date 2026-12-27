@@ -140,7 +140,7 @@ The [raw windows](results/h200-pair.csv.gz) cover seven splits on GPULab
 cluster 11 with the Flywheel and io_uring revisions above. The host was an
 EPYC 9275F. The GPUs had an NV6 link and driver 580.196.11. The process used
 logical CPUs 33 and 81. Use Mojo 1.3.0 and MAX 26.8.0 with the package at
-`e2c061c` to reproduce this run.
+`977183d` to reproduce this run.
 
 Each cell is **median / p95 µs** over 21 windows of 24 updates, from three
 processes. The one-GPU column comes from the same processes as the peer
@@ -149,18 +149,18 @@ The inputs, masks, initial weights and number of updates stay fixed.
 
 | Patches | Images per GPU | One GPU | Two, peer | Two, staged | Speedup |
 |---:|---:|---:|---:|---:|---:|
-| 64 | 4 + 4 | 308 / 309 | 336 / 337 | 362 / 362 | 0.92× |
-| 196 | 2 + 3 | 395 / 396 | 410 / 411 | 435 / 436 | 0.96× |
-| 196 | 4 + 4 | 461 / 463 | 426 / 427 | 451 / 452 | 1.08× |
-| 576 | 4 + 4 | 797 / 801 | 635 / 636 | 660 / 661 | 1.26× |
-| 1,024 | 4 + 4 | 1,157 / 1,159 | 857 / 861 | 885 / 886 | 1.35× |
-| 2,304 | 4 + 4 | 3,346 / 3,356 | 1,991 / 1,996 | 2,015 / 2,019 | 1.68× |
-| 1,024 | 8 + 8 | 1,797 / 1,800 | 1,203 / 1,207 | 1,227 / 1,229 | 1.49× |
+| 64 | 4 + 4 | 309 / 310 | 338 / 339 | 363 / 363 | 0.92× |
+| 196 | 2 + 3 | 396 / 396 | 412 / 412 | 436 / 437 | 0.96× |
+| 196 | 4 + 4 | 464 / 465 | 428 / 429 | 453 / 455 | 1.08× |
+| 576 | 4 + 4 | 798 / 801 | 635 / 637 | 660 / 661 | 1.26× |
+| 1,024 | 4 + 4 | 1,158 / 1,160 | 861 / 864 | 885 / 887 | 1.34× |
+| 2,304 | 4 + 4 | 3,257 / 3,266 | 1,992 / 1,999 | 2,016 / 2,020 | 1.63× |
+| 1,024 | 8 + 8 | 1,757 / 1,760 | 1,203 / 1,207 | 1,226 / 1,229 | 1.46× |
 
 With eight images at 64 patches, splitting the batch cost 28 µs. At
-1,024 patches it saved 299 µs. Each exchange moved 1,491,456 useful bytes
+1,024 patches it saved 297 µs. Each exchange moved 1,491,456 useful bytes
 across the two directions and reserved 2,982,912 bytes on device. Staging
-added 1,491,456 pinned host bytes and 24–28 µs per step. Across the 42
+added 1,491,456 pinned host bytes and 23–25 µs per step. Across the 42
 verification runs the largest absolute difference from a joint batch was
 `1.20e-6` rounded up. Both replica states stayed bitwise equal.
 
