@@ -170,21 +170,24 @@ struct Transformer(Model):
             result = result + expert * weights.narrow(-1, e, 1)
         return result^
 
-    def feed_forward(self, z: F32) raises -> F32:
+    def feed_forward(self, z: F32, residual: Optional[F32] = None) raises -> F32:
         if self.moe:
             var routes = ExpertRoutes(z @ self.router)
             var rows = z.gather(routes.token_ids)
             var gate = routes.matmul(rows, self.expert_gate)
             var hidden = swiglu(routes.matmul(rows, self.expert_up), gate)
             var result = routes.matmul(hidden, self.expert_down) * routes.weights.reshape([-1, 1])
-            return result.scatter_add(routes.token_ids, z.shape()[0])
+            var merged = result.scatter_add(routes.token_ids, z.shape()[0])
+            if case .some(skip) = residual:
+                return skip + merged
+            return merged^
         var ff = z @ self.up
         if self.modern:
             var gate = z @ self.gate
             ff = swiglu(ff, gate)
         else:
             ff = ff.relu()
-        return ff @ self.down
+        return ff.matmul(self.down, bias=residual)
 
     def rope(self, x: F32, count: Int) raises -> F32:
         var rows = x.permute([1, 0, 2]).reshape([TOKENS, BATCH * count, 4])
@@ -203,9 +206,9 @@ struct Transformer(Model):
             q = self.rope(q, 2)
             k = self.rope(k, 1)
         var context = scaled_dot_product_attention(q, k, v, causal=True, heads=2).reshape([-1, WIDTH])
-        h = h + (context @ self.output).reshape([BATCH, TOKENS, WIDTH])
+        h = context.matmul(self.output, bias=h.reshape([-1, WIDTH]))
         z = self.norm(h, 1)
-        h = h + self.feed_forward(z).reshape([BATCH, TOKENS, WIDTH])
+        h = self.feed_forward(z, h.copy())
         return self.norm(h, 2) @ self.head
 
     def parameters(self) -> List[F32]:
