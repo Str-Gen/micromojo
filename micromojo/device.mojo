@@ -161,6 +161,10 @@ struct Device(Copyable, Equatable):
         """Suspend graph construction on this stream, including copies of the device."""
         return _NoGrad(self.copy())
 
+    def grad_enabled(self) -> Bool:
+        """Return False inside any no_grad scope on this stream."""
+        return self._state[].no_grad == 0
+
     def capture[Body: def() raises](self, var body: Body) raises -> Recording[Body]:
         """Record device work once on an exclusive stream. Host state is fixed."""
         if not self.is_gpu or self._state[].recording:

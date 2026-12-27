@@ -5,7 +5,7 @@ from std.math import ceil, sqrt
 from layout import Coord
 from ._attention import _WIDE_CPU, online
 from ._rows import L2, LAYER, LOG_PROBS, PROBS, RMS, nll, normalize
-from .device import Device
+from .device import Device, strides_for
 from .random import RNG
 from .fusion import Binary, Dual, fused
 from .tensor import CUSTOM, Tensor, _broadcast, _split_index
@@ -224,6 +224,64 @@ comptime log_softmax = _probabilities[LOG_PROBS, ...]
 comptime softmax = _probabilities[PROBS, ...]
 
 
+struct KVCache(Movable, Sized):
+    """Fixed-capacity inference storage. Appends touch only the new keys and values."""
+
+    var _k: F32
+    var _v: F32
+    var _length: Int
+
+    def __init__(out self, batch: Int, capacity: Int, width: Int, device: Device) raises:
+        if min(batch, capacity, width) <= 0:
+            raise Error("KV cache dimensions must be positive")
+        self._k = F32.unsafe_empty(device, [batch, capacity, width])
+        self._v = F32.unsafe_empty(device, [batch, capacity, width])
+        self._length = 0
+
+    def __len__(self) -> Int:
+        return self._length
+
+    def reset(mut self):
+        self._length = 0
+
+    def append(mut self, k: F32, v: F32) raises:
+        """Append matching [batch, tokens, width] chunks on the cache's stream."""
+        k._check_match(v)
+        ref shape = k.node[].shape
+        ref storage = self._k.node[].shape
+        if (len(shape) != 3 or shape[0] != storage[0] or shape[2] != storage[2] or
+            not 0 < shape[1] <= storage[1] - self._length or k.device() != self._k.device()):
+            raise Error("KV cache needs compatible chunks within capacity")
+        if k.device().grad_enabled() and (k.requires_grad() or v.requires_grad()):
+            raise Error("KV cache is for inference")
+        var chunk = shape[1] * storage[2]
+        var base, stride = self._length * storage[2], storage[1] * storage[2]
+        if k.device().is_gpu and chunk % 4 == 0:
+            var x, y = k.unsafe_ptr(), v.unsafe_ptr()
+            var a, b = self._k.unsafe_ptr(), self._v.unsafe_ptr()
+
+            def write[w: Int, al: Int = 1](c: Coord) {var}:
+                var i = Int(c[0])
+                var j = base + i + (i // chunk) * (stride - chunk)
+                a.unsafe_offset(j).unsafe_store(x.unsafe_offset(i).unsafe_load[width=w]())
+                b.unsafe_offset(j).unsafe_store(y.unsafe_offset(i).unsafe_load[width=w]())
+
+            k.device().launch[.float32, gpu_width=4](k.numel(), write)
+        else:
+            var strides = strides_for(storage)
+            self._k._move[True](k, strides, base)
+            self._v._move[True](v, strides, base)
+        self._length += shape[1]
+
+    def attend(
+        self, q: F32, *, heads: Int = 1, causal: Bool = False, window: Int = 0, causal_block_size: Int = 1,
+    ) raises -> F32:
+        """Use the current prefix. During capture its length is fixed for this call."""
+        if not self._length or (q.requires_grad() and q.device().grad_enabled()):
+            raise Error("KV cache attention needs a nonempty prefix and inference queries")
+        return _attend(q, self._k, self._v, None, causal, window, heads, causal_block_size, self._length)
+
+
 def scaled_dot_product_attention(
     q: F32, k: F32, v: F32, *, mask: Optional[F32] = None,
     causal: Bool = False, window: Int = 0, heads: Int = 1, causal_block_size: Int = 1,
@@ -239,6 +297,13 @@ def scaled_dot_product_attention(
     time step. A query sees its entire step and all earlier steps.
     An explicit additive mask must broadcast to [B,T,S] and uses dense ops.
     """
+    return _attend(q, k, v, mask, causal, window, heads, causal_block_size, 0)
+
+
+def _attend(
+    q: F32, k: F32, v: F32, mask: Optional[F32], causal: Bool, window: Int, heads: Int,
+    causal_block_size: Int, prefix: Int,
+) raises -> F32:
     ref shape = q.node[].shape
     if len(shape) != 3 or shape[2] <= 0 or heads < 1 or shape[2] % heads:
         raise Error("attention needs rank-3 queries with a positive width per head")
@@ -251,30 +316,30 @@ def scaled_dot_product_attention(
         ks[1] == 0 or ks[1] != vs[1] or not ks[2] or ks[2] % d or shape[2] % ks[2]
     ):
         raise Error("attention needs compatible Q[B,T,D], K[B,S,D] and V[B,S,Vd]")
-    if window < 0 or (window and not causal) or (causal and (mask or shape[1] > ks[1])):
+    var t, s = shape[1], prefix if prefix else ks[1]
+    if window < 0 or (window and not causal) or (causal and (mask or t > s)):
         raise Error("causal attention needs T <= S and no explicit mask. Windows require causal attention")
     if causal_block_size < 1 or (causal_block_size > 1 and (not causal or window)):
         raise Error("causal blocks need a positive size and causal attention without a window")
     if not mask and vs[2] == ks[2] and d <= 128:
         # Full tiles at D=64 share 8 keys per 8-lane group across 4 queries.
-        var t, s = shape[1], ks[1]
         comptime if _WIDE_CPU:
             # Reuse each 16-key slice across eight host queries and
             # transpose that schedule for the key and value gradients.
-            if not q.node[].device.is_gpu and not causal and min(t, s) >= 128 and t % 16 == s % 16 == 0:
+            if not q.node[].device.is_gpu and not causal and s == ks[1] and min(t, s) >= 128 and t % 16 == s % 16 == 0:
                 if d == 32:
                     return online[32, 8, 8, host_panels=True](q, k, v, causal, window, heads, causal_block_size)
                 if d == 64:
                     return online[64, 8, 8, host_panels=True](q, k, v, causal, window, heads, causal_block_size)
         if d == 64 and not causal and t % 64 == s % 128 == 0 and min(t, s) >= (512 if q.node[].device.is_gpu else 1024):
-            return online[64, 4](q, k, v, causal, window, heads, causal_block_size)
+            return online[64, 4](q, k, v, causal, window, heads, causal_block_size, s)
         comptime for i in range(3):
             comptime width = 32 << i
             if d == width:
-                return online[width](q, k, v, causal, window, heads, causal_block_size)
-        return online[0](q, k, v, causal, window, heads, causal_block_size)
-    if causal or heads > 1:
-        raise Error("causal or grouped attention needs equal head widths up to 128 and no explicit mask")
+                return online[width](q, k, v, causal, window, heads, causal_block_size, s)
+        return online[0](q, k, v, causal, window, heads, causal_block_size, s)
+    if causal or heads > 1 or prefix:
+        raise Error("cached, causal or grouped attention needs equal head widths up to 128 and no explicit mask")
     var scale = 1 / sqrt(Float64(shape[2]))
     var scores = q.matmul(k, transpose_b=True) * scale
     if case .some(bias) = mask:
@@ -460,7 +525,7 @@ def dropout(x: F32, p: Float64, *, training: Bool, seed: UInt64) raises -> F32:
     var outp = F32.unsafe_empty(x.device(), x.shape())
     var src, dst = x.unsafe_ptr(), outp.unsafe_ptr()
     var threshold, scale = UInt64(ceil(p * Float64(1 << 53))), Float32(1 / (1 - p))
-    var save = not x.node[].device.is_gpu and x.requires_grad() and not x.node[].device._state[].no_grad and x.numel() <= 1 << 18
+    var save = not x.node[].device.is_gpu and x.requires_grad() and x.node[].device.grad_enabled() and x.numel() <= 1 << 18
 
     def body[w: Int, al: Int = 1](c: Coord) {var}:
         var i = Int(c[0])

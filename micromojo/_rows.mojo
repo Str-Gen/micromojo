@@ -49,7 +49,7 @@ def normalize[kind: Int](x: F, eps: Float64 = 0) raises -> F:
     var rows = x.numel() // cols
     var y = F.unsafe_empty(x.device(), x.shape())
     comptime probability = kind == LOG_PROBS or kind == PROBS
-    var save = not probability and x.requires_grad() and not x.node[].device._state[].no_grad
+    var save = not probability and x.requires_grad() and x.node[].device.grad_enabled()
     var stats = F.unsafe_empty(x.device(), [rows]) if save else y.copy()
     var src, dst, inv = x.unsafe_ptr(), y.unsafe_ptr(), stats.unsafe_ptr()
     var epsilon, factor = Float32(eps), Float32(1) if kind == L2 else 1 / Float32(cols)
@@ -111,7 +111,7 @@ def nll(x: F, labels: I) raises -> F:
     if x.device() != labels.device() or not rows or not cols:
         raise Error("cross entropy needs nonempty logits and labels on one device")
     var losses = F.unsafe_empty(x.device(), [rows])
-    var save = x.requires_grad() and not x.node[].device._state[].no_grad
+    var save = x.requires_grad() and x.node[].device.grad_enabled()
     var stats = F.unsafe_empty(x.device(), [rows, 2]) if save else losses.copy()
     var src, target = x.unsafe_ptr(), labels.unsafe_ptr()
     var dst, cache = losses.unsafe_ptr(), stats.unsafe_ptr()

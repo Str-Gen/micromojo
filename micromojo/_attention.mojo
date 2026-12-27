@@ -171,15 +171,16 @@ def _host_forward[d: Int, pack: Int](
 
 
 def online[width: Int, pack: Int = 1, reverse_pack: Int = min(2, pack), host_panels: Bool = False](
-    q: F, k: F, v: F, causal: Bool, window: Int, heads: Int, causal_block_size: Int,
+    q: F, k: F, v: F, causal: Bool, window: Int, heads: Int, causal_block_size: Int, prefix: Int = 0,
 ) raises -> F:
     """Adjacent queries reuse keys and values on full, unmasked tiles."""
-    var t, s = q.node[].shape[1], k.node[].shape[1]
+    var t, stride = q.node[].shape[1], k.node[].shape[1]
+    var s = prefix if prefix else stride
     comptime capacity = width if width else 128
     var d = width if width else q.node[].shape[2] // heads
     var kv_heads, rows = k.node[].shape[2] // d, q.numel() // d
     var scale = Float32(1 / sqrt(Float64(d)))
-    var tracked = not q.node[].device._state[].no_grad and (q.requires_grad() or k.requires_grad() or v.requires_grad())
+    var tracked = q.node[].device.grad_enabled() and (q.requires_grad() or k.requires_grad() or v.requires_grad())
     var y = F.unsafe_empty(q.device(), q.shape())
     # Save the maximum and reciprocal denominator separately for accuracy at
     # large score offsets. The third slot holds dot(dY,Y) during backward.
@@ -194,7 +195,7 @@ def online[width: Int, pack: Int = 1, reverse_pack: Int = min(2, pack), host_pan
         var group, rank = divmod(lane, team)
         comptime tile = 16 if lanes == 1 and width and (pack == 1 or _WIDE_CPU) else (8 if pack > 1 else 4)
         var col = rank * w
-        var pos, base, first = _pair[pack, lanes](row, rows // pack, t, heads, s, kv_heads, causal and not window)
+        var pos, base, first = _pair[pack, lanes](row, rows // pack, t, heads, stride, kv_heads, causal and not window)
         var lo, hi = 0, s
         if pack == 1 and causal:
             lo, hi = _causal_range[False](pos, t, s, window, causal_block_size)
@@ -255,7 +256,8 @@ def online[width: Int, pack: Int = 1, reverse_pack: Int = min(2, pack), host_pan
         _ = panel^
     else:
         if not try_tiled[width, False](
-            q, k, v, y, y, y, y, stats, heads, causal=causal, window=window, group=causal_block_size, write=True, second=tracked,
+            q, k, v, y, y, y, y, stats, heads, causal=causal, window=window, group=causal_block_size,
+            write=True, second=tracked, prefix=s,
         ):
             q.node[].device.rows[block_threshold=8192](rows // pack, d * (min(window, s) if window else s), forward)
     if not tracked:

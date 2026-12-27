@@ -2,9 +2,9 @@
 
 from std.math import sqrt
 from micromojo import gpu_target_available
-from std.testing import assert_equal, assert_raises
+from std.testing import assert_equal, assert_raises, assert_true
 from micromojo import Device, RNG, Tensor
-from micromojo.nn import log_softmax, scaled_dot_product_attention
+from micromojo.nn import KVCache, log_softmax, scaled_dot_product_attention
 
 comptime F = Tensor[.float32]
 
@@ -134,7 +134,53 @@ def compare(
                     _ = inputs[i].grad()
 
 
+def prefix(d: Device, width: Int, t: Int, s: Int) raises:
+    """Keep distinct batch strides, including partial, grouped and tiled attention."""
+    var rng = RNG(455)
+    var k = rng.uniform([2, s, 2 * width], -1, 1, d)
+    var v = rng.uniform(k.shape(), -1, 1, d)
+    var q = rng.uniform([2, t, 4 * width], -1, 1, d)
+    var cache = KVCache(2, s + 3, 2 * width, d)
+    with assert_raises():
+        cache.append(k, v)
+    with assert_raises():
+        _ = cache.attend(q.detach(), heads=4)
+    assert_true(d.grad_enabled())
+    with d.no_grad():
+        assert_true(not k.device().grad_enabled())
+        cache.append(k.narrow(1, 0, t), v.narrow(1, 0, t))
+        assert_equal(len(cache), t)
+        var short = cache.attend(q, heads=4, causal=True, window=3)
+        close(short, scaled_dot_product_attention(
+            q, k.narrow(1, 0, t), v.narrow(1, 0, t), heads=4, causal=True, window=3,
+        ))
+        with assert_raises():
+            cache.append(k, v)
+        with assert_raises():
+            cache.append(k, v.select(1, 0))
+        assert_equal(len(cache), t)
+        cache.append(k.narrow(1, t, s - t), v.narrow(1, t, s - t))
+        assert_equal(len(cache), s)
+        close(cache.attend(q, heads=4), scaled_dot_product_attention(q, k, v, heads=4))
+        close(cache.attend(q, heads=4, causal=True, causal_block_size=5),
+              scaled_dot_product_attention(q, k, v, heads=4, causal=True, causal_block_size=5))
+        with assert_raises():
+            _ = cache.attend(F.full([2, s + 1, 4 * width], 0, d), heads=4, causal=True)
+        cache.reset()
+        # A stale prefix must have no influence after reset.
+        cache.append(v.narrow(1, 0, 1), k.narrow(1, 0, 1))
+        close(cache.attend(q, heads=4), scaled_dot_product_attention(
+            q, v.narrow(1, 0, 1), k.narrow(1, 0, 1), heads=4,
+        ))
+    assert_true(d.grad_enabled())
+    with assert_raises():
+        _ = cache.attend(q, heads=4)
+
+
 def check(device: Device) raises:
+    prefix(device, 7, 5, 23)
+    prefix(device, 32, 257, 353)
+    prefix(device, 64, 256, 384)
     single_key(device)
     compare(device, 1, 1, 4, False)
     compare(device, 5, 7, 9, False)

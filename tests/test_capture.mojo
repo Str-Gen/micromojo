@@ -3,7 +3,7 @@
 from micromojo import gpu_target_available
 from std.testing import assert_equal, assert_raises
 from micromojo import AdamW, Device, RNG, Tensor, cross_entropy
-from micromojo.nn import gelu
+from micromojo.nn import KVCache, gelu, scaled_dot_product_attention
 
 comptime F = Tensor[.float32]
 
@@ -73,6 +73,35 @@ def check_packing(d: Device) raises:
         assert_equal(z.values(), List[Float32](length=z.numel(), fill=expected))
 
 
+def check_prefix(d: Device) raises:
+    var rng = RNG(213)
+    var q = rng.uniform([2, 3, 32], -1, 1, d)
+    var k = rng.uniform([2, 7, 16], -1, 1, d)
+    var v = rng.uniform(k.shape(), -1, 1, d)
+    var early = F.full(q.shape(), 0, d)
+    var late = F.full(q.shape(), 0, d)
+
+    def decode() raises {imm}:
+        with d.no_grad():
+            var cache = KVCache(2, 9, 16, d)
+            cache.append(k.narrow(1, 0, 5), v.narrow(1, 0, 5))
+            early.assign(cache.attend(q, heads=4, causal=True))
+            cache.append(k.narrow(1, 5, 2), v.narrow(1, 5, 2))
+            late.assign(cache.attend(q, heads=4))
+
+    var graph = d.capture(decode)
+    with d.no_grad():
+        for _ in range(3):
+            k.assign(k * -0.75)
+            v.assign(v + 0.125)
+            graph.replay()
+            var ref_early = scaled_dot_product_attention(
+                q, k.narrow(1, 0, 5), v.narrow(1, 0, 5), heads=4, causal=True,
+            )
+            assert_equal(early.values(), ref_early.values())
+            assert_equal(late.values(), scaled_dot_product_attention(q, k, v, heads=4).values())
+
+
 def main() raises:
     def empty() raises {imm}:
         pass
@@ -111,5 +140,6 @@ def main() raises:
         assert_equal(cell.item(), Float32(19))
         # Also exercise natural destruction of the graph and device cache.
         check_packing(d)
+        check_prefix(d)
         check[.float32](d)
         check[.bfloat16](d)

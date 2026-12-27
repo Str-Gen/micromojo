@@ -543,7 +543,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         *, vjp: Optional[VJP[Self.dtype]] = None, var indices: Optional[ArcPointer[_Node[.int32]]] = None,
     ) -> Self:
         ref n = res.node[]
-        if not n.device._state[].no_grad:
+        if n.device.grad_enabled():
             for p in parents:
                 n.tracked = n.tracked or p.requires_grad()
         if n.tracked:

@@ -130,7 +130,8 @@ to the same accelerator stream and raises on a CPU device. Complete work
 on that stream before reusing borrowed storage.
 Copies of a device share stream, inference mode and optional storage cache.
 For inference with trainable weights, `with device.no_grad():` suppresses
-new graph edges and saved tensors. Set `training=False` separately on
+new graph edges and saved tensors. `device.grad_enabled()` stays false
+until the outermost scope ends. Set `training=False` separately on
 stateful or stochastic layers. `item()` and `values()` synchronize and
 copy to the host. Keep them out of the training loop when measuring speed.
 
@@ -359,6 +360,28 @@ all patches, actions and state tokens in one frame interact while hiding
 future frames. Suffixes can start midway through a frame, and the final
 frame can be partial. Blocks larger than one exclude sliding windows.
 Both passes compute row bounds directly, with no dense mask.
+
+For inference with a growing prefix, allocate `KVCache` from
+`micromojo.nn`. This example holds up to 512 tokens in each of two
+sequences, with two KV heads of width 32 and four query heads of width 32.
+
+```mojo
+from micromojo.nn import KVCache
+
+var cache = KVCache(2, 512, 64, device)
+with device.no_grad():
+    cache.append(k, v)             # each [2, S, 64]
+    var y = cache.attend(q, heads=4, causal=True)  # q [2, T, 128]
+```
+
+Each append writes only the new rows on the cache's device and stream.
+The attention bounds use the current `len(cache)`, including for causal
+windows and whole-frame attention. Appending beyond the capacity raises
+an error. `cache.reset()` makes the prefix empty and retains its storage.
+Inside a device graph, each append offset and attention length is fixed
+at capture. Record the entire sequence of appends when replaying a rollout.
+For gradients through earlier steps, concatenate the tensors with
+`Tensor.cat` so the earlier keys and values remain in the graph.
 
 For equal head widths up to 128 and no explicit mask, the kernel maintains
 a running maximum, normalizer and weighted output in small tiles. It saves

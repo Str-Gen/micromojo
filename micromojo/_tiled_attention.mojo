@@ -95,7 +95,7 @@ def _accumulate[d: Int, r: Int, columns: Int](
 
 def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Bool, depth: Int = d](
     q: _Read, k: _Read, v: _Read, y: _Read, g: _Read, dst: _Write, dv: _Write, stats: _Write,
-    t: Int64, s: Int64, h: Int64, kv: Int64, write: Int32, second: Int32, group: Int64, window: Int64,
+    t: Int64, s: Int64, stride: Int64, h: Int64, kv: Int64, write: Int32, second: Int32, group: Int64, window: Int64,
 ):
     # A block owns size output rows of one head. A team of d/4 lanes
     # updates r rows of four output features per lane. The extra four
@@ -124,7 +124,7 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Boo
         index, head = divmod(tile, sources)
     var start = index * size
     var base = (batch * outer + start) * sources + head
-    var first = batch * inner * targets + head * targets // sources
+    var first = batch * Int(t if by_key else stride) * targets + head * targets // sources
     var row = thread_idx.x // team * r
     var lane = thread_idx.x % team
     var a = stack_allocation[size * pitch, Float32, address_space=.shared, alignment=16]()
@@ -248,7 +248,7 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Boo
 
 def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
     q: F, k: F, v: F, y: F, g: F, dst: F, dv: F, stats: F, heads: Int, *,
-    causal: Bool, window: Int, group: Int, write: Bool, second: Bool,
+    causal: Bool, window: Int, group: Int, write: Bool, second: Bool, prefix: Int = 0,
 ) raises -> Bool:
     """Select a row tile while keeping the score reduction order in both VJPs.
 
@@ -258,7 +258,9 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
     comptime if d not in (32, 64) or not gpu_target_available():
         return False
     elif default_accelerator()._is_sm_8x_or_newer():
-        if not q.node[].device.is_gpu or min(q.node[].shape[1], k.node[].shape[1]) < 128 or 0 < window < d:
+        var t, stride = q.node[].shape[1], k.node[].shape[1]
+        var s = prefix if prefix else stride
+        if not q.node[].device.is_gpu or min(t, s) < 128 or 0 < window < d:
             return False
         var gpu = q.device().gpu_context().device()
         # Two full streamed pairs take 68 KiB. At most 33 KiB
@@ -269,7 +271,6 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
                 return False
         var sms = gpu.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
         var rows = q.numel() // d
-        var t, s = q.node[].shape[1], k.node[].shape[1]
         var kv = k.node[].shape[2] // d
         var min_rows = 8 if d == 64 else 16
         comptime if default_accelerator()._is_sm_9x():
@@ -290,7 +291,8 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
             comptime size = teams * r
             q.device().gpu_context().enqueue_function[_kernel[d, size, r, backward, by_key, masked, depth]](
                 q.node[].buf[], k.node[].buf[], v.node[].buf[], y.node[].buf[], g.node[].buf[], dst.node[].buf[],
-                dv.node[].buf[], stats.node[].buf[], Int64(t), Int64(s), Int64(heads), Int64(kv), Int32(write), Int32(second),
+                dv.node[].buf[], stats.node[].buf[], Int64(t), Int64(s), Int64(stride), Int64(heads), Int64(kv),
+                Int32(write), Int32(second),
                 Int64(group), Int64(window), grid_dim=tiles(size), block_dim=teams * (d // 4),
                 shared_mem_bytes=16 * depth * (d + 4),
             )
