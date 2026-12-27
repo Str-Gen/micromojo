@@ -13,25 +13,24 @@ from reference import sampler
 from run_lejepa import SKETCHES, WIDTH
 
 
-def measure(args, count):
+def problem(args, dtype=torch.float32):
+    """Keep the original FP32 inputs, positions and initial parameters for the FP64 audit."""
     b = args.batch
     uniform = sampler(712)
-    graph = args.engine.endswith("graph")
-    compiled = args.engine == "compile-graph"
     images = torch.tensor(uniform((b, 16, 16, 3), 1), device="cuda")
     views = torch.stack((images, images.flip(2) * 0.8 + 0.1))
-    patches = views.reshape(2 * b, 4, 4, 4, 4, 3).transpose(2, 3).reshape(2 * b, 16, 48)
-    pos = positions(4, WIDTH, target="cuda")
+    patches = views.reshape(2 * b, 4, 4, 4, 4, 3).transpose(2, 3).reshape(2 * b, 16, 48).to(dtype)
+    pos = positions(4, WIDTH, target="cuda").to(dtype)
     if args.crops:
         crops = torch.stack([images[:, r:r + 8, c:c + 8] for r in (0, 8) for c in (0, 4, 8)])
-        small = crops.reshape(6 * b, 2, 4, 2, 4, 3).transpose(2, 3).reshape(6 * b, 4, 48)
-        local_pos = positions(2, WIDTH, target="cuda")
+        small = crops.reshape(6 * b, 2, 4, 2, 4, 3).transpose(2, 3).reshape(6 * b, 4, 48).to(dtype)
+        local_pos = positions(2, WIDTH, target="cuda").to(dtype)
 
     def parameter(rows, cols):
-        return torch.tensor(uniform((rows, cols), 1 / np.sqrt(rows)), device="cuda", requires_grad=True)
+        return torch.tensor(uniform((rows, cols), 1 / np.sqrt(rows)), device="cuda", dtype=dtype, requires_grad=True)
 
     def linear(inputs, outputs):
-        return [torch.tensor(uniform(shape, 1 / np.sqrt(inputs)), device="cuda", requires_grad=True)
+        return [torch.tensor(uniform(shape, 1 / np.sqrt(inputs)), device="cuda", dtype=dtype, requires_grad=True)
                 for shape in ((outputs, inputs), (outputs,))]
 
     patch = parameter(48, WIDTH)
@@ -40,13 +39,11 @@ def measure(args, count):
     up = linear(WIDTH, 2 * WIDTH)
     down = linear(2 * WIDTH, WIDTH)
     params = [patch, *enc, *up, *down]
-    opt = torch.optim.AdamW(params, lr=1e-4, fused=True, capturable=graph)
-    t = torch.linspace(0, 3, 17, device="cuda")
+    t = torch.linspace(0, 3, 17, device="cuda", dtype=dtype)
     gaussian = torch.exp(-0.5 * t.square())
     weights = gaussian * (6 / 16)
     weights[0] *= 0.5
     weights[-1] *= 0.5
-    supplied = torch.empty((WIDTH, count), device="cuda")
 
     def compute(directions):
         h = norm(block(patches @ patch + pos, enc, heads=2)).mean(1)
@@ -62,6 +59,16 @@ def measure(args, count):
         penalty = ((real.square() + imag.square()) @ weights).mean() * b
         return consistency, penalty, 0.95 * consistency + 0.05 * penalty
 
+    return params, compute
+
+
+def evaluate(args, count):
+    """Collect both checked states, or time the requested implementation."""
+    graph = args.engine.endswith("graph")
+    compiled = args.engine == "compile-graph"
+    params, compute = problem(args)
+    opt = torch.optim.AdamW(params, lr=1e-4, fused=True, capturable=graph)
+    supplied = torch.empty((WIDTH, count), device="cuda")
     advance = opt.step
     if compiled:
         compute = torch.compile(compute, dynamic=False, fullgraph=True)
@@ -101,6 +108,7 @@ def measure(args, count):
 
     if args.check:
         previous = None
+        states = []
         for index in (1, 2):
             data = np.fromfile(args.check / f"{count}-{index}.bin", np.float32)
             directions = data[:WIDTH * count].reshape(WIDTH, count)
@@ -117,12 +125,8 @@ def measure(args, count):
             actual = data[WIDTH * count:]
             if ref.shape != actual.shape or not np.isfinite(ref).all() or not np.isfinite(actual).all():
                 raise ValueError("invalid LeJEPA snapshot")
-            error = np.abs(actual - ref)
-            bad = np.count_nonzero(error > 2e-5 + 2e-4 * np.abs(ref))
-            print(count, index, error.size, bad, error.max(), *error[:3], error[3:].max(), sep=",", flush=True)
-            if bad:
-                raise ValueError(f"{bad} LeJEPA values outside FP32 tolerances at {count} directions")
-        return
+            states.append((actual, ref))
+        return states
 
     for _ in range(1 if graph else 4):
         result = run()
@@ -139,6 +143,17 @@ def measure(args, count):
     if torch.equal(first, result[0]) or not torch.isfinite(result[-1]):
         raise ValueError("unchanged directions or nonfinite final loss")
     print(count, "train", "loss", result[-1].item(), sep=",", flush=True)
+
+
+def measure(args, count):
+    states = evaluate(args, count)
+    if args.check:
+        for index, (actual, ref) in enumerate(states, 1):
+            error = np.abs(actual - ref)
+            bad = np.count_nonzero(error > 2e-5 + 2e-4 * np.abs(ref))
+            print(count, index, error.size, bad, error.max(), *error[:3], error[3:].max(), sep=",", flush=True)
+            if bad:
+                raise ValueError(f"{bad} LeJEPA values outside FP32 tolerances at {count} directions")
 
 
 if __name__ == "__main__":
