@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 CASES = {"partial": 360, "aligned": 297, "narrow": 203}
+ALIGNED = {"aligned": CASES["aligned"]}
 MIXED = {"bf16-partial": 240, "bf16-aligned": 240, "bf16-odd": 120}
 PATCHES = {name.replace("bf16", "fp32"): count for name, count in MIXED.items()}
 REDUCTIONS = {"reduction": 288}
@@ -33,7 +34,7 @@ def sweep(path, binaries, groups=CASES):
                     file.flush()
 
 
-def report(path):
+def report(path, expected=None):
     timings = defaultdict(lambda: defaultdict(dict))
     with gzip.open(path, "rt") as file:
         reader = csv.reader(file)
@@ -54,7 +55,7 @@ def report(path):
     first, *rest = timings
     cases = timings[first].keys()
     counts = Counter(key[0] for key in cases)
-    if counts not in (CASES, MIXED, PATCHES, REDUCTIONS, EDGES, RAGGED):
+    if counts not in (CASES, ALIGNED, MIXED, PATCHES, REDUCTIONS, EDGES, RAGGED) or (expected and counts != expected):
         raise ValueError("missing or unexpected shapes")
     summary = {}
     for build, rows in timings.items():
@@ -77,6 +78,8 @@ if __name__ == "__main__":
     parser.add_argument("archive", type=Path)
     parser.add_argument("--binaries", type=Path, nargs="+", help="create a fresh archive with the baseline first")
     grid = parser.add_mutually_exclusive_group()
+    grid.add_argument("--aligned", dest="groups", action="store_const", const=ALIGNED,
+                      help="repeat only the aligned group from the main FP32 grid")
     grid.add_argument("--bf16", dest="groups", action="store_const", const=MIXED,
                       help="measure BF16 patch projections including packing")
     grid.add_argument("--patches", dest="groups", action="store_const", const=PATCHES,
@@ -91,7 +94,8 @@ if __name__ == "__main__":
     if args.binaries:
         if len(args.binaries) < 2 or len({p.name for p in args.binaries}) != len(args.binaries):
             parser.error("provide at least two binaries with distinct file names")
-        sweep(args.archive, args.binaries, args.groups or CASES)
+        args.groups = args.groups or CASES
+        sweep(args.archive, args.binaries, args.groups)
     elif args.groups:
         parser.error("choose a grid only for new measurements with --binaries")
-    report(args.archive)
+    report(args.archive, args.groups)
