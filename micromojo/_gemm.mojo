@@ -285,6 +285,21 @@ def _multiply_tile[transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size
         comptime if not pipelined:
             barrier()
 
+    # Write each extra team's four rows together. Adjacent lanes
+    # exchange aligned vectors and all four rows share one barrier.
+    var sums = stack_allocation[max(1, (groups - 1) * size * size), Float32, address_space=.shared, alignment=16]()
+    comptime if groups > 1:
+        comptime assert edge == cols_per_lane == 4
+        if part:
+            comptime for i in range(4):
+                comptime p = i * 4
+                var value = _Vec(acc[p], acc[p + 1], acc[p + 2], acc[p + 3])
+                var at = (part - 1) * size * size + (i * threads + tid) * 4
+                sums.unsafe_offset(at).unsafe_store[alignment=16](value)
+        barrier()
+        if part:
+            return
+
     # The tail writes dense zero-padded partials. Other blocks apply
     # alpha and beta directly to the valid region of their output tile.
     comptime for i in range(edge):
@@ -293,12 +308,13 @@ def _multiply_tile[transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size
             var col = b_off + g * 16
             comptime p = i * cols_per_lane + g * 4
             var value = _Vec(acc[p], acc[p + 1], acc[p + 2], acc[p + 3])
-            comptime if groups > 1:
-                value = _merge[groups, threads, 4](value)
-            if not part and piece >= 0:
+            comptime for j in range(groups - 1):
+                var at = j * size * size + (i * threads + tid) * 4
+                value += sums.unsafe_offset(at).unsafe_load[width=4, alignment=16]()
+            if piece >= 0:
                 var index = (piece * size + r) * size + col
                 partial.unsafe_offset(index).unsafe_store[alignment=16](value)
-            elif not part and row0 + r < rows and col0 + col < cols:
+            elif row0 + r < rows and col0 + col < cols:
                 var index = c_base + (row0 + r) * cols + col0 + col
                 _store4[vec](c, index, col0 + col, cols - col0 - col, value * alpha, beta, prior)
 
