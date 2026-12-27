@@ -11,6 +11,7 @@ pixi run --locked test-cpu          # explicit accelerator-free build
 pixi run --locked test-package      # isolated compiled consumers
 pixi run --locked ramp -- cpu
 pixi run --locked ramp -- gpu       # requires a GPU
+pixi run --locked ramp -- gpu 38 42 49
 pixi run --locked ramp -- gpu jepa  # just the 14 visual prediction probes
 pixi run --locked ramp -- gpu jepa 49 58 59
 pixi run --locked bench-jepa -- replay 24 14 4 selected
@@ -572,6 +573,15 @@ synthetic probes by the capabilities they add. Each runs forward, backward
 and two AdamW updates. `pixi run --locked ramp` requires a GPU.
 `pixi run --locked ramp -- cpu` runs the same probes on the host. Neither
 needs a dataset or Python framework.
+
+Append distinct probe numbers from 1 to 59 after the device to run a
+subset. For example, `pixi run --locked ramp -- cpu 41 42 43 49` runs
+the online attention reference, causal and windowed attention, then
+two-block I-JEPA. Probes run in table order. The ramp still initializes
+earlier models that share a random stream so each selected probe sees
+the same inputs and initial weights. Only selected probes run their
+checks and updates. `pixi run --locked test-ramp-selection -- gpu`
+compares both updates and gradient checks with a complete GPU run.
 
 | Probes | Models / layers tested separately | Objective / new capability |
 |---|---|---|
