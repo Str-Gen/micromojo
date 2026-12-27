@@ -98,7 +98,7 @@ def _operands[dt: DType, whole: Bool](
 
 
 @__llvm_metadata(MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(_THREADS)))
-def _mma[bm: Int, bk: Int, stages: Int](
+def _mma[bm: Int, bk: Int, stages: Int, whole: Bool](
     scratch: _Input, bias: _Input, stride: Int64,
     c: MutPointer[Float32, MutUntrackedOrigin],
     rows: Int64, cols: Int64, depth: Int64,
@@ -135,17 +135,20 @@ def _mma[bm: Int, bk: Int, stages: Int](
     comptime for i in range(side // 8):
         comptime for j in range(side // 8):
             var r, s = row + i * 8, col + j * 8
-            if r < m and s < n:
+            if whole or (r < m and s < n):
                 comptime frag = j * (side // 16) + i // 2
                 var pair = acc.load[width=2]((frag, (i % 2) * 2))
-                var index = block_idx.z * m + r
-                if stride >= 0:
-                    pair += _load[2, False](bias.unsafe_offset(index * Int(stride)), 0, n, s)
-                # SAFETY: handle a single trailing column without overstore.
-                var out = c.unsafe_offset(index * n + s)
-                if n % 2 == 0:
+                var index = (block_idx.z * m + r) * n
+                var start = index if stride > 0 else 0
+                var out = c.unsafe_offset(index + s)
+                if whole or n % 2 == 0:
+                    if stride >= 0:
+                        pair += bias.unsafe_offset(start + s).unsafe_load[width=2, alignment=8]()
                     out.unsafe_store[alignment=8](pair)
                 else:
+                    # SAFETY: the last odd column has only one valid lane.
+                    if stride >= 0:
+                        pair += _load[2, False](bias.unsafe_offset(start), 0, n, s)
                     _store[2](out, 0, n - s, 0, pair)
 
 
@@ -265,13 +268,19 @@ def _product(
             hopper(ctx, pair[], c, extra[], stride, m, n, depth, ceildiv(m, tile) * tile)
             return
 
-    def launch[side: Int]() raises {imm}:
+    def issue[side: Int, whole: Bool]() raises {imm}:
         comptime chunk, stages = (32, 4) if side >= 96 else (_K, _STAGES)
-        ctx.enqueue_function[_mma[side, chunk, stages]](
+        ctx.enqueue_function[_mma[side, chunk, stages, whole]](
             pair[], extra[], stride, c, Int64(m), Int64(n), Int64(depth),
             grid_dim=(ceildiv(n, side), ceildiv(m, side), batches), block_dim=_THREADS,
             shared_mem_bytes=4 * side * chunk * stages,
         )
+
+    def launch[side: Int]() raises {imm}:
+        if m % side == n % side == 0:
+            issue[side, True]()
+        else:
+            issue[side, False]()
 
     comptime info = DeviceContext[].default_device_info
     comptime if default_accelerator()._is_sm_8x() and info.shared_memory_per_multiprocessor >= 128 * 1024:
@@ -280,7 +289,7 @@ def _product(
         if m % 128 == n % 128 == m % tile == n % tile == 0:
             var blocks = m // 128 * (n // 128) * batches
             if (depth >= 1024 and 2 * blocks >= 3 * info.sm_count) or (depth >= 512 and blocks >= 5 * info.sm_count):
-                return launch[128]()
+                return issue[128, True]()
     comptime for side in range(32, 97, 32):
         if tile == side:
             return launch[side]()
