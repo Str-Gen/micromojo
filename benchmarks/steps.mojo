@@ -87,11 +87,18 @@ struct Workload(Movable):
             h = scaled_dot_product_attention(
                 project(w[0]), project(w[1]), project(w[2]), causal=True, heads=4,
             ).reshape([-1, 128])
-        var residual = x.reshape([-1, 128]) + h.matmul[COMPUTE](w[3])
+
+        def project_add(v: F, weight: F, var skip: F) raises -> F:
+            # The original package only accepted a column bias.
+            comptime if is_defined["FUSE_RESIDUAL"]():
+                return v.matmul[COMPUTE](weight, bias=skip^)
+            return skip + v.matmul[COMPUTE](weight)
+
+        var residual = project_add(h, w[3], x.reshape([-1, 128]))
         var z = rms_norm(residual)
         var up = z.matmul[COMPUTE](w[4])
         var gate = z.matmul[COMPUTE](w[5])
-        return (residual + swiglu(up, gate).matmul[COMPUTE](w[6])).reshape(x.shape())
+        return project_add(swiglu(up, gate), w[6], residual^).reshape(x.shape())
 
     def prediction(self, scores: F) raises -> F:
         return scores.add_relu(self.x) if self.name == "block" else scores.copy()

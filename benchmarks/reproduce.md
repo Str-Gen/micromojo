@@ -130,6 +130,12 @@ checks. A discrepancy in the loss, gradients, either moment or parameters
 still fails the audit. The suite tests individual BF16 products against
 a bit-level oracle.
 
+The decoder in the [training ramp](../examples/ramp_models.mojo) passes
+its residuals directly to the projections. For the same optimization in
+`steps.mojo` and `replay.mojo`, add `-D FUSE_RESIDUAL=1` to both builds.
+The benchmark defaults to a separate add to allow the historical
+comparisons against revisions that only support column biases.
+
 ## What counts as one step
 
 [Mojo](steps.mojo) and [Python](reference.py) draw the same SplitMix64
