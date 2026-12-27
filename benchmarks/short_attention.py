@@ -30,7 +30,7 @@ def sweep(path, binaries, boundary):
                         writer.writerow([trial, exe.name, *row])
 
 
-def report(path, sms=None, boundary=False):
+def report(path, sms=None, boundary=False, control=None):
     runs = defaultdict(lambda: defaultdict(dict))
     with gzip.open(path, "rt") as file:
         reader = csv.reader(file)
@@ -46,7 +46,11 @@ def report(path, sms=None, boundary=False):
             data[slot] = x
     if len(runs) < 2:
         raise ValueError("need a control and at least one other build")
-    control, *others = runs
+    if control is None:
+        control = next(iter(runs))
+    if control not in runs:
+        raise ValueError(f"unknown control {control}, expected one of {list(runs)}")
+    others = [name for name in runs if name != control]
     shapes = {shape for shape, _ in runs[control]}
     expected = {(shape, mode) for shape in shapes for mode in ("infer", "vjp")}
     count = 330 if boundary else 448
@@ -72,6 +76,9 @@ def report(path, sms=None, boundary=False):
         b, q, k, h, d = shape
         if boundary:
             groups.append(f"d{d}")
+            if d == 32:
+                blocks = b * h * ((q + 15) // 16)
+                groups.append("one-wave" if blocks <= 82 else "extra-wave")
         elif sms:
             # Two 32-channel query rows count as one 64-channel row.
             work = b * q * h * d if 24 <= q <= k and k >= 32 else 0
@@ -97,6 +104,7 @@ if __name__ == "__main__":
     grid = parser.add_mutually_exclusive_group()
     grid.add_argument("--sms", type=int, help="group by equivalent 64-channel query rows per SM")
     grid.add_argument("--boundary", action="store_true", help="use 330 short grids near the 82-SM cutoff")
+    parser.add_argument("--control", help="compare against this build (default is the first in the archive)")
     parser.add_argument("--binaries", type=Path, nargs="+", help="measure these builds before reporting")
     args = parser.parse_args()
     if args.sms is not None and args.sms < 1:
@@ -105,4 +113,4 @@ if __name__ == "__main__":
         if len(args.binaries) < 2 or len(set(p.name for p in args.binaries)) != len(args.binaries):
             parser.error("use at least two binaries with distinct names")
         sweep(args.archive, args.binaries, args.boundary)
-    report(args.archive, args.sms, args.boundary)
+    report(args.archive, args.sms, args.boundary, args.control)
