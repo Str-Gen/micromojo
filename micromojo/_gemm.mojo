@@ -7,6 +7,7 @@ has its two stored dimensions exchanged. MAX may select a platform library.
 from std.math import align_up, ceildiv
 from std.algorithm import tile
 from std.sys import simd_width_of
+from std.sys.compile import optimization_level
 from std.runtime import parallelism_level
 from max.gpu.host.info import default_accelerator
 from std.memory import ArcPointer, stack_allocation
@@ -781,7 +782,7 @@ def _outer[single: Bool, transpose_a: Bool = True](
             tile[[8 * w, 4 * w, w, 1], [1]](t * stride, 0, min(n, (t + 1) * stride), 1, work)
         elif not transpose_a:
             var i, j = divmod(t, across)
-            tile[[2 * w, w], [12, 6, 1]](
+            tile[[2 * w, w, 1], [12, 6, 1]](
                 j * stride, i * rows, min(n, (j + 1) * stride), min(m, (i + 1) * rows), work
             )
         else:
@@ -795,6 +796,21 @@ def cpu_gemm[transpose_a: Bool, transpose_b: Bool](
     m: Int, n: Int, k: Int, batches: Int = 1,
 ) raises:
     """Compute `c = op(a) @ op(b)` with MAX's matmul or a direct tile."""
+    comptime if not gpu_target_available() and Int(optimization_level) == 0:
+        # MAX 26.8's matmul resolves a default accelerator even on a CPU-only
+        # debug build. Use the direct tile and only transpose B if needed.
+        if n:
+            var right = List[Float32](unsafe_uninit_length=n * k if transpose_b else 0)
+            for i in range(batches):
+                var src = b.unsafe_offset(i * k * n)
+                comptime if transpose_b:
+                    _transpose_into(device, src, right.unsafe_ptr(), n, k)
+                _outer[False, transpose_a](
+                    device, a.unsafe_offset(i * m * k), right.unsafe_ptr() if transpose_b else src,
+                    c.unsafe_offset(i * m * n), m, n, k,
+                )
+            _ = right^
+        return
     comptime if simd_width_of[DType.float32]() < 8:
         # Keep a single query on the library GEMM path, including a batch of one.
         if m == 1 and 16384 <= n * k < 1 << 22:

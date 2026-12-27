@@ -14,6 +14,14 @@ def check(device: Device) raises:
     loss.backward()
     var expected: List[Float32] = [2, 4, 6]
     assert_equal(x.grad().values(), expected)
+
+    var y = Tensor[.float32]([1, 2, 3, 4, 5, 6], [2, 3], device, requires_grad=True)
+    var gram = y.matmul(y, transpose_b=True)
+    expected = [14, 32, 32, 77]
+    assert_equal(gram.values(), expected)
+    gram.sum().backward()
+    expected = [10, 14, 18, 10, 14, 18]
+    assert_equal(y.grad().values(), expected)
     print("Package consumer passed on", device.name())
 
 

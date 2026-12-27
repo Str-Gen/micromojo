@@ -126,7 +126,9 @@ struct Device(Copyable, Equatable):
             else:
                 raise Error("Mojo could not detect a GPU")
         else:
-            self._context = ArcPointer(_Context(DeviceContext.cpu()))
+            # Bind the host type before looking up the factory. At -O0
+            # the default context can try to resolve an accelerator named "none".
+            self._context = ArcPointer(_Context(DeviceContext.CPU.cpu()))
 
     def gpu_context(self) raises -> DeviceContext[]:
         """Return the active accelerator stream. Only valid on a GPU device."""
