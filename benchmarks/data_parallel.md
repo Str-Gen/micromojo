@@ -348,6 +348,14 @@ The maximum absolute difference from a full batch was below `3.09e-6`.
 The isolated gradient package consumer and the unequal local batch
 tests for both image objectives also passed.
 
+A [repeat at `86e73a9`](results/blackwell-image-pair-repeat.csv.gz)
+used another GPULab allocation with the same GPU model, pinned staging
+and 12 updates per window. The pair won five of 12 medians. At width
+128 and batch eight, the 64-patch median rose from 211 to 280 µs while
+the 2,304-patch median fell from 3,959 to 2,262 µs. All 72 checked
+updates kept the replicas bitwise equal and the largest difference
+from the unsplit run was below `2.99e-6`.
+
 ## Earlier H200 SXM measurements
 
 The original measurements used Flywheel from mojopps at
