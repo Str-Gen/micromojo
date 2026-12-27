@@ -180,6 +180,11 @@ def check(device: Device) raises:
         compare(device, 703, 173, 64, False, heads=8, kv=2)
         compare(device, 961, 213, 64, False, heads=8, kv=4)
         compare(device, 1137, 303, 64, False, heads=8, kv=1)
+        # On 108 SMs these partial tiles exercise the 64-, 80- and
+        # 96-row forward schedules. The key sweep shares pairs of heads.
+        compare(device, 353, 263, 64, False, heads=8, kv=4)
+        compare(device, 405, 321, 64, False, heads=8, kv=4)
+        compare(device, 553, 421, 64, False, heads=8, kv=4)
         # Tall backward tiles at high occupancy, including a partial
         # final tile, shared KV heads and unneeded output gradients.
         compare(device, 705, 177, 32, False, heads=8, kv=2)

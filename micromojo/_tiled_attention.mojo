@@ -8,7 +8,7 @@ from max.gpu import barrier, block_idx, grid_dim, thread_idx
 from max.gpu.memory import AddressSpace, async_copy, async_copy_commit_group, async_copy_wait_group, external_memory
 from max.gpu.primitives import warp
 from max.gpu.sync import syncwarp
-from max.gpu.host import DeviceAttribute
+from max.gpu.host import DeviceAttribute, DeviceContext
 from max.gpu.host.info import default_accelerator
 from .device import gpu_target_available
 from .tensor import Tensor
@@ -335,6 +335,48 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
                     if ceildiv(tiles(24), 3 * sms) < waves:
                         launch[3]()
                         return True
+        comptime if default_accelerator()._is_sm_8x() and (
+            DeviceContext[].default_device_info.shared_memory_per_multiprocessor >= 128 * 1024
+        ):
+            if not causal:
+                # Two pairs of 64-row panels can leave room for only one
+                # block per SM. Halve the panels for larger output tiles.
+                comptime if d == 64:
+                    if tiles(16) > sms:
+                        if tiles(24) <= sms:
+                            launch[3, depth=32 if backward else 64]()
+                            return True
+                        comptime if backward:
+                            var waves = ceildiv(tiles(32), sms)
+                            if ceildiv(tiles(24), sms) == waves:
+                                launch[3, depth=32]()
+                            elif 5 * ceildiv(tiles(40), sms) < 4 * waves:
+                                launch[5, depth=32]()
+                            else:
+                                launch[4, depth=32]()
+                        else:
+                            # Sixteen teams per block. Minimize whole waves
+                            # weighted by the number of rows per team.
+                            var cost48 = 3 * ceildiv(tiles(48), sms)
+                            var cost64 = 4 * ceildiv(tiles(64), sms)
+                            var cost80 = 5 * ceildiv(tiles(80), sms)
+                            var cost96 = 6 * ceildiv(tiles(96), sms)
+                            var best = min(cost48, cost64, cost80, cost96)
+                            if best == cost64:
+                                launch[4, teams=16, depth=32]()
+                            elif best == cost80:
+                                launch[5, teams=16, depth=32]()
+                            elif best == cost96:
+                                launch[6, teams=16, depth=32]()
+                            else:
+                                launch[3, teams=16]()
+                        return True
+                else:
+                    if tiles(32) <= sms:
+                        launch[2, teams=16]()
+                    else:
+                        launch[3, teams=16]()
+                    return True
         # Triangles need more independent blocks to balance unequal
         # row lengths. Narrow heads use half as many lanes per row.
         var triangle = causal and not window

@@ -369,10 +369,13 @@ scaling keeps equal scores equal even for large dot products.
 One sweep writes dQ, the other writes dK and dV, summing over the query
 heads sharing a key. On NVIDIA Ampere and newer, sufficiently large
 problems with heads of width 32 or 64 use [shared tiles](micromojo/_tiled_attention.mojo).
-In both directions a block processes 16 or 32 output rows and prefetches
-the next pair of tiles while computing the current one. For full attention
-on Hopper, the scheduler also considers 24 and 40 rows and can use 48
-or 64 rows in large forward passes. It estimates the number of waves
+In both directions a block prefetches the next pair of tiles while
+computing the current one. Causal and windowed attention use 16 or
+32 output rows per block. For full attention on SM 8.x with at least
+128 KiB of shared memory per multiprocessor, the scheduler can use up
+to 96 query rows and stream 32 keys at a time. On Hopper it also
+considers 24 and 40 rows and can use 48 or 64 rows in large forward
+passes. The scheduler estimates the number of waves
 needed for the query rows in forward and the query gradient, and for
 the key rows in the key and value gradients. At
 width 32 lanes exchange probabilities with warp shuffles. The width-64
