@@ -8,7 +8,8 @@ import argparse
 from pathlib import Path
 
 import numpy as np
-from reference import inputs
+from reference import BATCH, inputs
+from verify import compare
 
 
 def rounded(x):
@@ -77,14 +78,41 @@ def check_mlp(actual, reference):
             raise ValueError("MLP reconstruction failed")
 
 
+def audit(actual, reference):
+    """Keep the original FP32 test everywhere except the reconstructed predictions."""
+    for name, batch in BATCH.items():
+        for suffix in ("infer-1", f"infer-{batch}", "1", "2"):
+            filename = f"{name}-{suffix}.bin"
+            a, b = actual / filename, reference / filename
+            _, bad, _ = compare(a, b, False)
+            if not bad:
+                continue
+            if name not in ("block", "mlp") or suffix != "2":
+                raise ValueError(f"{filename} has {bad} unexplained differences")
+            # Both benchmarks have as many output features as inputs.
+            # Keep loss, gradients, both moments and weights under the
+            # original tolerances, even in a file with flagged predictions.
+            x, _, _ = inputs(name, batch)
+            with a.open("rb") as left, b.open("rb") as right:
+                left.seek(x.nbytes)
+                right.seek(x.nbytes)
+                _, unexplained, _ = compare(left, right, False)
+            if unexplained:
+                raise ValueError(f"{filename} has {unexplained} differences outside the predictions")
+            print(filename, bad, "predictions need a separate rounding check")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("actual", type=Path)
     parser.add_argument("reference", type=Path)
     parser.add_argument("--mlp", action="store_true", help="also check second-step MLP prediction differences")
+    parser.add_argument("--audit", action="store_true", help="check the entire mixed-precision snapshot suite")
     args = parser.parse_args()
+    if args.audit:
+        audit(args.actual, args.reference)
     for i, (a, b) in enumerate(zip(check(args.actual), check(args.reference)), 1):
         print("update", i, "different rounded seeds", np.count_nonzero(a[0] != b[0]))
         print("update", i, "different rounded weights for the next update", np.count_nonzero(a[1] != b[1]))
-    if args.mlp:
+    if args.mlp or args.audit:
         check_mlp(args.actual, args.reference)

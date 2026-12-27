@@ -79,11 +79,11 @@ build/steps-bf16 gpu 2 all build/check/bf16
 build/replay-bf16 2 all build/check/replay-bf16
 python benchmarks/verify.py build/check/replay-bf16 build/check/bf16 --exact
 python benchmarks/reference.py torch gpu --bf16 --verify build/check/torch-bf16
-python benchmarks/rounding.py build/check/bf16 build/check/torch-bf16
+python benchmarks/rounding.py --audit build/check/bf16 build/check/torch-bf16
 python benchmarks/reference.py compile-graph gpu --verify build/check/compiled
 python benchmarks/verify.py build/check/compiled build/check/torch
 python benchmarks/reference.py compile-graph gpu --bf16 --verify build/check/compiled-bf16
-python benchmarks/rounding.py --mlp build/check/compiled-bf16 build/check/torch-bf16
+python benchmarks/rounding.py --audit build/check/compiled-bf16 build/check/torch-bf16
 ```
 
 Repeat the exact replay check with the FP32 binaries. The PyTorch graph
@@ -93,8 +93,12 @@ Use `verify.py` on mixed outputs to locate differences under the FP32
 thresholds. `rounding.py` reconstructs both residual updates with integer
 ties-to-even rounding and FP64 dot products, including a separate seed
 for each saved forward. Its `--mlp` option also checks flagged second-step
-logits against that run's own first-step weights. The suite tests individual
-BF16 products against a bit-level oracle.
+logits against that run's own first-step weights. Use `--audit` for a full
+directory comparison. It requires the FP32 tolerances everywhere except
+the second residual and MLP predictions, and runs both reconstruction
+checks. A discrepancy in the loss, gradients, either moment or parameters
+still fails the audit. The suite tests individual BF16 products against
+a bit-level oracle.
 
 ## What counts as one step
 
