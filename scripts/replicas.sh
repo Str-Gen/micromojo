@@ -20,6 +20,11 @@ case ${1:-} in
         mojo build -O3 "${includes[@]}" tests/test_gradient_pair.mojo -o build/test-gradient-pair
         build/test-gradient-pair "$@"
         ;;
+    jepa)
+        shift
+        mojo build -O3 "${includes[@]}" tests/test_jepa_pair.mojo -o build/test-jepa-pair
+        build/test-jepa-pair "$@"
+        ;;
     package)
         shift
         tmp=$(mktemp -d)
@@ -34,7 +39,7 @@ case ${1:-} in
         mojo build -O3 "${includes[@]}" benchmarks/data_parallel.mojo -o build/data-parallel
         ;;
     *)
-        echo "Expected test, package or build" >&2
+        echo "Expected test, jepa, package or build" >&2
         exit 1
         ;;
 esac
