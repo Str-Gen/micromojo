@@ -15,10 +15,11 @@ pixi run --locked ramp -- gpu jepa  # just the 12 visual prediction probes
 ```
 
 The lockfile pins Mojo 1.3.0 and MAX 26.8.0. The suite includes 57 small
-[training probes](#architecture-ramp). See [measurements](benchmarks/steps.md)
-for full-step times, correctness checks and bottlenecks on Ryzen, Intel,
-Apple silicon and NVIDIA. The [persistent engineering prompt](docs/astra.md)
-sets the performance targets.
+[training probes](#architecture-ramp). See the [JEPA measurements](benchmarks/jepa.md),
+[two-GPU results](benchmarks/data_parallel.md#image-prediction-on-two-h200-nvls),
+[H200 kernels](benchmarks/h200.md) and [five-device scorecard](benchmarks/steps.md)
+for full-step times, correctness checks and bottlenecks. The
+[persistent engineering prompt](docs/astra.md) sets the performance targets.
 
 ## Train a classifier
 
@@ -580,7 +581,7 @@ action and state at every step and feeds back its own visual predictions.
 It reuses the keys and values of earlier steps and computes only the
 current visual queries. Appending to the prefix keeps gradients through
 both the previous predictions and their attention inputs. The
-[rollout benchmark](benchmarks/jepa_rollout.mojo) compares that path with
+[rollout benchmark](benchmarks/jepa.md#action-conditioned-rollout) compares that path with
 recomputing each prefix.
 
 [LeJEPA](https://arxiv.org/abs/2511.08544) trains a single encoder and
