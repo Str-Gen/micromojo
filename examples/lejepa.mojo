@@ -1,8 +1,8 @@
 """A teacher-free LeJEPA example. Compare augmented views of the same images."""
 
-from std.math import cos, exp, log, sin, sqrt, tau
+from std.math import exp
 from micromojo import Device, Dual, Linear, RNG, fused
-from micromojo.nn import gelu
+from micromojo.nn import gelu, l2_norm
 from jepa import PatchEncoder, PatchGrid
 from ramp_common import F32, Model
 
@@ -19,23 +19,11 @@ def _directions(width: Int, sketches: Int, d: Device, mut rng: RNG) raises -> F3
     """Independent Gaussian columns normalized to the unit sphere."""
     if min(width, sketches) < 1:
         raise Error("need a positive feature width and projection count")
-    var values = List[Float32](length=F32._checked_size([width, sketches]), fill=0)
-    for j in range(sketches):
-        var norm: Float64 = 0
-        while norm == 0:
-            for i in range(0, width, 2):
-                var radius = sqrt(-2 * log(1 - rng.random()))
-                var angle = tau * rng.random()
-                var a, b = radius * cos(angle), radius * sin(angle)
-                values[i * sketches + j] = Float32(a)
-                norm += a * a
-                if i + 1 < width:
-                    values[(i + 1) * sketches + j] = Float32(b)
-                    norm += b * b
-        var scale = Float32(1 / sqrt(norm))
-        for i in range(width):
-            values[i * sketches + j] *= scale
-    return F32(values, [width, sketches], d)
+    # Preserve the pair boundary between columns when width is odd.
+    var rows = rng.normal([sketches, width + width % 2], d, requires_grad=False)
+    if width % 2:
+        rows = rows.narrow(1, 0, width)
+    return l2_norm(rows, eps=0).transpose()
 
 
 struct SIGReg(Copyable):

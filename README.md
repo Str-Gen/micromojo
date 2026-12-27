@@ -721,8 +721,11 @@ sketched isotropic Gaussian regularization (SIGReg). Following the
 [reference implementation](https://github.com/galilai-group/lejepa/blob/main/MINIMAL.md),
 it estimates the characteristic function across each view's batch and
 integrates the squared error against a Gaussian window. The probe draws
-16 unit directions on the host per update, keeping them fixed through
-finite differences. `pixi run --locked test-lejepa` checks the value and
+16 unit directions per update on the training device when it supports
+FP64 draws, keeping them fixed through finite differences. For a captured
+step, call `model.regularizer.resample(rng)` before each replay. This
+changes the projection values at the same address.
+`pixi run --locked test-lejepa` checks the value and
 gradients against scalar FP64 quadrature on the full interval.
 
 The [dense video example](examples/dense_jepa.mojo) follows the
