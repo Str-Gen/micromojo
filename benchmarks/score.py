@@ -99,7 +99,7 @@ def scores(rows, detail):
         key = row["device"], row["precision"], row["mode"]
         label = row["case"], row["batch"]
         runs[key][row["engine"]][label] = row
-    print("device precision mode engine start_gmean start_min ref_gmean p95_pass worst_final_loss_diff")
+    print("device precision mode engine start_gmean start_min ref_gmean wins p95_pass worst_final_loss_diff")
     for key, engines in sorted(runs.items()):
         refs = {k: v for k, v in engines.items() if k.startswith(REFERENCE)}
         for engine in ("eager", "replay", "default"):
@@ -127,7 +127,9 @@ def scores(rows, detail):
                     print(" ", *label, f"{t:.5f} ms", fast["engine"], f"{gains[-1]:.3f}x")
             base = f"{stats.geometric_mean(start):.3f} {min(start):.3f}" if start else "n/a n/a"
             ref = f"{stats.geometric_mean(gains):.3f}" if len(gains) == len(engines[engine]) else "n/a"
-            print(*key, engine, base, ref, f"{passed}/{len(gains)}", f"{max(errors):.3g}" if errors else "n/a")
+            wins = sum(ratio > 1 for ratio in gains)
+            print(*key, engine, base, ref, f"{wins}/{len(gains)}", f"{passed}/{len(gains)}",
+                  f"{max(errors):.3g}" if errors else "n/a")
 
 
 if __name__ == "__main__":
