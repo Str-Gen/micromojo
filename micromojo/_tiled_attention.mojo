@@ -133,7 +133,13 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Boo
     var bs = external_memory[Float32, address_space=.shared, alignment=16]()
     var cs = bs.unsafe_offset(2 * depth * pitch)
     var local = stack_allocation[size * pitch if backward else 1, Float32, address_space=.shared, alignment=16]()
-    var tmp = stack_allocation[size * depth if d == 64 else 1, Float32, address_space=.shared, alignment=16]()
+    # Keep 128-row Q tiles below the 48 KiB static limit by putting
+    # the probability exchange after the streamed panels on SM120.
+    comptime dynamic = default_accelerator()._is_sm_120x()
+    comptime scratch = size * depth if d == 64 and not dynamic else 1
+    var tmp = stack_allocation[scratch, Float32, address_space=.shared, alignment=16]()
+    comptime if dynamic and d == 64:
+        tmp = bs.unsafe_offset(4 * depth * pitch)
     comptime if backward and not by_key:
         comptime for i in range(r):
             # All lanes participate in the shuffle, including padded rows.
@@ -263,10 +269,11 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
         if not q.node[].device.is_gpu or min(t, s) < 128 or 0 < window < d:
             return False
         var gpu = q.device().gpu_context().device()
-        # Two full streamed pairs take 68 KiB. At most 33 KiB
-        # more holds local tiles and score exchange on Hopper.
+        comptime sm120 = default_accelerator()._is_sm_120x()
+        # Bound local tiles, both streamed pairs and the score
+        # exchange together, including the 56-row forward tile on SM120.
         comptime if d == 64:
-            comptime kib = 102 if default_accelerator()._is_sm_9x() else 93
+            comptime kib = 102 if default_accelerator()._is_sm_9x() else 97 if sm120 else 93
             if gpu.get_attribute(DeviceAttribute.MAX_SHARED_MEMORY_PER_BLOCK_OPTIN) < kib * 1024:
                 return False
         var sms = gpu.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
@@ -289,12 +296,13 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
 
         def launch[r: Int, masked: Bool = False, teams: Int = 8, depth: Int = d]() raises {imm}:
             comptime size = teams * r
+            comptime exchange = size * depth if sm120 and d == 64 else 0
             q.device().gpu_context().enqueue_function[_kernel[d, size, r, backward, by_key, masked, depth]](
                 q.node[].buf[], k.node[].buf[], v.node[].buf[], y.node[].buf[], g.node[].buf[], dst.node[].buf[],
                 dv.node[].buf[], stats.node[].buf[], Int64(t), Int64(s), Int64(stride), Int64(heads), Int64(kv),
                 Int32(write), Int32(second),
                 Int64(group), Int64(window), grid_dim=tiles(size), block_dim=teams * (d // 4),
-                shared_mem_bytes=16 * depth * (d + 4),
+                shared_mem_bytes=16 * depth * (d + 4) + 4 * exchange,
             )
 
         comptime if default_accelerator()._is_sm_9x():
@@ -337,47 +345,75 @@ def try_tiled[d: Int, backward: Bool, by_key: Bool = False](
                     if ceildiv(tiles(24), 3 * sms) < waves:
                         launch[3]()
                         return True
-        comptime if default_accelerator()._is_sm_8x() and (
+        comptime large_ampere = default_accelerator()._is_sm_8x() and (
             DeviceContext[].default_device_info.shared_memory_per_multiprocessor >= 128 * 1024
-        ):
+        )
+        comptime if large_ampere or sm120:
+            def waves(size: Int) {imm} -> Int:
+                return ceildiv(tiles(size), sms)
+
             if not causal:
                 # Two pairs of 64-row panels can leave room for only one
                 # block per SM. Halve the panels for larger output tiles.
                 comptime if d == 64:
                     if tiles(16) > sms:
                         if tiles(24) <= sms:
-                            launch[3, depth=32 if backward else 64]()
+                            launch[3, depth=32 if backward and (by_key or large_ampere) else 64]()
                             return True
-                        comptime if backward:
-                            var waves = ceildiv(tiles(32), sms)
-                            if ceildiv(tiles(24), sms) == waves:
+                        if sm120 and tiles(32) <= sms:
+                            launch[4]()
+                            return True
+                        comptime if backward and large_ampere:
+                            var count = waves(32)
+                            if waves(24) == count:
                                 launch[3, depth=32]()
-                            elif 5 * ceildiv(tiles(40), sms) < 4 * waves:
+                            elif 5 * waves(40) < 4 * count:
                                 launch[5, depth=32]()
                             else:
                                 launch[4, depth=32]()
                         else:
-                            # Sixteen teams per block. Minimize whole waves
-                            # weighted by the number of rows per team.
-                            var cost48 = 3 * ceildiv(tiles(48), sms)
-                            var cost64 = 4 * ceildiv(tiles(64), sms)
-                            var cost80 = 5 * ceildiv(tiles(80), sms)
-                            var cost96 = 6 * ceildiv(tiles(96), sms)
-                            var best = min(cost48, cost64, cost80, cost96)
+                            # Weight whole waves by the work per team.
+                            # Full-depth panels halve the team count.
+                            var cost64 = 4 * waves(64)
+                            var cost80 = 5 * waves(80)
+                            var best = min(cost64, cost80)
+                            comptime if backward:
+                                if 5 * waves(40) < 2 * best:
+                                    launch[5, depth=32]()
+                                    return True
+                            else:
+                                var cost96 = 6 * waves(96)
+                                best = min(best, cost96)
+                                comptime if sm120:
+                                    # Wider panels reuse each K/V pair across
+                                    # more rows. Prefer them in a close race.
+                                    if 7 * waves(128) <= best:
+                                        launch[8, teams=16, depth=32]()
+                                        return True
+                                    if 7 * waves(56) < 2 * best:
+                                        launch[7]()
+                                        return True
+                                comptime if large_ampere:
+                                    if 3 * waves(48) < best:
+                                        launch[3, teams=16]()
+                                        return True
+                                if best < min(cost64, cost80):
+                                    launch[6, teams=16, depth=32]()
+                                    return True
                             if best == cost64:
                                 launch[4, teams=16, depth=32]()
-                            elif best == cost80:
-                                launch[5, teams=16, depth=32]()
-                            elif best == cost96:
-                                launch[6, teams=16, depth=32]()
                             else:
-                                launch[3, teams=16]()
+                                launch[5, teams=16, depth=32]()
+                        return True
+                elif sm120 and backward:
+                    if tiles(32) > sms:
+                        launch[5]()
                         return True
                 else:
                     if tiles(32) <= sms:
                         launch[2, teams=16]()
                     else:
-                        launch[3, teams=16]()
+                        launch[4 if sm120 else 3, teams=16]()
                     return True
         # Triangles need more independent blocks to balance unequal
         # row lengths. Narrow heads use half as many lanes per row.

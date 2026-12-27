@@ -231,6 +231,11 @@ def check(device: Device) raises:
         compare(device, 353, 263, 64, False, heads=8, kv=4)
         compare(device, 405, 321, 64, False, heads=8, kv=4)
         compare(device, 553, 421, 64, False, heads=8, kv=4)
+        # On 82 SMs these partial tiles cover 56 and 128 query rows,
+        # then 80 rows in the key sweep with two query heads per KV.
+        compare(device, 509, 239, 64, False, heads=4, kv=2)
+        compare(device, 1021, 287, 64, False, heads=4, kv=2)
+        compare(device, 223, 753, 64, False, heads=8, kv=4)
         # Tall backward tiles at high occupancy, including a partial
         # final tile, shared KV heads and unneeded output gradients.
         compare(device, 705, 177, 32, False, heads=8, kv=2)
