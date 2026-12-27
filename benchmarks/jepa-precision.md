@@ -393,3 +393,26 @@ The query projection then had 11,225 values outside the FP32 tolerance.
 By the final encoder output this count reached 585,409. The test
 isolates inference operations. It does not cover the optimizer or
 bound error over a long training run.
+
+### FP32 and BF16 at the lower attention cutoff
+
+[Raw windows](results/blackwell-jepa-cutoff-mixed.csv.gz) · [Precision differences](results/blackwell-jepa-cutoff-mixed.checks.csv)
+
+The [precision runner](jepa_precision.py) paired two builds at `6e0508f`
+on GPU 1 and CPUs 17 and 37. The mixed build uses `-D BF16=1`. The
+table gives **FP32 / mixed** median µs for 196 patches, with the same
+four-image batch, selected queries and 16 calls per window.
+
+| Width | Encoder | Predict | Train |
+|---:|---:|---:|---:|
+| 128 | 49.34 / 39.12 | 72.13 / 65.65 | 266.52 / 237.13 |
+| 384 | 135.24 / 80.03 | 156.65 / 102.71 | 654.05 / 437.65 |
+| 768 | 361.56 / 189.25 | 398.11 / 236.15 | 1,875.48 / 1,077.75 |
+
+Across all nine shapes, BF16 projections improved every training and
+inference median over FP32. Geometric mean ratios were 1.395× for
+training and 1.543× for inference. Both builds matched their own
+eager executions bit for bit. Across precisions 14,048,594 of
+251,982,866 values exceeded the FP32 bound, with maximum absolute
+error below 0.009868. The largest change in either scalar training
+loss was below 0.000166.
