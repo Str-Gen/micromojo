@@ -111,6 +111,25 @@ encoder weights. Each is also compared to a single full-query batch
 on two H200 NVLs on GPULab cluster 11. Automatic selected peer transfer.
 Each reduction exchanged 93,312 bytes across both directions.
 
+For a larger [JEPA comparison](jepa_pair.mojo), use the same import roots
+and run the following commands on a pair of CUDA GPUs.
+
+```bash
+pixi run --locked bench-jepa-pair -- auto 14 5 0
+build/jepa-pair peer 32 8 16
+build/jepa-pair staged 32 8 16
+```
+
+Arguments select the transport, even patch-grid side, global batch and
+steps per window. Zero steps runs only the two verification updates.
+The benchmark uses the [same draws and masks](jepa_steps.mojo) on one GPU
+and on two shards. It compares predictions, targets, the weighted mean loss,
+gradients, weights, moments and the frozen teacher. The two replicas must
+match exactly. The global batch allows the same FP32 tolerances as the tests.
+Timing rotates between one GPU (variant 0) and both (variant 1) for seven
+windows after warmup. Each step includes replay, any exchange, AdamW and
+the teacher update. Times are synchronized wall microseconds per global step.
+
 ## H200 measurements
 
 The original measurements used Flywheel from mojopps at

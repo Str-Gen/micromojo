@@ -12,15 +12,25 @@ from ramp_common import F32
 from steps import save, windows
 
 
+def sample(d: Device, grid: PatchGrid, first: Int, stop: Int, total: Int) raises -> Tuple[F32, MaskedPrediction]:
+    """Draw this shard's patches and start all weights at the same global RNG offset."""
+    var hidden = [grid.quadrant(b % 4) + grid.quadrant(3 - b % 4) for b in range(first, stop)]
+    var mask = BlockMask(d, grid.size(), hidden, 2)
+    var rng = RNG(42)
+    var stride = UInt64(grid.size() * 48) * RNG.STEP
+    rng.state += UInt64(first) * stride
+    var x = rng.uniform([stop - first, grid.size(), 48], -1, 1, d, requires_grad=False)
+    rng.state += UInt64(total - stop) * stride
+    var model = MaskedPrediction(grid, mask, 48, 128, 64, d, rng)
+    return x^, model^
+
+
 def measure(
     d: Device, side: Int, batch: Int, mode: String, full: Bool, replay: Bool, reps: Int, output: String,
 ) raises:
     var grid = PatchGrid(1, side, side)
-    var hidden = [grid.quadrant(b % 4) + grid.quadrant(3 - b % 4) for b in range(batch)]
-    var mask = BlockMask(d, grid.size(), hidden, 2)
-    var rng = RNG(42)
-    var x = rng.uniform([batch, grid.size(), 48], -1, 1, d, requires_grad=False)
-    var model = MaskedPrediction(grid, mask, 48, 128, 64, d, rng)
+    var x, model = sample(d, grid, 0, batch, batch)
+    ref mask = model.mask
     var train = mode == "train"
     var teacher = model.encoder.frozen()
     var online = model.encoder.parameters()
