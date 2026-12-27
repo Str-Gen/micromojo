@@ -139,6 +139,11 @@ def run(device: Device) raises:
         # 16-deep slice belongs to only one of the block's two teams.
         check[False, True](device, 397, 772, 48, 2, -0.5)
         check[True, False](device, 388, 644, 80, 2, 0.25)
+        # On an 82-SM GPU use incomplete 32×64 panels, then 128²
+        # tiles with a nonuniform prior and K slices on the last wave.
+        check[False, False](device, 205, 512, 80, 3, 0.25)
+        check[False, True](device, 205, 512, 80, 3, -0.5)
+        check[False, True](device, 391, 768, 592, 2, 0.25)
         var partial = F.full([785, 1536], 0.25, device)
         var wide = F.full([1536, 772], -0.5, device)
         assert_equal((partial @ wide).values(), List[Float32](length=785 * 772, fill=-192))

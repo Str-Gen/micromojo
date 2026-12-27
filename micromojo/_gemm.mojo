@@ -138,7 +138,7 @@ def _gemm_kernel[transpose_a: Bool, transpose_b: Bool, vec: Bool, size: Int, wid
     var rows, cols, depth = Int(m), Int(n), Int(k)
     var tile = block_idx.x
     var k_start, k_stop = 0, depth
-    # The 32×64 path is restricted to whole panels without a K split.
+    # The 32×64 path never splits K.
     var piece = -1 if size == 64 else tile - Int(dp_tiles)
     if piece >= 0:
         var split, slot = divmod(piece, Int(tail_tiles))
@@ -163,6 +163,9 @@ def _multiply_tile[transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size
     # Teams share small tiles, splitting K and merging within the block.
     comptime step = _depth[size, vec]
     comptime small = size <= _TILE
+    # On SM120, an incomplete row panel can keep the vector loads of B.
+    # The 8×16 register tile still requires full rows for contiguous A.
+    comptime tail_rows = default_accelerator()._is_sm_120x() and not transpose_a and not small and not wide
     comptime edge = 8 if size == 128 else 4
     comptime pipelined = default_accelerator()._is_sm_8x_or_newer()
     # The wide schedule doubles the thread tile from 8×8 to 8×16.
@@ -216,12 +219,12 @@ def _multiply_tile[transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size
             var fits = start + outer < extent
             # The last team of a 32² block can have one less K slice.
             # On vector paths the slices themselves are always complete.
-            var valid = fits or (along_k and not small)
+            var valid = fits or (along_k and not small and not (left and tail_rows))
             comptime if not vec:
                 valid = fits and k_start + tile * step + inner < k_stop
             elif size == _TILE:
                 valid = fits and k_start + tile * step < k_stop
-            comptime if size == 64:
+            comptime if size == 64 and not (left and tail_rows):
                 comptime assert vec and pipelined
                 async_copy[4 * width](x, y)
             elif pipelined:
@@ -301,7 +304,7 @@ def _multiply_tile[transpose_a: Bool, transpose_b: Bool, vec: Bool = False, size
             if piece >= 0:
                 var index = (piece * _height[size] + r) * size + col
                 partial.unsafe_offset(index).unsafe_store[alignment=16](value)
-            elif size == 64 or (row0 + r < rows and col0 + col < cols):
+            elif (size == 64 and not tail_rows) or (row0 + r < rows and (size == 64 or col0 + col < cols)):
                 var index = c_base + (row0 + r) * cols + col0 + col
                 _store4[vec](c, index, col0 + col, cols - col0 - col, value * alpha, beta, prior)
 
@@ -563,14 +566,16 @@ def gpu_gemm[ta: Bool, tb: Bool](
         # Beyond the first wave a transposed right operand benefits
         # from splitting K on larger tiles sooner.
         var panels = tiles // 2
-        var full = m % _height[64] == n % 64 == k % _depth[64, True] == 0
+        comptime tail_rows = sm120 and not ta
+        var aligned = (tail_rows or m % _height[64] == 0) and n % 64 == k % _depth[64, True] == 0
         var short = k <= 256 or (k <= 512 and (not tb or panels > 4 * sms))
         var filled = panels <= 2 * sms or (not tb and 7 * sms <= 2 * panels <= 8 * sms)
         comptime minimum = 6 if sm120 else 7
-        if full and minimum * sms <= 4 * panels <= 24 * sms and 32 <= k <= 1024 and (short or filled):
+        if aligned and minimum * sms <= 4 * panels <= 24 * sms and 32 <= k <= 1024 and (short or filled):
             return launch[True, 64]()
         if k and (tiles > 4 * sms or (k > 1024 and tiles > sms)):
-            if k % _depth[128, True] == m % (4 if ta else 128) == n % (128 if tb else 4) == 0:
+            comptime row_alignment = 1 if tail_rows else (4 if ta else 128)
+            if k % _depth[128, True] == m % row_alignment == n % (128 if tb else 4) == 0:
                 # On SM120, transposed left panels stay faster with
                 # the regular tile, including the freshly packed inputs.
                 comptime if not tb and not (sm120 and ta):
@@ -579,7 +584,7 @@ def gpu_gemm[ta: Bool, tb: Bool](
                     # smaller tail when K can pay for its partials.
                     var blocks = ceildiv(m, 128) * ceildiv(n, 128) * batches
                     var tail = blocks % (2 * sms)
-                    if k >= 128 and (not tail or 4 * tail >= 7 * sms or (
+                    if (ta or m % 128 == 0) and k >= 128 and (not tail or 4 * tail >= 7 * sms or (
                         blocks > 2 * sms and tail < sms and k >= 768
                     )):
                         return launch[True, 128, True]()
