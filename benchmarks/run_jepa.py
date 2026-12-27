@@ -128,8 +128,8 @@ def sweep(args):
     report(args.out)
 
 
-def report(path):
-    """Recompute steady-state statistics from archived windows without a GPU."""
+def summaries(path):
+    """Pool synchronized window averages. Never average precomputed ratios."""
     times, warm, trials = defaultdict(list), defaultdict(list), set()
     with gzip.open(path, "rt") as file:
         for row in csv.DictReader(file):
@@ -138,24 +138,65 @@ def report(path):
             values = [float(row[k]) for k in WINDOWS]
             if trial in trials or not all(math.isfinite(x) and x > 0 for x in values):
                 raise ValueError(f"duplicate trial or invalid timing for {trial}")
+            warm_ms = float(row["warm_ms"])
+            if not math.isfinite(warm_ms) or warm_ms < 0:
+                raise ValueError(f"invalid warmup for {trial}")
             trials.add(trial)
             times[key].extend(1000 * x for x in values)
-            warm[key].append(float(row["warm_ms"]))
+            warm[key].append(warm_ms)
     if not times:
         raise ValueError("empty JEPA archive")
-    print(*FIELDS, "median_us", "p95_us", "examples_per_s", "mad_pct", "warm_ms", "windows", sep=",")
     for key, values in sorted(times.items()):
         med = statistics.median(values)
         p95 = sorted(values)[math.ceil(.95 * len(values)) - 1]
         mad = statistics.median(abs(x - med) for x in values)
+        yield key, med, p95, 100 * mad / med, statistics.median(warm[key]), len(values)
+
+
+def report(path):
+    """Recompute steady-state statistics from archived windows without a GPU."""
+    print(*FIELDS, "median_us", "p95_us", "examples_per_s", "mad_pct", "warm_ms", "windows", sep=",")
+    for key, med, p95, mad, warm, count in summaries(path):
         print(*key, round(med, 3), round(p95, 3), round(key[0] * 1e6 / med),
-              round(100 * mad / med, 3), round(statistics.median(warm[key]), 3), len(values), sep=",")
+              round(mad, 3), round(warm, 3), count, sep=",")
+
+
+def score(path):
+    """Compare the default query strategy with the fastest reference for each case."""
+    cases = defaultdict(dict)
+    for (batch, tokens, mode, strategy, engine), med, p95, _, _, count in summaries(path):
+        cases[batch, tokens, mode][engine, strategy] = med, p95, count
+    groups = defaultdict(list)
+    for (batch, tokens, mode), runs in sorted(cases.items()):
+        strategy = "unmasked" if mode == "encoder" else "selected"
+        for (engine, rows), (med, p95, count) in sorted(runs.items()):
+            if not engine.startswith("mojo-") or rows != strategy:
+                continue
+            refs = [(t, tail, key) for key, (t, tail, _) in runs.items()
+                    if key[0].startswith("torch-") and (key[0] == "torch-cpu") == (engine == "mojo-cpu")]
+            if not refs or any(n != count for _, _, n in runs.values()):
+                raise ValueError(f"missing reference or unequal sample counts at {batch}, {tokens}, {mode}")
+            best, tail, reference = min(refs)
+            base = runs.get((engine.replace("mojo-", "before-"), rows))
+            gains = groups[batch, engine, "train" if mode == "train" else "infer"]
+            gains.append((base[0] / med if base else None, best / med, p95 <= .9 * tail))
+            print(batch, tokens, mode, engine, f"{med:.2f} us", *reference, f"{best:.2f} us", f"{best / med:.3f}x")
+    if not groups:
+        raise ValueError("no measurements of the default query strategy")
+    print("batch engine mode before_gmean reference_gmean wins p95_pass")
+    for key, ratios in sorted(groups.items()):
+        before, ref, tail = zip(*ratios)
+        base = f"{statistics.geometric_mean(before):.3f}" if all(before) else "n/a"
+        print(*key, base, f"{statistics.geometric_mean(ref):.3f}",
+              f"{sum(x > 1 for x in ref)}/{len(ref)}", f"{sum(tail)}/{len(tail)}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path, help=".csv.gz archive path for timings and adjacent verification CSV")
-    parser.add_argument("--report", action="store_true", help="summarize an existing archive without running models")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--report", action="store_true", help="summarize an existing archive without running models")
+    action.add_argument("--score", action="store_true", help="compare medians with the fastest reference per case")
     parser.add_argument("--binary", type=Path, default=Path("build/jepa-steps"))
     parser.add_argument("--cpu", action="store_true", help="compare host implementations without graph replay")
     parser.add_argument("--before", type=Path, help="optional pre-optimization jepa-steps executable")
@@ -165,8 +206,8 @@ if __name__ == "__main__":
     parser.add_argument("--reps", type=int, default=32)
     parser.add_argument("--trials", type=int, default=3, help="zero only checks snapshots")
     options = parser.parse_args()
-    if options.report:
-        report(options.out)
+    if options.report or options.score:
+        (score if options.score else report)(options.out)
         sys.exit()
     if (options.trials < 0 or min(options.batch, options.reps, *options.sides) < 1
             or any(n % 2 for n in options.sides) or len(set(options.sides)) != len(options.sides)):
