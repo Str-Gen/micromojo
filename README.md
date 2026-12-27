@@ -339,13 +339,15 @@ scaling keeps equal scores equal even for large dot products.
 One sweep writes dQ, the other writes dK and dV, summing over the query
 heads sharing a key. On NVIDIA Ampere and newer, sufficiently large
 problems with heads of width 32 or 64 use [shared tiles](micromojo/_tiled_attention.mojo).
-The forward pass overlaps the value load with the query–key products.
+At width 32 each block prefetches the next pair of tiles and exchanges
+probabilities within the warp. At width 64 the forward pass overlaps
+the value load with the query–key products.
 Causal tiles visit only the union of their rows' intervals and mask
 excluded scores before taking the maximum. Backward reverses those
 intervals for each key. Smaller problems and windows narrower than the
 head use independent rows. Neither direction materializes the score matrix.
-Work is quadratic for full
-self-attention and linear in length for a fixed causal window.
+Work is quadratic for full self-attention and linear in length for a
+fixed causal window.
 An additive `mask=`, wider heads or a different value width use the dense
 single-head, noncausal composition. Unsupported combinations raise.
 

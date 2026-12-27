@@ -7,6 +7,7 @@ from std.utils import StaticTuple
 from max.gpu import barrier, block_idx, grid_dim, thread_idx
 from max.gpu.memory import AddressSpace, async_copy, async_copy_commit_group, async_copy_wait_group
 from max.gpu.primitives import warp
+from max.gpu.sync import syncwarp
 from max.gpu.host import DeviceAttribute
 from max.gpu.host.info import default_accelerator
 from .device import gpu_target_available
@@ -67,20 +68,29 @@ def _product[d: Int, r: Int](a: _Tile, b: _Tile, row: Int, lane: Int) -> StaticT
 def _accumulate[d: Int, r: Int, reuse: Bool = True](
     mut acc: StaticTuple[_Vec, r], p: StaticTuple[_Vec, r], tmp: _Tile, b: _Tile, row: Int, lane: Int,
 ):
-    # Exchange each lane's four strided scores for consecutive columns.
-    # A previous reader of this tile must finish before the first store.
-    comptime if reuse:
-        barrier()
-    comptime for i in range(r):
-        comptime for j in range(4):
-            tmp[unsafe_offset=(row + i) * d + lane + j * (d // 4)] = p[i][j]
-    barrier()
+    # Exchange strided probabilities for consecutive columns within one
+    # team. For eight lanes a shuffle saves the entire scratch tile.
+    comptime team = d // 4
+    comptime if d == 64:
+        # Forward reuses K, which all warps have read.
+        comptime if reuse:
+            barrier()
+        comptime for i in range(r):
+            comptime for j in range(4):
+                tmp[unsafe_offset=(row + i) * d + lane + j * team] = p[i][j]
+        syncwarp()
     comptime for col in range(0, d, 4):
         var values = StaticTuple[_Vec, 4](fill=0)
         comptime for j in range(4):
             values[j] = b.unsafe_offset((col + j) * (d + 4) + lane * 4).unsafe_load[width=4, alignment=16]()
         comptime for i in range(r):
-            var a = tmp.unsafe_offset((row + i) * d + col).unsafe_load[width=4, alignment=16]()
+            var a = _Vec(0)
+            comptime if d == 32:
+                var first = thread_idx.x % 32 - lane
+                comptime for j in range(4):
+                    a[j] = warp.shuffle_idx(p[i][(col + j) // team], UInt32(first + (col + j) % team))
+            else:
+                a = tmp.unsafe_offset((row + i) * d + col).unsafe_load[width=4, alignment=16]()
             comptime for j in range(4):
                 acc[i] = values[j].fma(_Vec(a[j]), acc[i])
 
@@ -119,10 +129,11 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Boo
     var row = thread_idx.x // team * r
     var lane = thread_idx.x % team
     var a = stack_allocation[size * pitch, Float32, address_space=.shared, alignment=16]()
-    var b = stack_allocation[d * pitch, Float32, address_space=.shared, alignment=16]()
-    var c = stack_allocation[d * pitch, Float32, address_space=.shared, alignment=16]()
+    comptime stages = 2 if d == 32 else 1
+    var bs = stack_allocation[stages * d * pitch, Float32, address_space=.shared, alignment=16]()
+    var cs = stack_allocation[stages * d * pitch, Float32, address_space=.shared, alignment=16]()
     var local = stack_allocation[size * pitch if backward else 1, Float32, address_space=.shared, alignment=16]()
-    var tmp = stack_allocation[size * d if backward else 1, Float32, address_space=.shared, alignment=16]()
+    var tmp = stack_allocation[size * d if backward and d == 64 else 1, Float32, address_space=.shared, alignment=16]()
     comptime if backward and not by_key:
         comptime for i in range(r):
             # All lanes participate in the shuffle, including padded rows.
@@ -160,17 +171,32 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Boo
     var m, total = SIMD[.float32, r](0), SIMD[.float32, r](0)
     var acc, av = StaticTuple[_Vec, r](fill=0), StaticTuple[_Vec, r](fill=0)
     for copy in range(targets // sources if by_key else 1):
+        # A 32-wide head can prefetch the next pair of tiles. For 64,
+        # keep one pair and overlap the V copy with the forward QK dots.
+        comptime overlap_v = stages == 1 and not backward
+
+        def read(at: Int, slot: Int) {imm}:
+            var offset = first + copy + at * targets
+            _load[d, d, threads](q if by_key else k, bs.unsafe_offset(slot), offset, targets, inner - at)
+            comptime if overlap_v:
+                async_copy_commit_group()
+            _load[d, d, threads](g if by_key else v, cs.unsafe_offset(slot), offset, targets, inner - at)
+            async_copy_commit_group()
+
+        var stage = 0
+        if stages == 2 and lo < hi:
+            read(lo, stage)
         for begin in range(lo, hi, d):
             var src = first + copy + begin * targets
-            _load[d, d, threads](q if by_key else k, b, src, targets, inner - begin)
-            # Overlap the forward score calculation with the V copy.
-            # Both backward products need their operands immediately.
-            comptime if not backward:
-                async_copy_commit_group()
-            _load[d, d, threads](g if by_key else v, c, src, targets, inner - begin)
-            async_copy_commit_group()
-            async_copy_wait_group(Int32(0 if backward else 1))
+            var b, c = bs.unsafe_offset(stage), cs.unsafe_offset(stage)
+            comptime if stages == 1:
+                read(begin, stage)
+            async_copy_wait_group(Int32(overlap_v))
             barrier()
+            comptime if stages == 2:
+                stage = d * pitch - stage
+                if begin + d < hi:
+                    read(begin + d, stage)
             var scores = _product[d, r](a, b, row, lane)
             comptime if backward:
                 var dp = StaticTuple[_Vec, r](fill=0)
@@ -190,7 +216,9 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Boo
                 if write:
                     _accumulate[d, r, False](acc, dp, tmp, b, row, lane)
                 if by_key and second:
-                    _accumulate[d, r](av, scores, tmp, c, row, lane)
+                    comptime if d == 64:
+                        syncwarp()
+                    _accumulate[d, r, False](av, scores, tmp, c, row, lane)
             else:
                 comptime for i in range(r):
                     comptime for j in range(4):
@@ -208,9 +236,12 @@ def _kernel[d: Int, size: Int, r: Int, backward: Bool, by_key: Bool, masked: Boo
                     m[i] = peak
                     scores[i] = exp((scores[i] - peak) * scale)
                     total[i] += scores[i].reduce_add()
-                async_copy_wait_group(0)
-                # K is dead for this slice. Reuse its tile for probabilities.
+                comptime if overlap_v:
+                    async_copy_wait_group(0)
                 _accumulate[d, r](acc, scores, b, c, row, lane)
+            comptime if stages == 1:
+                barrier()
+        comptime if stages == 2:
             barrier()
     comptime for i in range(r):
         var idx = base + (row + i) * sources
