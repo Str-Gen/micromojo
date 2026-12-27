@@ -398,9 +398,11 @@ def _load[w: Int, full: Bool, dt: DType](p: Pointer[Scalar[dt], ...], row: Int, 
         return p.unsafe_offset(row * d + col).unsafe_load[width=w, alignment=16]()
     if col + w <= d:
         return p.unsafe_offset(row * d + col).unsafe_load[width=w]()
+    # Constant lane indices keep partial vectors in registers.
     var v = SIMD[dt, w](0)
-    for j in range(d - col):
-        v[j] = p[unsafe_offset=row * d + col + j]
+    comptime for j in range(w):
+        if col + j < d:
+            v[j] = p[unsafe_offset=row * d + col + j]
     return v
 
 
@@ -409,8 +411,9 @@ def _store[w: Int, dt: DType](p: Ptr[dt], row: Int, d: Int, col: Int, v: SIMD[dt
     if col + w <= d:
         p.unsafe_offset(row * d + col).unsafe_store(v)
     else:
-        for j in range(d - col):
-            p[unsafe_offset=row * d + col + j] = v[j]
+        comptime for j in range(w):
+            if col + j < d:
+                p[unsafe_offset=row * d + col + j] = v[j]
 
 
 @inline(.always)
