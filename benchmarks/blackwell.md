@@ -126,6 +126,33 @@ Use `8952468`, `5be915d` and `9655763`, running each as
 `CUDA_VISIBLE_DEVICES=0 taskset -c 16,36 build/replay 128 all`.
 The archive prefixes each harness row with trial and build.
 
+## Device checks
+
+The aggregate suite at `9655763` passed on the host CPU and GPU.
+Each ran 57 probes, 114 AdamW updates and 514 directional gradient
+checks. The maximum absolute directional errors were 0.001103 on CPU
+and 0.000727 on GPU, rounded up. Both the isolated package tests and
+the compiled two-device gradient consumer passed. The two GPUs agreed
+on all replica checks for the image and LeJEPA models with uneven
+batches, using automatic selection and explicit staging.
+
+Compute Sanitizer 2025.3.1.0 reported zero errors and zero leaked bytes
+for these runs with `MODULAR_DEVICE_CONTEXT_MEMORY_MANAGER_SIZE=0`,
+as in [the sanitizer script](sanitize.sh).
+
+| Program | Revision | Arguments |
+|---|---|---|
+| [Attention](../tests/test_attention.mojo) | `757a7a9` | All cases |
+| [GEMM](../tests/test_gemm.mojo) | `5be915d` | All cases |
+| [Replay](replay.mojo), FP32 and mixed | `9655763` | `2 all` |
+| [Mixed image prediction](jepa_steps.mojo) | `757a7a9` | `replay 1 14 2 selected --width 384` |
+
+Both attention and GEMM also passed `synccheck`. The full attention
+`racecheck` exceeded a 125-second limit. A narrower check of the first
+six tiled attention launches for the 509 × 239 case reported no hazards.
+Running all three partial-tile cases under instrumentation exceeded the
+remaining time on this worker.
+
 ## Reproduce
 
 Use the [locked GPU environment](reproduce.md#gpulab-storage), the
