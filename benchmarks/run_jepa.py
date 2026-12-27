@@ -30,6 +30,8 @@ def runs(args, side, check=False):
     for engine in (("cpu",) if args.cpu else ("gpu", "graph", "compile-graph")):
         cmd = [sys.executable, "benchmarks/jepa_reference.py", engine, "--reps", str(args.reps),
                "--batch", str(args.batch), "--side", str(side), *width]
+        if args.bf16:
+            cmd.append("--bf16")
         yield f"torch-{engine}", "selected", cmd
         yield f"torch-{engine}", "full", [*cmd, "--full"]
 
@@ -49,6 +51,9 @@ def verify(args, side, checks):
         def validate(key, reference, exact=False, loss_only=False):
             count, bad, worst = 0, 0, 0
             engine, variant = key
+            if loss_only:
+                engine += "-loss"
+            prefix = [args.batch, side**2, args.width, engine, variant, *reference, int(exact)]
             for file in SNAPSHOTS[2:] if loss_only else SNAPSHOTS:
                 actual = file.replace("train-", "train-loss-") if loss_only else file
                 with (paths[reference] / file).open("rb") as expected:
@@ -59,10 +64,17 @@ def verify(args, side, checks):
                 count += n
                 bad += errors
                 worst = max(worst, delta)
-            if loss_only:
-                engine += "-loss"
-            checks.writerow([args.batch, side**2, args.width, engine, variant, *reference, int(exact), count, bad, worst])
+                if args.bf16:
+                    checks.writerow([*prefix, n, errors, delta, "bf16", actual])
+            if not args.bf16:
+                checks.writerow([*prefix, count, bad, worst])
             if bad:
+                # The same projection arithmetic can cross rounding boundaries
+                # after FP32 reductions in different orders. Keep the FP32
+                # discrepancies visible. Replay must always agree bitwise.
+                if args.bf16 and not exact:
+                    print(f"{key} vs {reference}: {bad}/{count} outside FP32 tolerance, max {worst}", flush=True)
+                    return
                 raise ValueError(f"{key} vs {reference} at {side**2} tokens failed for {bad} values")
 
         reference = ("torch-cpu" if args.cpu else "torch-gpu", "selected")
@@ -84,11 +96,16 @@ def cases_for(strategies):
     }
 
 
-def samples(data, batch, side, variant):
+def samples(data, batch, side, variant, *, bf16=False):
     rows = defaultdict(dict)
     for mode, b, tokens, how, key, value in csv.reader(data.splitlines()):
         if int(b) != batch or int(tokens) != side**2 or not math.isfinite(float(value)):
             raise ValueError("unexpected batch, token count or nonfinite value")
+        if how.startswith("bf16-") != bf16:
+            raise ValueError("projection precision does not match the requested run")
+        how = how.removeprefix("bf16-")
+        if how not in ("selected", "full") or (variant != "both" and how != variant):
+            raise ValueError("unexpected query strategy")
         series = rows[mode, "unmasked" if mode == "encoder" else how]
         if key in series or key not in METRICS or (key in WINDOWS and float(value) <= 0):
             raise ValueError(f"invalid sample {mode} {key} {value}")
@@ -104,10 +121,18 @@ def samples(data, batch, side, variant):
 
 
 def sweep(args):
+    precision = ["precision"] if args.bf16 else []
+    if args.bf16:
+        # Snapshot files store FP32 accumulators in both modes. Check
+        # the executable's own precision tag even in a verify-only run.
+        for binary in (args.binary, args.before):
+            if binary:
+                probe = subprocess.check_output([binary, "gpu", "1", "2", "1", "selected"], text=True)
+                list(samples(probe, 1, 2, "selected", bf16=True))
     with args.out.with_suffix("").with_suffix(".checks.csv").open("x", newline="") as file:
         checks = csv.writer(file, lineterminator="\n")
         checks.writerow(["batch", "tokens", "width", "engine", "variant", "reference", "query_rows",
-                         "bitwise", "values", "outside", "max_abs"])
+                         "bitwise", "values", "outside", "max_abs", *(["precision", "file"] if args.bf16 else [])])
         for side in args.sides:
             print("Checking", side**2, "tokens", flush=True)
             verify(args, side, checks)
@@ -116,7 +141,7 @@ def sweep(args):
         return
     buf = io.StringIO()
     out = csv.writer(buf, lineterminator="\n")
-    out.writerow([*FIELDS, "trial", "reps", *METRICS])
+    out.writerow([*FIELDS, "trial", "reps", *METRICS, *precision])
     for trial in range(1, args.trials + 1):
         for side in args.sides if trial % 2 else reversed(args.sides):
             jobs = list(runs(args, side))
@@ -128,8 +153,9 @@ def sweep(args):
             for engine, variant, cmd in jobs:
                 print("Timing", trial, side**2, engine, variant, flush=True)
                 data = subprocess.check_output(cmd, text=True)
-                for mode, how, values in samples(data, args.batch, side, variant):
-                    out.writerow([args.batch, side**2, args.width, mode, how, engine, trial, args.reps, *values])
+                for mode, how, values in samples(data, args.batch, side, variant, bf16=args.bf16):
+                    row = [args.batch, side**2, args.width, mode, how, engine, trial, args.reps, *values]
+                    out.writerow(row + (["bf16"] if args.bf16 else []))
     with args.out.open("xb") as file:
         file.write(gzip.compress(buf.getvalue().encode(), mtime=0))
     report(args.out)
@@ -138,8 +164,13 @@ def sweep(args):
 def summaries(path, *, matched=False):
     """Pool synchronized window averages. Never average precomputed ratios."""
     times, warm, trials = defaultdict(list), defaultdict(list), defaultdict(dict)
+    precision = None
     with gzip.open(path, "rt") as file:
         for row in csv.DictReader(file):
+            current = row.get("precision", "fp32")
+            if current not in ("fp32", "bf16") or (precision and current != precision):
+                raise ValueError("cannot pool results with different projection precision")
+            precision = current
             row.setdefault("width", "128")
             if int(row["width"]) <= 0 or int(row["width"]) % 64:
                 raise ValueError("invalid encoder width")
@@ -157,6 +188,8 @@ def summaries(path, *, matched=False):
             warm[key].append(warm_ms)
     if not times:
         raise ValueError("empty JEPA archive")
+    if precision == "bf16" and matched:
+        print("BF16 timing only. See the accompanying checks for FP32 tolerance crossings.", file=sys.stderr)
     if matched:
         # A dropped row must not remove a slow case or a fast reference.
         programs = defaultdict(set)
@@ -225,8 +258,9 @@ if __name__ == "__main__":
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--report", action="store_true", help="summarize an existing archive without running models")
     action.add_argument("--score", action="store_true", help="compare medians with the fastest reference per case")
-    parser.add_argument("--binary", type=Path, default=Path("build/jepa-steps"))
+    parser.add_argument("--binary", type=Path, help="defaults to build/jepa-steps or build/jepa-steps-bf16")
     parser.add_argument("--cpu", action="store_true", help="compare host implementations without graph replay")
+    parser.add_argument("--bf16", action="store_true", help="measure mixed CUDA projections and report FP32 drift")
     parser.add_argument("--before", type=Path, help="optional pre-optimization jepa-steps executable")
     parser.add_argument("--scratch", type=Path, help="temporary directory for binary snapshots")
     parser.add_argument("--sides", type=int, nargs="+", default=[8, 14, 24, 32])
@@ -238,6 +272,10 @@ if __name__ == "__main__":
     if options.report or options.score:
         (score if options.score else report)(options.out)
         sys.exit()
+    if options.bf16 and options.cpu:
+        parser.error("--bf16 requires a CUDA device")
+    if not options.binary:
+        options.binary = Path("build/jepa-steps-bf16" if options.bf16 else "build/jepa-steps")
     if options.width < 1 or options.width % 64:
         parser.error("--width must be a positive multiple of 64")
     if (options.trials < 0 or min(options.batch, options.reps, *options.sides) < 1

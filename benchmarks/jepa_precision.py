@@ -97,9 +97,8 @@ def sweep(args):
                 print("Timing", trial, precision, width, side**2, flush=True)
                 cmd = command(args, programs[precision], "replay", width, side)
                 data = subprocess.check_output(cmd, text=True)
-                tag = "selected" if precision == "fp32" else "bf16-selected"
-                for mode, how, values in samples(data, args.batch, side, tag):
-                    out.writerow([args.batch, side**2, width, mode, how.removeprefix("bf16-"),
+                for mode, how, values in samples(data, args.batch, side, "selected", bf16=precision != "fp32"):
+                    out.writerow([args.batch, side**2, width, mode, how,
                                   f"replay-{precision}", trial, args.reps, *values])
     with args.out.open("xb") as file:
         file.write(gzip.compress(buf.getvalue().encode(), mtime=0))

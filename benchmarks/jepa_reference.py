@@ -8,7 +8,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from reference import sampler
+from reference import mixed_matmul, sampler
 from verify import compare
 
 
@@ -24,7 +24,7 @@ def norm(x):
     return F.layer_norm(x, (x.shape[-1],))
 
 
-def block(x, weights, queries=None, *, heads=None):
+def block(x, weights, queries=None, *, heads=None, project=torch.matmul):
     q, k, v, out, up, down = weights
     heads = args.width // 64 if heads is None else heads
     h = norm(x)
@@ -34,9 +34,9 @@ def block(x, weights, queries=None, *, heads=None):
     def split(t):
         return t.view(*t.shape[:-1], heads, -1).transpose(1, 2)
 
-    y = F.scaled_dot_product_attention(split(features @ q), split(h @ k), split(h @ v))
-    z = z + y.transpose(1, 2).reshape(z.shape) @ out
-    return z + F.gelu(norm(z) @ up, approximate="tanh") @ down
+    y = F.scaled_dot_product_attention(split(project(features, q)), split(project(h, k)), split(project(h, v)))
+    z = z + project(y.transpose(1, 2).reshape(z.shape), out)
+    return z + project(F.gelu(project(norm(z), up), approximate="tanh"), down)
 
 
 def measure(mode, full, *, loss_only=False):
@@ -74,16 +74,19 @@ def measure(mode, full, *, loss_only=False):
 
     def compute():
         if mode == "encoder":
-            return (norm(block(x @ enc[0] + pos, enc[1:])),)
+            return (norm(block(project(x, enc[0]) + pos, enc[1:], project=project)),)
         if train:
-            z = x @ teacher[0] + pos
-            y = norm(block(z, teacher[1:]))[rows, ids] if full else norm(block(z, teacher[1:], z[rows, ids]))
+            z = project(x, teacher[0]) + pos
+            y = norm(block(z, teacher[1:], None if full else z[rows, ids], project=project))
+            if full:
+                y = y[rows, ids]
             y = y.reshape(2 * b, n // 4, width)
-        context = norm(block(x[rows, ctx] @ enc[0] + pos[ctx], enc[1:])) @ proj + pred_pos[ctx]
+        patches = project(x[rows, ctx], enc[0]) + pos[ctx]
+        context = project(norm(block(patches, enc[1:], project=project)), proj) + pred_pos[ctx]
         queries = pred_pos[tgt] + token
         inputs = torch.cat((context.repeat_interleave(2, dim=0), queries), dim=1)
-        features = block(inputs, pred)[:, n // 2:] if full else block(inputs, pred, queries)
-        output = norm(features) @ head
+        features = block(inputs, pred, None if full else queries, project=project)
+        output = project(norm(features[:, n // 2:] if full else features), head)
         if not train:
             return (output,)
         loss = F.smooth_l1_loss(output, y)
@@ -122,7 +125,7 @@ def measure(mode, full, *, loss_only=False):
             if bad:
                 raise ValueError(f"{bad} values outside the FP32 tolerances")
 
-    label = f"{mode},{b},{n},{'full' if full else 'selected'}"
+    label = f"{mode},{b},{n},{'bf16-' if args.bf16 else ''}{'full' if full else 'selected'}"
     run = step
     sync()
     start = time.perf_counter_ns()
@@ -176,6 +179,7 @@ if __name__ == "__main__":
     parser.add_argument("--batch", type=int, default=4)
     parser.add_argument("--width", type=int, default=128)
     parser.add_argument("--full", action="store_true")
+    parser.add_argument("--bf16", action="store_true", help="round only the projection products, including both adjoints")
     parser.add_argument("--verify", type=Path)
     parser.add_argument("--check", type=Path, help="compare a Mojo snapshot directory against --verify")
     args = parser.parse_args()
@@ -190,6 +194,16 @@ if __name__ == "__main__":
     device = "cpu" if args.engine == "cpu" else "cuda"
     sync = torch.cuda.synchronize if device == "cuda" else lambda: None
     torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+    project = torch.matmul
+    if args.bf16:
+        if device != "cuda":
+            parser.error("--bf16 requires a CUDA device")
+        mixed = mixed_matmul(device, args.engine.startswith("compile"), save_rounded=True)
+
+        def project(x, weight):
+            return mixed(x.flatten(0, 1), weight).view(*x.shape[:-1], weight.shape[-1])
+
     if device == "cuda":
         torch.cuda.set_stream(torch.cuda.Stream())
     for name in ("encoder", "predict", "train"):

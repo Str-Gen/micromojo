@@ -45,15 +45,51 @@ def inputs(name, n):
     return uniform(x, 1), (np.arange(n, dtype=np.int32) * 3 + 1) % classes, [uniform(s, .02) for s in shapes]
 
 
-def bf16_mm(a, b):
-    # Independent BF16 rounding of both operands. Every product, including
-    # the two adjoints, has an FP32 accumulator and FP32 output.
-    x, y = a.bfloat16(), b.bfloat16()
-    if device == "cuda":
-        if args.engine.startswith("compile"):
-            return cuda_product(x, y)
-        return torch.mm(x, y, out_dtype=torch.float32)
-    return x.float() @ y.float()
+def mixed_matmul(device, compiled, *, save_rounded=False):
+    """Round both operands of each of the three products, with FP32 outputs."""
+    import torch
+
+    def product(x, y):
+        if device == "cuda":
+            return torch.mm(x, y, out_dtype=torch.float32)
+        return x.float() @ y.float()
+
+    # PyTorch 2.8's fake-tensor kernel lacks the out_dtype argument to
+    # mm. Expose just that same operation and its shape to Inductor.
+    if compiled and device == "cuda":
+        @torch.library.custom_op("microbench::product", mutates_args=())
+        def cuda_product(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            return torch.mm(x, y, out_dtype=torch.float32)
+
+        @cuda_product.register_fake
+        def _(x, y):
+            return x.new_empty((x.shape[0], y.shape[1]), dtype=torch.float32)
+
+        # Dynamo can trace an OpOverload captured by a local autograd
+        # function even when it cannot reconstruct a CustomOpDef.
+        product = torch.ops.microbench.product.default
+
+    class Mixed(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, a, b):
+            x, y = a.bfloat16(), b.bfloat16()
+            if save_rounded:
+                ctx.save_for_backward(x, y)
+            else:
+                ctx.save_for_backward(a, b)
+            return product(x, y)
+
+        @staticmethod
+        def backward(ctx, dy):
+            a, b = ctx.saved_tensors
+            # Keep the original step harness's independent casts. The
+            # image harness also reuses the incoming rounded gradient.
+            if save_rounded:
+                dy = dy.bfloat16()
+            return (product(dy.bfloat16(), b.T.bfloat16()) if ctx.needs_input_grad[0] else None,
+                    product(a.T.bfloat16(), dy.bfloat16()) if ctx.needs_input_grad[1] else None)
+
+    return Mixed.apply
 
 
 def run(name, batch, train):
@@ -70,7 +106,7 @@ def run(name, batch, train):
         opt = torch.optim.AdamW(w, lr=1e-4, capturable=capture, **optim) if train else None
 
     def mm(a, b):
-        return Mixed.apply(a, b) if args.bf16 else a @ b
+        return mixed(a, b) if args.bf16 else a @ b
 
     def norm(a):
         if tiny:
@@ -227,28 +263,8 @@ if __name__ == "__main__":
         ops = F
         device = "cpu" if args.target == "cpu" else "mps" if sys.platform == "darwin" else "cuda"
 
-        # PyTorch 2.8's fake-tensor kernel lacks the out_dtype argument to
-        # mm. Expose just that same operation and its shape to Inductor.
-        if args.engine.startswith("compile") and args.bf16 and device == "cuda":
-            @torch.library.custom_op("microbench::product", mutates_args=())
-            def cuda_product(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-                return torch.mm(x, y, out_dtype=torch.float32)
-
-            @cuda_product.register_fake
-            def _(x, y):
-                return x.new_empty((x.shape[0], y.shape[1]), dtype=torch.float32)
-
-        class Mixed(torch.autograd.Function):
-            @staticmethod
-            def forward(ctx, a, b):
-                ctx.save_for_backward(a, b)
-                return bf16_mm(a, b)
-
-            @staticmethod
-            def backward(ctx, dy):
-                a, b = ctx.saved_tensors
-                return (bf16_mm(dy, b.T) if ctx.needs_input_grad[0] else None,
-                        bf16_mm(a.T, dy) if ctx.needs_input_grad[1] else None)
+        if args.bf16:
+            mixed = mixed_matmul(device, args.engine.startswith("compile"))
 
         torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
         torch.backends.cuda.matmul.allow_tf32 = False
