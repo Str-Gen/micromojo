@@ -10,7 +10,7 @@ from std.memory import ArcPointer, stack_allocation
 from std.runtime import parallelism_level
 from std.sys import simd_width_of, size_of
 from max.gpu.host.info import default_accelerator, try_default_accelerator_succeeds
-from std.utils import IndexList, Variant
+from std.utils import IndexList, StaticTuple, Variant
 from std.math import ceildiv
 from max.gpu import WARP_SIZE, barrier, block_idx, global_idx, thread_idx
 from max.gpu.primitives import warp
@@ -420,3 +420,46 @@ def _merge[groups: Int, team: Int, w: Int, dt: DType](x: SIMD[dt, w]) -> SIMD[dt
                 result += tmp.unsafe_offset((i * team + lane) * w).unsafe_load[width=w]()
         barrier()
     return result
+
+
+@fieldwise_init
+struct _Span[T: TrivialRegisterPassable](TrivialRegisterPassable):
+    var data: Self.T
+    var size: Int
+
+
+def _apply_spans[
+    limit: Int, T: TrivialRegisterPassable, Make: def(Int) raises -> _Span[T],
+    Op: (def[w: Int](T, Int) -> None) & RegisterPassable & ImplicitlyCopyable,
+](dev: Device, i: Int, end: Int, make: Make, op: Op) raises -> Int:
+    """Apply one elementwise operation to up to limit disjoint spans.
+
+    Each span supplies its own pointers and count. The caller guarantees
+    i < end and a single stream. Return the next span to process.
+    """
+    var parts = StaticTuple[_Span[T], limit](fill=make(i))
+    var total, stop = parts[0].size, i + 1
+    var width = 4 if dev.is_gpu else simd_width_of[DType.float32]()
+    var aligned = True
+    while stop < min(i + limit, end):
+        if not dev.is_gpu and total % width:
+            break
+        aligned = aligned and total % width == 0
+        parts[stop - i] = make(stop)
+        total += parts[stop - i].size
+        stop += 1
+
+    def update[w: Int, al: Int = 1](c: Coord) {var}:
+        var j, segment = Int(c[0]), parts[0]
+        comptime for t in range(1, limit):
+            if j >= segment.size:
+                j -= segment.size
+                segment = parts[t]
+        op[w](segment.data, j)
+
+    # A scalar GPU lane cannot cross a boundary between ragged parameters.
+    if aligned:
+        dev.launch[gpu_width=4](total, update)
+    else:
+        dev.launch(total, update)
+    return stop

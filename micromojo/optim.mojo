@@ -6,9 +6,7 @@ As upstream, SGD and Muon are configurations of LARS, and Adam and AdamW of LAMB
 from std.collections import Set
 from std.math import ceildiv, isfinite, sqrt
 from layout import Coord
-from .device import Ptr, ptr
-from std.utils import StaticTuple
-from std.sys import simd_width_of
+from .device import Ptr, _apply_spans, _Span, ptr
 from .tensor import NORM, Tensor, _row_fold
 
 comptime F32 = Tensor[DType.float32]
@@ -20,43 +18,13 @@ struct _EMA(TrivialRegisterPassable):
     var src: Ptr[.float32]
 
 
-@fieldwise_init
-struct _Span[T: TrivialRegisterPassable](TrivialRegisterPassable):
-    var data: Self.T
-    var size: Int
-
-
-def _apply[
-    limit: Int, T: TrivialRegisterPassable, Make: def(Int) raises -> T,
-    Op: (def[w: Int](T, Int) -> None) & RegisterPassable & ImplicitlyCopyable,
-](params: List[F32], i: Int, make: Make, op: Op) raises -> Int:
-    """Group adjacent elementwise updates on one stream without packing tensor storage."""
-    ref dev = params[i].node[].device
-    var parts = StaticTuple[_Span[T], limit](fill=_Span[T](make(i), params[i].numel()))
-    var total, stop = parts[0].size, i + 1
-    var width = 4 if dev.is_gpu else simd_width_of[DType.float32]()
-    var aligned = True
-    while stop < min(i + limit, len(params)):
-        if dev != params[stop].node[].device or (not dev.is_gpu and total % width):
-            break
-        aligned = aligned and total % width == 0
-        parts[stop - i] = _Span[T](make(stop), params[stop].numel())
-        total += parts[stop - i].size
+def _stream_end(params: List[F32], i: Int, limit: Int) -> Int:
+    var stop = i + 1
+    while (
+        stop < min(i + limit, len(params))
+        and params[stop].node[].device == params[i].node[].device
+    ):
         stop += 1
-
-    def update[w: Int, al: Int = 1](c: Coord) {var}:
-        var j, segment = Int(c[0]), parts[0]
-        comptime for t in range(1, limit):
-            if j >= segment.size:
-                j -= segment.size
-                segment = parts[t]
-        op[w](segment.data, j)
-
-    # A scalar GPU lane cannot cross a boundary between ragged parameters.
-    if aligned:
-        dev.launch[gpu_width=4](total, update)
-    else:
-        dev.launch(total, update)
     return stop
 
 
@@ -80,8 +48,8 @@ def update_ema(target: List[F32], source: List[F32], decay: Float64) raises:
         return
     var prior, fresh = Float32(decay), Float32(1 - decay)
 
-    def part(i: Int) raises {imm} -> _EMA:
-        return _EMA(target[i].unsafe_ptr(), source[i].unsafe_ptr())
+    def part(i: Int) raises {imm} -> _Span[_EMA]:
+        return _Span[_EMA](_EMA(target[i].unsafe_ptr(), source[i].unsafe_ptr()), target[i].numel())
 
     def blend[w: Int](p: _EMA, j: Int) {var}:
         var dst, src = p.dst.unsafe_offset(j), p.src.unsafe_offset(j)
@@ -92,7 +60,12 @@ def update_ema(target: List[F32], source: List[F32], decay: Float64) raises:
 
     var i = 0
     while i < len(target):
-        i = _apply[8, _EMA](target, i, part, blend) if i + 1 < len(target) else _apply[1, _EMA](target, i, part, blend)
+        ref d = target[i].node[].device
+        var end = _stream_end(target, i, 8)
+        if end == i + 1:
+            i = _apply_spans[1, _EMA](d, i, end, part, blend)
+        else:
+            i = _apply_spans[8, _EMA](d, i, end, part, blend)
 
 
 def newton_schulz(g: F32, steps: Int, coefficients: List[Float64], eps: Float64 = 1e-7) raises -> F32:
@@ -305,11 +278,12 @@ struct LAMB(Movable, Optimizer):
 
     def _moments[limit: Int](self, i: Int, out_step: F32) raises -> Int:
         """Group adjacent Adam parameters on one stream. LAMB needs a direction per parameter."""
-        def part(j: Int) raises {imm} -> _Moments:
+        def part(j: Int) raises {imm} -> _Span[_Moments]:
             ref node = self.params[j].node[]
-            return _Moments(
+            var state = _Moments(
                 ptr(node.buf), ptr(node.grad.value()[].buf), ptr(self.m[j].node[].buf), ptr(self.v[j].node[].buf),
             )
+            return _Span[_Moments](state, self.params[j].numel())
 
         var output = out_step.unsafe_ptr()
         var adam = self.adam
@@ -329,7 +303,9 @@ struct LAMB(Movable, Optimizer):
             var step = (m * inv_m) / (sqrt(v * inv_v) + eps) + x * wd
             dst.unsafe_offset(j).unsafe_store(x - step * lr if adam else step)
 
-        return _apply[limit, _Moments](self.params, i, part, update)
+        return _apply_spans[limit, _Moments](
+            self.params[i].node[].device, i, _stream_end(self.params, i, limit), part, update,
+        )
 
     def step(mut self) raises:
         _validate[True](self.params, self.m, self.v)
