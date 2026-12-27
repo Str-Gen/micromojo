@@ -239,7 +239,7 @@ def check(device: Device) raises:
 
 def large_replay(d: Device) raises:
     # The weight gradient reduces 1920 entries, ending partway through
-    # a four-stage ring. The weights and activations change after capture.
+    # a four-stage ring on Hopper. Both operands change after capture.
     var rows, cols, depth = 1920, 1792, 2048
     # Each dyadic weight is exactly representable. A small perturbation
     # rounds away on conversion. Every subsequent sum fits in FP32.
@@ -273,10 +273,18 @@ def large_replay(d: Device) raises:
             assert_equal(actual.shape(), expected.shape())
             assert_equal((actual - expected).square().sum().item(), Float32(0))
 
+    comptime if default_accelerator()._is_sm_8x():
+        # Two complete grids of 128² outputs with padding only along K.
+        # Distinct batches expose incorrect offsets into either packed input.
+        var left = operand(2 * 1280, 1031, 3).reshape([2, 1280, 1031])
+        var right = operand(2 * 1031, 1152, 5).reshape([2, 1031, 1152])
+        var difference = left.matmul[.bfloat16](right) - (left @ right)
+        assert_equal(difference.square().sum().item(), Float32(0))
+
 
 def main() raises:
     check(Device())
     comptime if gpu_target_available():
         check(Device.gpu())
-        comptime if default_accelerator()._is_sm_9x():
+        comptime if default_accelerator()._is_sm_9x() or default_accelerator()._is_sm_8x():
             large_replay(Device.gpu())

@@ -301,6 +301,10 @@ MAX's multistage matrix multiply with Tensor Core instructions.
 The scheduler uses 32×32 tiles for small grids. For larger grids it
 compares 64×64 and 96×96 tiles by rounding each block count up to a
 whole number of waves across the device's streaming multiprocessors.
+On SM 8.x with at least 128 KiB of shared memory per multiprocessor,
+large products can use 128×128 tiles. Each block stages four pairs
+of 32-deep panels in 64 KiB. This schedule requires complete row and
+column tiles and keeps the original packed batch strides.
 Packing zero-fills even the last partial tile of each matrix in a batch.
 For unpadded contiguous operands, each lane converts four FP32 values.
 On Hopper, [a separate schedule](micromojo/_hopper.mojo) handles large

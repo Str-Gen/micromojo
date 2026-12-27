@@ -223,15 +223,26 @@ def _product(
             and 2 * (m // 128) * (n // 256) >= DeviceContext[].default_device_info.sm_count):
             hopper(ctx, pair[], c, extra[], Bool(bias), m, n, depth, ceildiv(m, tile) * tile)
             return
-    # Keep the largest stage ring within 48 KiB of shared memory.
+
+    def launch[side: Int]() raises {imm}:
+        comptime chunk, stages = (32, 4) if side >= 96 else (_K, _STAGES)
+        ctx.enqueue_function[_mma[side, chunk, stages]](
+            pair[], extra[], Int32(Bool(bias)), c, Int64(m), Int64(n), Int64(depth),
+            grid_dim=(ceildiv(n, side), ceildiv(m, side), batches), block_dim=_THREADS,
+            shared_mem_bytes=4 * side * chunk * stages,
+        )
+
+    comptime info = DeviceContext[].default_device_info
+    comptime if default_accelerator()._is_sm_8x() and info.shared_memory_per_multiprocessor >= 128 * 1024:
+        # Two four-stage 128² blocks fit per SM. Only change the tile when
+        # neither operand has padding so the packed batch strides agree.
+        if m % 128 == n % 128 == m % tile == n % tile == 0:
+            var blocks = m // 128 * (n // 128) * batches
+            if (depth >= 1024 and 2 * blocks >= 3 * info.sm_count) or (depth >= 512 and blocks >= 5 * info.sm_count):
+                return launch[128]()
     comptime for side in range(32, 97, 32):
         if tile == side:
-            comptime chunk, stages = (32, 4) if side == 96 else (_K, _STAGES)
-            ctx.enqueue_function[_mma[side, chunk, stages]](
-                pair[], extra[], Int32(Bool(bias)), c, Int64(m), Int64(n), Int64(depth),
-                grid_dim=(ceildiv(n, side), ceildiv(m, side), batches), block_dim=_THREADS,
-                shared_mem_bytes=4 * side * chunk * stages,
-            )
+            return launch[side]()
 
 
 def bf16_gemm[ta: Bool, tb: Bool](
