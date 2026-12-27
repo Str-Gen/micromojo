@@ -11,6 +11,12 @@ The projector maps each pooled vector to 128 features. The loss is 0.95
 times the mean squared deviation from the view average plus 0.05 times
 SIGReg, integrated with 17 knots on the positive half of the interval.
 
+On a GPU worker, `pixi run --locked bench-lejepa -- 8` times eight
+steps per window for 64, 256 and 1,024 random directions. Pass `0`
+instead to print the number and total bytes of buffers held by each
+recording. See the [storage measurement](#computing-both-moments-in-one-pass)
+for what this count includes.
+
 Each step draws fresh Gaussian vectors, normalizes them, and overwrites
 the direction matrix **before** replay. Capturing the draw itself would
 repeat its seed. Replay computes both branches, their loss and gradients.

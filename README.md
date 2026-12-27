@@ -12,6 +12,8 @@ pixi run --locked test-package      # isolated compiled consumers
 pixi run --locked ramp -- cpu
 pixi run --locked ramp -- gpu       # requires a GPU
 pixi run --locked ramp -- gpu jepa  # just the 12 visual prediction probes
+pixi run --locked bench-jepa -- replay 24 14 4 selected
+pixi run --locked bench-lejepa -- 8
 ```
 
 The lockfile pins Mojo 1.3.0 and MAX 26.8.0. The suite includes 57 small
@@ -605,8 +607,9 @@ needs a dataset or Python framework.
 | 56 | Deeper video encoder | Stack four blocks, supervise the final features |
 | 57 | Multi-level prediction | Keep that encoder and supervise three intermediate levels as well |
 
-The 57 probes ran on a GPULab CPU, H200 NVL and A100 PCIe with 114 optimizer steps
-and 514 directional derivative checks per device. The earlier 45 probes
+The 57 probes ran on GPULab CPUs, H200 NVL, A100 PCIe and RTX PRO 4500
+Blackwell with 114 optimizer steps and 514 directional derivative
+checks per device. The earlier 45 probes
 ran on each of five targets with 90 optimizer steps and
 307 directional derivative checks per target. The worst accepted absolute
 directional error was `1.11e-3` rounded up. See the [scorecard](benchmarks/steps.md)
