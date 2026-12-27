@@ -14,6 +14,40 @@ from .tensor import NORM, Tensor, _row_fold
 comptime F32 = Tensor[DType.float32]
 
 
+def update_ema(target: List[F32], source: List[F32], decay: Float64) raises:
+    """Update independent, frozen FP32 weights in place after an optimizer step.
+
+    Each destination gets decay * target + (1 - decay) * source. Validate the
+    entire list first, including aliases made with detach() and reshape().
+    """
+    if not 0 <= decay <= 1 or len(target) != len(source):
+        raise Error("EMA needs matching parameter lists and decay in [0, 1]")
+    var seen = Set[Int]()
+    for p in source:
+        _ = seen.insert(Int(Pointer(to=p.node[].buf[])))
+    for i in range(len(target)):
+        ref t = target[i]
+        t._check_match(source[i])
+        if t.requires_grad() or seen.insert(Int(Pointer(to=t.node[].buf[]))):
+            raise Error("EMA destinations must be frozen and have independent storage")
+    if decay == 1:
+        return
+    var prior, fresh = Float32(decay), Float32(1 - decay)
+    for i in range(len(target)):
+        ref t = target[i]
+        var dst, src = t.unsafe_ptr(), source[i].unsafe_ptr()
+
+        def blend[w: Int, al: Int = 1](c: Coord) {var}:
+            var j = Int(c[0])
+            # SAFETY: shapes match and each lane owns a disjoint destination.
+            var value = src.unsafe_offset(j).unsafe_load[width=w]()
+            if prior != 0:
+                value = dst.unsafe_offset(j).unsafe_load[width=w]() * prior + value * fresh
+            dst.unsafe_offset(j).unsafe_store(value)
+
+        t.node[].device.launch[gpu_width=4](t.numel(), blend)
+
+
 def newton_schulz(g: F32, steps: Int, coefficients: List[Float64], eps: Float64 = 1e-7) raises -> F32:
     """Odd-polynomial orthogonalization of a matrix."""
     var s = g.shape()

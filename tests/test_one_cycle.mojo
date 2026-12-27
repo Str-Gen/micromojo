@@ -3,7 +3,7 @@
 from std.math import sqrt
 from micromojo import gpu_target_available
 from std.testing import assert_equal, assert_true, assert_raises
-from micromojo import AdamW, Device, LAMB, LARS, Muon, OneCycle, SGD, Tensor, clip_grad_norm
+from micromojo import AdamW, Device, LAMB, LARS, Muon, OneCycle, SGD, Tensor, clip_grad_norm, update_ema
 
 comptime F32 = Tensor[DType.float32]
 
@@ -301,9 +301,47 @@ def test_clipping(device: Device) raises:
     print("PASS global clipping", device.name())
 
 
+def test_ema(device: Device) raises:
+    var x = F32.full([17], 2, device, requires_grad=True)
+    var y = F32.full([17], -2, device, requires_grad=True)
+    var avg = F32.full([17], 6, device)
+    var other = F32.full([17], 0, device)
+    var source: List[F32] = [x.copy(), y.copy()]
+    var target: List[F32] = [avg.copy(), other.copy()]
+    update_ema(target, source, 0.75)
+    assert_equal(avg.values(), List[Float32](length=17, fill=5))
+    assert_equal(other.values(), List[Float32](length=17, fill=-0.5))
+    x.assign(F32.full([17], 1, device))
+    update_ema(target, source, 0.25)
+    assert_equal(avg.values(), List[Float32](length=17, fill=2))
+    assert_equal(other.values(), List[Float32](length=17, fill=-1.625))
+    assert_true(not avg.requires_grad() and avg.is_leaf())
+    with assert_raises():
+        _ = x.grad()
+    # A bad last entry must leave the entire list untouched.
+    for bad in [y.copy(), x.detach(), avg.reshape([17]), F32.full([1, 17], 0, device)]:
+        with assert_raises():
+            update_ema([avg.copy(), bad.copy()], source, 0.5)
+    with assert_raises():
+        update_ema([avg.copy()], source, 0.5)
+    for invalid in [-0.01, 1.01]:
+        with assert_raises():
+            update_ema(target, source, invalid)
+    update_ema(target, source, 1)
+    assert_equal(avg.values(), List[Float32](length=17, fill=2))
+    update_ema(target, source, 0)
+    assert_equal(avg.values(), x.values())
+    assert_equal(other.values(), y.values())
+    if device.is_gpu:
+        with assert_raises():
+            update_ema([avg.copy()], [F32.full([17], 1, Device())], 0.9)
+    print("PASS EMA", device.name())
+
+
 def main() raises:
     test_schedule()
     var device = Device()
+    test_ema(device)
     test_clipping(device)
     test_updates(device)
     test_descent(device)
@@ -312,6 +350,7 @@ def main() raises:
     test_groups(device)
     comptime if gpu_target_available():
         var gpu = Device.gpu()
+        test_ema(gpu)
         test_clipping(gpu)
         test_updates(gpu)
         test_descent(gpu)
