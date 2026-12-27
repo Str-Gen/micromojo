@@ -259,13 +259,13 @@ def scaled_dot_product_attention(
         # Full tiles at D=64 share 8 keys per 8-lane group across 4 queries.
         var t, s = shape[1], ks[1]
         comptime if _WIDE_CPU:
-            # Reuse each 16-key slice across four host queries and
+            # Reuse each 16-key slice across eight host queries and
             # transpose that schedule for the key and value gradients.
             if not q.node[].device.is_gpu and not causal and min(t, s) >= 128 and t % 16 == s % 16 == 0:
                 if d == 32:
-                    return online[32, 4, 4](q, k, v, causal, window, heads, causal_block_size)
+                    return online[32, 8, 4, host_panels=True](q, k, v, causal, window, heads, causal_block_size)
                 if d == 64:
-                    return online[64, 4, 4](q, k, v, causal, window, heads, causal_block_size)
+                    return online[64, 8, 8, host_panels=True](q, k, v, causal, window, heads, causal_block_size)
         if d == 64 and not causal and t % 64 == s % 128 == 0 and min(t, s) >= (512 if q.node[].device.is_gpu else 1024):
             return online[64, 4](q, k, v, causal, window, heads, causal_block_size)
         comptime for i in range(3):

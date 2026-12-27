@@ -173,6 +173,10 @@ def check(device: Device) raises:
         compare(device, 4, 17, 7, True, only=only, heads=2, group=6)
         compare(device, 5, 11, 7, True, 2, only=only, heads=4)
         compare(device, 69, 73, 128, True, only=only)
+        # Complete 16-token panels with shared keys, including dV
+        # without the softmax derivative and the delta-only pass for dK.
+        compare(device, 128, 144, 32, False, only=only, heads=4, kv=2)
+        compare(device, 160, 128, 64, False, only=only, heads=2, kv=1)
         if device.is_gpu:
             compare(device, 193, 237, 64, True, only=only, heads=4, kv=2, group=19)
             compare(device, 512, 512, 64, False, only=only)

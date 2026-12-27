@@ -3,6 +3,7 @@
 from std.math import exp, sqrt
 from std.sys import simd_width_of
 from std.utils import StaticTuple
+from linalg.transpose import _process_tile
 from max.gpu import WARP_SIZE
 from max.gpu.primitives import block, warp
 from .device import Ptr, _load, _merge, _store
@@ -51,10 +52,53 @@ def _dots[width: Int, team: Int, w: Int, depth: Int](
     return result
 
 
-def online[width: Int, pack: Int = 1, reverse_pack: Int = min(2, pack)](
+def _panels(x: F) raises -> F:
+    """Transpose groups of 16 tokens, keeping all heads of one group together."""
+    # Both the head width and token count are multiples of 16. The
+    # resulting temporary has exactly as many elements as the input.
+    var cols = x.node[].shape[2]
+    var y = F.unsafe_empty(x.device(), x.shape())
+    var src, dst = x.unsafe_ptr(), y.unsafe_ptr()
+
+    def task(i: Int) {imm}:
+        var off = i * 16 * cols
+        for j in range(0, cols, 16):
+            _process_tile[16, 16, .float32](j, 0, cols, 16, dst.unsafe_offset(off), src.unsafe_offset(off))
+
+    x.device()._parallel(task, x.numel() // (cols * 16))
+    return y^
+
+
+@inline(.always)
+def _products[pack: Int, d: Int, tile: Int](
+    x: Ptr[.float32], columns: Ptr[.float32], base: Int, first: Int, sources: Int, targets: Int,
+) -> StaticTuple[SIMD[.float32, tile], pack]:
+    # Each lane owns a dot product. The head offset in a transposed
+    # group is 16 times the original offset. Keep the same FMA order
+    # when exchanging Q and K during backward.
+    comptime assert tile == 16 and d % 16 == 0
+    comptime V = SIMD[.float32, tile]
+    var even, odd = StaticTuple[V, pack](fill=0), StaticTuple[V, pack](fill=0)
+    var a = x.unsafe_offset(base * d)
+    var b = columns.unsafe_offset((first + first % targets * (tile - 1)) * d)
+    for i in range(0, d, 4):
+        comptime for j in range(4):
+            var v = b.unsafe_offset((i + j) * tile).unsafe_load[width=tile]()
+            comptime for p in range(pack):
+                var u = V(a[unsafe_offset=p * sources * d + i + j])
+                comptime if j % 2:
+                    odd[p] = v.fma(u, odd[p])
+                else:
+                    even[p] = v.fma(u, even[p])
+    comptime for p in range(pack):
+        even[p] += odd[p]
+    return even
+
+
+def online[width: Int, pack: Int = 1, reverse_pack: Int = min(2, pack), host_panels: Bool = False](
     q: F, k: F, v: F, causal: Bool, window: Int, heads: Int, causal_block_size: Int,
 ) raises -> F:
-    """Pack adjacent rows only for full, unmasked tiles. Each then reuses the loaded key and value."""
+    """Adjacent queries reuse keys and values on full, unmasked tiles."""
     var t, s = q.node[].shape[1], k.node[].shape[1]
     comptime capacity = width if width else 128
     var d = width if width else q.node[].shape[2] // heads
@@ -67,6 +111,9 @@ def online[width: Int, pack: Int = 1, reverse_pack: Int = min(2, pack)](
     var stats = F.unsafe_empty(q.device(), [rows, 3]) if tracked else y.copy()
     var pq, pk, pv = q.unsafe_ptr(), k.unsafe_ptr(), v.unsafe_ptr()
     var py, ps = y.unsafe_ptr(), stats.unsafe_ptr()
+
+    var panel = _panels(k) if host_panels else k.copy()
+    var columns = panel.unsafe_ptr()
 
     def forward[lanes: Int](row: Int, lane: Int) {var}:
         comptime team = min(lanes, capacity // 8)
@@ -90,8 +137,11 @@ def online[width: Int, pack: Int = 1, reverse_pack: Int = min(2, pack)](
             comptime for j in range(tile):
                 var index = start + j * groups + group
                 positions[j] = first + (index if pack > 1 else min(index, hi - 1)) * kv_heads
+            comptime if host_panels:
+                scores = _products[pack, width, tile](pq, columns, base, positions[0], heads, kv_heads)
             comptime for p in range(pack):
-                scores[p] = _dots[width, team](query[p], pk, positions, d, col)
+                comptime if not host_panels:
+                    scores[p] = _dots[width, team](query[p], pk, positions, d, col)
                 var peak = scores[p].reduce_max() if start == lo else max(m[p], scores[p].reduce_max())
                 var correction = Float32(0) if start == lo else exp((m[p] - peak) * scale)
                 acc[p] *= correction
@@ -124,19 +174,26 @@ def online[width: Int, pack: Int = 1, reverse_pack: Int = min(2, pack)](
                     ps[unsafe_offset=r * 3] = m[p]
                     ps[unsafe_offset=r * 3 + 1] = 1 / denom[p]
 
-    if not try_tiled[width, False](
-        q, k, v, y, y, y, y, stats, heads, causal=causal, window=window, group=causal_block_size, write=True, second=tracked,
-    ):
-        q.node[].device.rows[block_threshold=8192](rows // pack, d * (min(window, s) if window else s), forward)
+    comptime if host_panels:
+        def host(row: Int) {var}:
+            forward[1](row, 0)
+
+        q.device()._parallel(host, rows // pack)
+    else:
+        if not try_tiled[width, False](
+            q, k, v, y, y, y, y, stats, heads, causal=causal, window=window, group=causal_block_size, write=True, second=tracked,
+        ):
+            q.node[].device.rows[block_threshold=8192](rows // pack, d * (min(window, s) if window else s), forward)
+    _ = panel^
     if not tracked:
         return y^
     return q._result(
         y^, CUSTOM, [q.copy(), k.copy(), v.copy(), stats^],
-        [Int(causal), window, heads, causal_block_size], vjp=_backward[width, reverse_pack],
+        [Int(causal), window, heads, causal_block_size], vjp=_backward[width, reverse_pack, host_panels],
     )
 
 
-def _backward[width: Int, pack: Int](y: F, dy: F, inputs: List[F]) raises -> List[Optional[F]]:
+def _backward[width: Int, pack: Int, host_panels: Bool](y: F, dy: F, inputs: List[F]) raises -> List[Optional[F]]:
     # One writer per gradient row. Revisit scores in the opposite direction
     # for dK and dV, avoiding atomics, partial buffers and ordering dependence.
     ref q = inputs[0]
@@ -168,8 +225,19 @@ def _backward[width: Int, pack: Int](y: F, dy: F, inputs: List[F]) raises -> Lis
         var copies = heads // kv_heads if by_key else 1
         var count = (k.numel() if by_key else q.numel()) // (d * pack)
 
+        # dK alone needs only the delta pass on the query side.
+        # dV alone uses the probabilities without their derivative.
+        var left_panel = q.copy()
+        var right_panel = dy.copy()
+        comptime if host_panels:
+            if by_key or need_q:
+                left_panel = _panels(q) if by_key else _panels(k)
+                if not by_key or need_k:
+                    right_panel = _panels(dy) if by_key else _panels(v)
+        var a, b = left_panel.unsafe_ptr(), right_panel.unsafe_ptr()
+
         def visit[lanes: Int](row: Int, lane: Int) {var}:
-            comptime depth = (16 if pack == 4 else 4) if width and lanes == 1 else (2 if width and pack == 1 else 1)
+            comptime depth = (16 if host_panels else 4) if width and lanes == 1 else (2 if width and pack == 1 else 1)
             comptime team = min(lanes, capacity // 8)
             comptime groups = lanes // team
             comptime w = capacity // team
@@ -207,9 +275,17 @@ def _backward[width: Int, pack: Int](y: F, dy: F, inputs: List[F]) raises -> Lis
                         var index = start + u * groups + group
                         rows[u] = first + (index if pack > 1 else min(index, hi - 1)) * targets + head
 
+                    var products = StaticTuple[Scores, pack](fill=0)
+                    var weights = StaticTuple[Scores, pack](fill=0)
+                    comptime if host_panels:
+                        products = _products[pack, width, depth](pk if by_key else pq, a, base, rows[0], sources, targets)
+                        if not by_key or need_k:
+                            weights = _products[pack, width, depth](pv if by_key else g, b, base, rows[0], sources, targets)
                     comptime for p in range(pack):
-                        var scores = _dots[width, team](local[p], left, rows, d, col)
-                        var dp = _dots[width, team](paired[p], right, rows, d, col)
+                        var scores, dp = products[p], weights[p]
+                        comptime if not host_panels:
+                            scores = _dots[width, team](local[p], left, rows, d, col)
+                            dp = _dots[width, team](paired[p], right, rows, d, col)
                         var inv, deltas = Scores(0), Scores(delta[p])
                         comptime for u in range(depth):
                             var offset = (rows[u] if by_key else base + p * sources) * 3
@@ -218,13 +294,17 @@ def _backward[width: Int, pack: Int](y: F, dy: F, inputs: List[F]) raises -> Lis
                                 inv[u] = ps[unsafe_offset=offset + 1]
                             if by_key and need_k:
                                 deltas[u] = ps[unsafe_offset=offset + 2]
-                        var prob = exp(scores * scale) * inv
-                        var coeff = prob * (dp - deltas) * scale
-                        comptime for u in range(depth):
-                            if by_key and need_v:
-                                av[p] += prob[u] * _load[w, width > 0](g, rows[u], d, col)
-                            if not by_key or need_k:
-                                acc[p] += coeff[u] * _load[w, width > 0](left, rows[u], d, col)
+                        weights[p] = exp(scores * scale) * inv
+                        products[p] = weights[p] * (dp - deltas) * scale
+                    comptime for u in range(depth):
+                        if by_key and need_v:
+                            var upstream = _load[w, width > 0](g, rows[u], d, col)
+                            comptime for p in range(pack):
+                                av[p] += weights[p][u] * upstream
+                        if not by_key or need_k:
+                            var key = _load[w, width > 0](left, rows[u], d, col)
+                            comptime for p in range(pack):
+                                acc[p] += products[p][u] * key
             comptime for p in range(pack):
                 comptime if groups > 1:
                     acc[p] = _merge[groups, team](acc[p])
@@ -237,11 +317,20 @@ def _backward[width: Int, pack: Int](y: F, dy: F, inputs: List[F]) raises -> Lis
                     if by_key and need_v:
                         _store(gv, r, d, col, av[p])
 
-        if not try_tiled[width, True, by_key](
-            q, k, v, y, dy, dk if by_key else dq, dv, stats, heads, causal=causal, window=window, group=causal_block_size,
-            write=need_k if by_key else need_q, second=by_key and need_v,
-        ):
-            y.node[].device.rows[block_threshold=8192](count, d * (min(window, inner) if window else inner), visit)
+        comptime if host_panels:
+            def host(row: Int) {var}:
+                visit[1](row, 0)
+
+            q.device()._parallel(host, count)
+        else:
+            if not try_tiled[width, True, by_key](
+                q, k, v, y, dy, dk if by_key else dq, dv, stats, heads, causal=causal, window=window, group=causal_block_size,
+                write=need_k if by_key else need_q, second=by_key and need_v,
+            ):
+                y.node[].device.rows[block_threshold=8192](count, d * (min(window, inner) if window else inner), visit)
+
+        _ = left_panel^
+        _ = right_panel^
 
     if need_q or need_k:
         sweep[False]()
