@@ -11,7 +11,10 @@ are already on the device. Process startup and ahead-of-time compilation
 are outside the timed regions. A [separate experiment](jepa-stream.md)
 measures input overhead with a stream of RGB images. The
 [LeJEPA run](lejepa.md) times the teacher-free objective with a
-fresh random projection on every update.
+fresh random projection on every update. For matched full-step comparisons,
+see the [H200](#h200-nvl), [A100](#a100-pcie),
+[Blackwell](#short-attention-in-the-full-image-model) and
+[Xeon](#xeon-platinum-8168) results.
 
 Each median and nearest-rank p95 pools 21 synchronized window averages
 from three processes. The [two-GPU experiment](data_parallel.md#image-prediction-on-two-h200-nvls)
@@ -412,6 +415,59 @@ and 11/22 cases. Against the previous Mojo build the ratios were 1.012×
 and 1.041×. All 5,187,678,648 FP32 comparisons passed, with maximum
 absolute error below `5.46e-6`. These include 1,045,913,688 bitwise
 comparisons of each Mojo build with its own eager execution.
+
+#### Short attention in the full image model
+
+[Raw windows](results/blackwell-jepa-short.csv.gz) · [Snapshot checks](results/blackwell-jepa-short.checks.csv) ·
+[BF16 comparison](jepa-precision.md#short-attention-with-matched-projection-precision)
+
+The [short-attention schedule](blackwell.md#short-image-attention)
+also tiles selected queries in the visible encoder, teacher and
+predictor. At a grid of 14×14 those three operations have 98, 98 and
+49 queries per head respectively. The full encoder still has 196.
+At 768 channels this closed the remaining masked prediction gap at that
+grid size.
+
+Each cell gives **control / updated / fastest PyTorch** median µs for
+four images. The final column is the updated training p95. The control
+is `939a527` and the updated version is `7de4aa6`, which also includes
+the partial row panels. The two Mojo columns use replay. The best
+PyTorch median in each case came from a compiled CUDA graph.
+
+| Width | Patches | Encoder | Predict | Train | Train p95 |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 64 | 30.98 / 30.98 / 43.96 | 57.66 / 57.66 / 85.24 | 194.85 / 194.87 / 435.73 | 194.98 |
+| 128 | 196 | 49.31 / 49.28 / 64.46 | 76.05 / 73.83 / 99.93 | 288.25 / 272.60 / 506.37 | 272.75 |
+| 128 | 576 | 94.35 / 94.34 / 98.15 | 106.27 / 105.92 / 139.64 | 435.76 / 436.78 / 693.34 | 443.49 |
+| 384 | 64 | 82.85 / 75.79 / 114.71 | 104.76 / 104.66 / 120.10 | 373.20 / 366.22 / 715.19 | 366.51 |
+| 384 | 196 | 175.56 / 133.27 / 175.95 | 193.93 / 154.71 / 201.95 | 841.24 / 677.36 / 1,052.94 | 678.59 |
+| 384 | 576 | 415.73 / 415.19 / 392.03 | 350.53 / 350.02 / 398.32 | 1,539.36 / 1,538.71 / 1,912.12 | 1,569.99 |
+| 768 | 64 | 181.89 / 161.41 / 178.70 | 204.53 / 200.25 / 208.64 | 1,006.98 / 983.74 / 1,377.17 | 987.93 |
+| 768 | 196 | 518.79 / 357.57 / 420.56 | 571.36 / 410.88 / 453.96 | 2,419.06 / 1,867.16 / 2,342.41 | 1,877.62 |
+| 768 | 576 | 1,044.76 / 1,041.85 / 1,012.64 | 923.07 / 920.79 / 925.61 | 3,959.37 / 3,966.47 / 4,514.90 | 3,985.29 |
+
+Across these nine shapes, training reached **1.544×** the throughput
+of the fastest measured PyTorch runs and inference **1.193×** by
+geometric mean. The medians won 9/9 and 16/18 cases. The p95 goal
+held in 9/9 and 12/18. PyTorch led the two wider encoders at 576
+patches. Relative to the Mojo control, the geometric means were
+1.065× and 1.085×. The biggest regression was 0.24% on the
+128-channel training step at 576 patches.
+
+All 5,009,695,080 FP32 comparisons passed, with maximum absolute error
+below `5.02e-6`. These include 1,007,931,464 bitwise eager versus replay
+comparisons. Selected and full queries agreed within `3.34e-6` on
+251,982,866 values in the updated build.
+
+To repeat, use the [GPU instructions](#reproducing-the-image-runs)
+with GPU 0 and CPUs 16 and 36, Python scripts at `6dc2dea` and the
+two builds above. Run once per width with `--sides 8 14 24 --batch 4
+--reps 16 --trials 3`. The archive concatenates the three runs under
+one header. Recompute the comparisons with
+
+```bash
+python3 -S benchmarks/run_jepa.py benchmarks/results/blackwell-jepa-short.csv.gz --score
+```
 
 #### Sharing the predictor context
 
