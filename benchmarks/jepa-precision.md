@@ -110,3 +110,39 @@ Pass the original mixed binary as
 `--before-bf16` and the new mixed binary as `--bf16`. The updated
 128-wide kernel is selected only on whole tiles. The measured version
 rechecked that condition at dispatch.
+
+## Locating BF16 discrepancies across implementations
+
+[Stage checks](results/a100-jepa-audit.csv) · [Mojo export](jepa_audit.mojo) · [PyTorch audit](jepa_audit.py)
+
+The second sweep's updated A100 encoder also ran with an independent
+PyTorch 2.8 reference. First the Mojo exporter checks that extracting
+intermediates leaves every final encoder value unchanged. The reference
+then runs each stage twice. One pass takes the preceding PyTorch
+outputs. The other takes the exact Mojo inputs to that operation.
+BF16 matrix inputs, FP32 accumulation and output, FP32 attention,
+tanh GELU and FP32 residual additions are common to both.
+
+With matched inputs, all 30,132,480 values met the FP32 bound
+`2e-5 + 2e-4 * abs(reference)`. The largest absolute difference was
+`5.49e-6` rounded up. With independent forward passes, small differences
+at the first layer normalization were enough to round some of the
+**next projection's inputs** differently. The first FP32 failures
+occurred in the query projection at every size.
+
+| Patches | Width | Norm 1 max error | Different BF16 codes after norm 1 | Queries outside | Final values outside | Final max error |
+|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 128 | 7.15e-7 | 2 | 49 | 1,257 | 0.001901 |
+| 196 | 384 | 7.15e-7 | 16 | 777 | 31,413 | 0.002329 |
+| 576 | 768 | 9.54e-7 | 103 | 6,693 | 311,899 | 0.002408 |
+
+For example, feeding the Mojo normalization directly into PyTorch
+at width 768 reduced the maximum query difference from 0.000282
+to zero. This isolates an error source while retaining the failed
+end-to-end comparisons. The audit does not establish mixed-precision
+training equivalence or a speed comparison across frameworks.
+
+```sh
+pixi run --locked mojo build -O3 -I . -I examples benchmarks/jepa_audit.mojo -o build/jepa-audit
+taskset -c 43,91 python benchmarks/jepa_audit.py build/audit.csv --scratch /dev/shm
+```
