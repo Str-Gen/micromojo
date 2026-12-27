@@ -11,10 +11,10 @@ pixi run --locked test-cpu          # explicit accelerator-free build
 pixi run --locked test-package      # isolated compiled consumers
 pixi run --locked ramp -- cpu
 pixi run --locked ramp -- gpu       # requires a GPU
-pixi run --locked ramp -- gpu jepa  # just the eight visual prediction probes
+pixi run --locked ramp -- gpu jepa  # just the nine visual prediction probes
 ```
 
-The lockfile pins Mojo 1.3.0 and MAX 26.8.0. The suite includes 53 small
+The lockfile pins Mojo 1.3.0 and MAX 26.8.0. The suite includes 54 small
 [training probes](#architecture-ramp). See [measurements](benchmarks/steps.md)
 for full-step times, correctness checks and bottlenecks on Ryzen, Intel,
 Apple silicon and NVIDIA. The [persistent engineering prompt](docs/astra.md)
@@ -504,9 +504,10 @@ needs a dataset or Python framework.
 | 51 | Future prediction | Hide the entire final time step and predict it from the prefix |
 | 52 | Action-conditioned next frame | Frozen features per frame, state and action tokens, attention causal across time steps |
 | 53 | Action-conditioned rollout | Start from one frame and backpropagate through three predictions |
+| 54 | LeJEPA | Align two views with shared weights and regularize their projected distribution |
 
-The 53 probes ran on a GPULab CPU and an H200 NVL with 106 optimizer steps
-and 416 directional derivative checks per device. The earlier 45 probes
+The 54 probes ran on a GPULab CPU and an H200 NVL with 108 optimizer steps
+and 427 directional derivative checks per device. The earlier 45 probes
 ran on each of five targets with 90 optimizer steps and
 307 directional derivative checks per target. The worst accepted absolute
 directional error was `1.11e-3` rounded up. See the [scorecard](benchmarks/steps.md)
@@ -555,6 +556,23 @@ observations from entering earlier features. As in the
 all tokens at one time step can interact. Later actions and frames have
 zero gradient into earlier predictions. The rollout consumes a supplied
 action and state at every step and feeds back its own visual predictions.
+It reuses the keys and values of earlier steps and computes only the
+current visual queries. Appending to the prefix keeps gradients through
+both the previous predictions and their attention inputs. The
+[rollout benchmark](benchmarks/jepa_rollout.mojo) compares that path with
+recomputing each prefix.
+
+[LeJEPA](https://arxiv.org/abs/2511.08544) trains a single encoder and
+projector on two augmented views. The [example](examples/lejepa.mojo)
+combines their mean squared deviation from the view average with
+sketched isotropic Gaussian regularization (SIGReg). Following the
+[reference implementation](https://github.com/galilai-group/lejepa/blob/main/MINIMAL.md),
+it estimates the characteristic function across each view's batch and
+integrates the squared error against a Gaussian window. The probe draws
+16 unit directions on the host per update, keeping them fixed through
+finite differences. `pixi run --locked test-lejepa` checks the value and
+gradients against scalar FP64 quadrature on the full interval.
+
 These are synthetic one-block models with fixed masks, designed to test
 training mechanics. They do not measure representation quality or planning.
 

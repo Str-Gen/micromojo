@@ -5,6 +5,7 @@ from micromojo import Device, Linear, RNG, update_ema
 from micromojo.nn import l1_loss, mse_loss, smooth_l1_loss
 from jepa import BlockMask, MaskedPrediction, PatchEncoder, PatchGrid, patchify
 from jepa_actions import ActionPredictor
+from lejepa import LeJEPA
 from ramp_common import BATCH, F32, I32, Model, Objective, probe, run_probe
 
 
@@ -52,6 +53,28 @@ def _feature_probe(
         target.assign(next)
 
     run_probe(name, model, x, Objective(target, loss), update)
+
+
+def _weighted_sum(terms: F32, weights: F32) raises -> F32:
+    return (terms * weights).sum()
+
+
+def _views(device: Device) raises:
+    var rng = RNG(712)
+    var images = rng.uniform([6, 8, 8, 3], -1, 1, device, requires_grad=False)
+    var flip = I32([Int32(7 - i) for i in range(8)], [8], device)
+    var augmented = images.gather(flip, axis=2) * 0.8 + 0.1
+    var views = F32.stack([patchify(images, 2), patchify(augmented, 2)])
+    var model = LeJEPA(PatchGrid(1, 4, 4), 12, 12, 8, 16, device, rng)
+    var weights = F32([0.95, 0.05], [2], device)
+
+    def redraw(step: Int) raises {mut rng, imm}:
+        model.regularizer.resample(rng)
+
+    run_probe(
+        "LeJEPA / view consistency + sketched Gaussian regularization",
+        model, views, Objective(weights, _weighted_sum), redraw,
+    )
 
 
 def run_jepa(device: Device) raises:
@@ -114,3 +137,4 @@ def run_jepa(device: Device) raises:
             "V-JEPA 2-AC / three-step rollout" if rollout else "V-JEPA 2-AC / teacher-forced next frame",
             predictor, frames.narrow(1, 0, 1 if rollout else 3), Objective(next_frames, l1_loss[.float32]),
         )
+    _views(device)
