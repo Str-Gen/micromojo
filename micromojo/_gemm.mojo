@@ -579,8 +579,10 @@ def gpu_gemm[ta: Bool, tb: Bool](
                 var squares = ceildiv(m, 64) * (n // 64) * batches
                 if 2 * squares >= (1 if tb else 4) * sms:
                     return launch[True, 64, height=64, bounded=True]()
-            # Up to six 32² blocks per SM, or twelve for partial panels.
-            if (sms < tiles <= (12 if partial else 6) * sms and 32 <= k <= (1536 if partial else 1024)
+            # Short weight gradients can fill the device with 32² tiles
+            # even on a grid with twelve blocks per SM.
+            var small_tiles = partial or (ta and not tb and k <= 512)
+            if (sms < tiles <= (12 if small_tiles else 6) * sms and 32 <= k <= (1536 if partial else 1024)
                 and k % _depth[_TILE, True] == m % (4 if ta else 1) == n % 4 == 0):
                 return launch[True, _TILE]()
         comptime if sm120 and not ta and not tb:
