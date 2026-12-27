@@ -3,9 +3,50 @@
 from std.math import cos, exp, sin
 from std.testing import assert_equal, assert_raises, assert_true
 from micromojo import Device, RNG, gpu_target_available
+from fourier import fourier_mean
 from jepa import PatchGrid
 from lejepa import LeJEPA, SIGReg
 from ramp_common import F32
+
+
+def check_moments(d: Device) raises:
+    """Vary the seed of each real and imaginary component independently."""
+    var rng = RNG(157)
+    var freq = F32([-2.125, -0.5, 0, 0.125, 3], [5], d)
+    var t = freq.values()
+    for n, width in [(1, 1), (7, 13), (64, 32), (259, 17), (513, 3)]:
+        var data = rng.uniform([2, n, width], -4, 4, d)
+        var result = fourier_mean(data, freq)
+        var shape: List[Int] = [2, 2, width, len(t)]
+        assert_equal(result.shape(), shape)
+        var seed = rng.uniform(result.shape(), -1, 1, d, requires_grad=False)
+        result.backward(seed)
+        var x, g = data.values(), seed.values()
+        var values, dx = result.values(), data.grad().values()
+        var half = len(values) // 2
+        var grad = List[Float64](length=len(x), fill=0)
+        for i in range(half):
+            var group, k = divmod(i, len(t))
+            var view, channel = divmod(group, width)
+            var real, imag = Float64(0), Float64(0)
+            for j in range(n):
+                var p = (view * n + j) * width + channel
+                var angle = Float64(t[k]) * Float64(x[p])
+                real += cos(angle)
+                imag += sin(angle)
+                grad[p] += Float64(t[k]) * (Float64(g[i + half]) * cos(angle) - Float64(g[i]) * sin(angle))
+            assert_true(abs(Float64(values[i]) - real / Float64(n)) < 3e-6)
+            assert_true(abs(Float64(values[i + half]) - imag / Float64(n)) < 3e-6)
+        for i in range(len(x)):
+            assert_true(abs(Float64(dx[i]) - grad[i] / Float64(n)) < 3e-6)
+        with d.no_grad():
+            assert_true(not fourier_mean(data, freq).requires_grad())
+    with assert_raises():
+        _ = fourier_mean(F32.full([2, 0, 3], 0, d), freq)
+    with assert_raises():
+        _ = fourier_mean(F32.full([2, 3], 0, d), freq)
+    with assert_raises():
+        _ = fourier_mean(F32.full([2, 1, 3], 0, d), F32.full([1], 0, d, requires_grad=True))
 
 
 def quadrature(z: F32, sketch: SIGReg) raises:
@@ -48,6 +89,7 @@ def quadrature(z: F32, sketch: SIGReg) raises:
 
 
 def check(d: Device) raises:
+    check_moments(d)
     var rng = RNG(981)
     var reg = SIGReg(5, 7, d, rng)
     assert_true(not reg.directions.requires_grad())

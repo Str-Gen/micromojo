@@ -56,8 +56,7 @@ struct SketchShard(Movable):
         self._buffers[].clear()
         self._buffers[].append(consistency(z))
         if self.moments:
-            var real, imag = self.sketch.moments(z)
-            self._buffers[].append(F32.stack([real^, imag^]))
+            self._buffers[].append(self.sketch.moments(z))
         else:
             self._buffers[].append(z.copy())
 
@@ -70,7 +69,7 @@ struct SketchShard(Movable):
         var n = self.samples if self.first else self.other
         # Both GPUs combine in the same order, including for uneven splits.
         var mean = a * (Float64(n) / Float64(total)) + b * (Float64(total - n) / Float64(total))
-        return self.sketch.penalty(mean.select(0, 0), mean.select(0, 1), total)
+        return self.sketch.penalty(mean, total)
 
     def backward(self) raises:
         """Record after prepare. Replay only after the exchange completes."""

@@ -1,18 +1,11 @@
 """A teacher-free LeJEPA example. Compare augmented views of the same images."""
 
 from std.math import exp
-from micromojo import Device, Dual, Linear, RNG, fused
+from fourier import fourier_mean
+from micromojo import Device, Linear, RNG
 from micromojo.nn import gelu, l2_norm
 from jepa import PatchEncoder, PatchGrid
 from ramp_common import F32, Model
-
-
-def _sine[dt: DType, w: Int](x: Dual[dt, w]) -> Dual[dt, w]:
-    return x.sin()
-
-
-def _cosine[dt: DType, w: Int](x: Dual[dt, w]) -> Dual[dt, w]:
-    return x.cos()
 
 
 def _directions(width: Int, sketches: Int, d: Device, mut rng: RNG) raises -> F32:
@@ -43,7 +36,8 @@ struct SIGReg(Copyable):
         var phi = [exp(-x * x / 2) for x in t]
         var w = [phi[i] * dt * Float32(1 if i == 0 or i == knots - 1 else 2) for i in range(knots)]
         self.frequency = F32(t, [knots], d)
-        self.gaussian = F32(phi, [knots], d)
+        # Stack real and imaginary targets in the same order as fourier_mean.
+        self.gaussian = F32(phi + List[Float32](length=knots, fill=0), [2, 1, 1, knots], d)
         self.weights = F32(w, [knots, 1], d)
 
     def resample(self, mut rng: RNG) raises:
@@ -51,22 +45,20 @@ struct SIGReg(Copyable):
         var s = self.directions.shape()
         self.directions.assign(_directions(s[0], s[1], self.directions.device(), rng))
 
-    def moments(self, z: F32) raises -> Tuple[F32, F32]:
+    def moments(self, z: F32) raises -> F32:
         """Real and imaginary means across samples, before squaring."""
         var s = z.shape()
         if len(s) != 3 or min(s[0], s[1]) < 1 or s[2] != self.directions.shape()[0]:
             raise Error("expected nonempty [views, batch, features] matching the sketch")
-        var scores = (z @ self.directions).reshape([s[0], s[1], -1, 1])
-        var angle = scores * self.frequency
-        return fused[_cosine](angle).mean(1), fused[_sine](angle).mean(1)
+        return fourier_mean(z @ self.directions, self.frequency)
 
-    def penalty(self, real: F32, imag: F32, batch: Int) raises -> F32:
-        var error = (real - self.gaussian).square() + imag.square()
-        return (error @ self.weights).mean() * Float64(batch)
+    def penalty(self, moments: F32, batch: Int) raises -> F32:
+        # Cancel the factor of two from averaging over real and imaginary parts.
+        var error = (moments - self.gaussian).square()
+        return (error @ self.weights).mean() * (2 * Float64(batch))
 
     def __call__(self, z: F32) raises -> F32:
-        var real, imag = self.moments(z)
-        return self.penalty(real, imag, z.shape()[1])
+        return self.penalty(self.moments(z), z.shape()[1])
 
 
 def consistency(z: F32) raises -> F32:
