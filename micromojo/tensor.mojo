@@ -1169,27 +1169,15 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
             if len(b) == 1:
                 _ = shape.pop()
             return y.reshape(shape^)
-        if len(b) == 2 and len(a) > 2 and not transpose_a:
-            # One view and one product for all leading axes. Share the weight.
-            var prefix = self.shape()
-            var width = prefix.pop()
-            var count = _size(prefix)
-            var rows = self.reshape([count, width])
-            var n = b[0] if transpose_b else b[1]
-            prefix.append(n)
-            var extra = bias.copy()
-            if bias and bias.value().ndim() != 1:
-                if bias.value().node[].shape != prefix:
-                    raise Error("residual must match the product shape")
-                extra = bias.value().reshape([count, n])
-            var y = rows.matmul[compute](other, transpose_b=transpose_b, bias=extra)
-            return y.reshape(prefix^)
+        # A shared weight sees one contiguous matrix of rows. Keep the
+        # original parent so sibling projections accumulate into the same node.
+        var shared = len(b) == 2 and len(a) > 2 and not transpose_a
         var r, s = len(a) - 2, len(b) - 2
         var m, k = (a[r + 1], a[r]) if transpose_a else (a[r], a[r + 1])
         var n = b[s] if transpose_b else b[s + 1]
         if (b[s + 1] if transpose_b else b[s]) != k:
             raise Error("matmul shapes do not match")
-        if a[:r] != b[:s]:
+        if not shared and a[:r] != b[:s]:
             var batch = _broadcast(List(a[:r]), List(b[:s]))
             var x = self.expand(batch + List(a[r:])) if a[:r] != batch[:] else self.copy()
             var w = other.expand(batch + List(b[s:])) if b[:s] != batch[:] else other.copy()
@@ -1197,6 +1185,8 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         var inputs: List[Self] = [self.copy(), other.copy()]
         var shape = self.shape()
         shape[r], shape[r + 1] = m, n
+        if shared:
+            m = _size(List(a[:r + 1]))
         if case .some(extra) = bias:
             var column = extra.ndim() == 1 and extra.numel() == n
             if (not column and extra.node[].shape != shape) or extra.device() != self.device():
@@ -1210,7 +1200,7 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
         if bias and not combined:
             res = res._map[ADD](inputs[2])
         return self._result(res^, CUSTOM, inputs,
-                            [Int(transpose_a), Int(transpose_b)], vjp=_matmul_adjoint[compute, Self.dtype])
+                            [Int(transpose_a), Int(transpose_b), m], vjp=_matmul_adjoint[compute, Self.dtype])
 
     def _grouped_matmul(
         self, weights: Self, offsets: Tensor[.int32]
@@ -1450,7 +1440,13 @@ def _matmul_adjoint[compute: DType, dt: DType](
     if node.parents[0][].tracked:
         grads[0] = b.matmul[compute](g, transpose_a=tb, transpose_b=True) if ta else g.matmul[compute](b, transpose_b=not tb)
     if node.parents[1][].tracked:
-        grads[1] = g.matmul[compute](a, transpose_a=True, transpose_b=ta) if tb else a.matmul[compute](g, transpose_a=not ta)
+        var x, dy = a.copy(), g.copy()
+        if a.ndim() > b.ndim():
+            # Only the shared weight gradient contracts all leading axes.
+            var rows = node.args[2]
+            x = a.reshape([rows, a.node[].shape[a.ndim() - 1]])
+            dy = g.reshape([rows, g.node[].shape[g.ndim() - 1]])
+        grads[1] = dy.matmul[compute](x, transpose_a=True, transpose_b=ta) if tb else x.matmul[compute](dy, transpose_a=not ta)
     if len(inputs) == 3 and node.parents[2][].tracked:
         grads[2] = g._sum_to(inputs[2].node[].shape)
     return grads^

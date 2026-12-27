@@ -451,12 +451,25 @@ def projection(device: Device) raises:
     assert_equal(y.shape(), [2, 1, 3, 5])
     var g = rng.uniform(y.shape(), -1, 1, device, requires_grad=False)
     y.backward(g)
+    # A shared weight contracts every leading axis in its VJP, while
+    # input and residual gradients keep the full four-dimensional shape.
     var a = x.detach().reshape([6, 7])
     var b = g.reshape([6, 5])
     close(y, (a @ layer.weight.transpose() + layer.bias).values())
     close(x.grad(), (b @ layer.weight).values())
     close(layer.weight.grad(), (b.transpose() @ a).values())
     close(layer.bias.grad(), b.sum(0).values())
+    var w = rng.uniform([7, 5], -0.5, 0.5, device)
+    var skip = rng.uniform(y.shape(), -0.5, 0.5, device)
+    x.zero_grad()
+    var outp = x.matmul(w, bias=skip.copy())
+    assert_equal(outp.shape(), skip.shape())
+    close(outp, (a @ w.detach() + skip.detach().reshape([6, 5])).values())
+    outp.backward(g)
+    assert_equal(x.grad().shape(), x.shape())
+    close(x.grad(), (b @ w.detach().transpose()).values())
+    close(w.grad(), (a.transpose() @ b).values())
+    close(skip.grad(), g.values())
     for p in layer.parameters():
         p.zero_grad()
     var empty = F32.full([2, 0, 7], 1, device)
@@ -501,6 +514,15 @@ def projection(device: Device) raises:
     z0.backward(F32.full(z0.shape(), 1, device))
     assert_equal(a0.grad().shape(), a0.shape())
     assert_equal(b0.grad().shape(), b0.shape())
+    # Preserve the row count even when the shared projection has no
+    # features from which to infer it.
+    var lhs = F32.full([2, 3, 0], 1, device, requires_grad=True)
+    var rhs = F32.full([0, 5], 1, device, requires_grad=True)
+    var projected = lhs @ rhs
+    assert_equal(projected.shape(), [2, 3, 5])
+    projected.sum().backward()
+    assert_equal(lhs.grad().shape(), lhs.shape())
+    assert_equal(rhs.grad().shape(), rhs.shape())
 
 
 def check(device: Device) raises:
