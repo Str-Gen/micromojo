@@ -171,4 +171,9 @@ def run(device: Device) raises:
 def main() raises:
     run(Device())
     comptime if gpu_target_available():
-        run(Device.gpu())
+        var d = Device.gpu(cache_bytes=8 << 20)
+        run(d)
+        # Reorienting K-contiguous inputs must preserve the nonunit
+        # product scale, the prior output and both rectangular strides.
+        check[False, True](d, 1024, 1152, 128, 1, -0.5)
+        check[False, False](d, 1152, 1024, 160, 1, 0.25)

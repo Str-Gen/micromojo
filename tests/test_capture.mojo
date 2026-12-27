@@ -52,6 +52,27 @@ def check[dt: DType](device: Device) raises:
     print("recording PASS", device.name(), dt)
 
 
+def check_packing(d: Device) raises:
+    # Each replay must refresh both operands, including after an eager
+    # product using the same scratch sizes. Add the residual exactly once.
+    var x = F.full([1024, 128], 0.5, d)
+    var w = F.full([1152, 128], -0.25, d)
+    var skip = F.full([1024, 1152], 0.125, d)
+    var z = F.full(skip.shape(), 0, d)
+
+    def forward() raises {imm}:
+        z.assign(x.matmul(w, transpose_b=True, bias=skip.copy()))
+
+    var graph = d.capture(forward)
+    for i in range(2):
+        x.assign(x * 2)
+        w.assign(w + 0.5)
+        _ = w.matmul(x, transpose_b=True)
+        graph.replay()
+        var expected: Float32 = 192.125 if i else 32.125
+        assert_equal(z.values(), List[Float32](length=z.numel(), fill=expected))
+
+
 def main() raises:
     def empty() raises {imm}:
         pass
@@ -89,5 +110,6 @@ def main() raises:
         record.replay()
         assert_equal(cell.item(), Float32(19))
         # Also exercise natural destruction of the graph and device cache.
+        check_packing(d)
         check[.float32](d)
         check[.bfloat16](d)

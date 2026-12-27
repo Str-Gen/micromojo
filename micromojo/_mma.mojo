@@ -230,7 +230,7 @@ def _pack_pair[dt: DType = _BF](
             a, b, pair[], Int64(m), Int64(n), Int64(k), Int64(depth), Int32(ta), Int32(tb), Int64(rows),
             grid_dim=(depth // _PACK, (rows + cols) // _PACK, batches), block_dim=(_PACK, 8),
         )
-    if dt == _BF and m == rows and n == cols and k == depth:
+    if (dt == _BF or default_accelerator()._is_sm_8x()) and m == rows and n == cols and k == depth:
         enqueue[True]()
     else:
         enqueue[False]()

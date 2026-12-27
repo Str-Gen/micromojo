@@ -272,7 +272,7 @@ when the projection preserves the width. The residual receives the full
 incoming gradient, even if it is also one of the two operands.
 The portable FP32 GPU kernels add the bias or residual as they write each output.
 When several blocks share a long dot product, only the final reduction
-adds it. CPU and MAX matrix routines use a separate addition. BF16 products
+adds it. Most CPU and MAX matrix routines use a separate addition. BF16 products
 keep residual additions in FP32. The column bias gradient sums the FP32
 incoming gradient over all rows and batches.
 
@@ -286,6 +286,14 @@ full-precision matrix instructions on Apple GPUs.
 When the reduction length misses an instruction boundary, the same tiled
 copy used to prepare BF16 inputs can transpose and pad FP32 operands with
 zeros. Aligned products use the original storage wherever possible.
+
+On SM 8.x with at least 128 KiB of shared memory per multiprocessor,
+large aligned FP32 products can first transpose inputs with contiguous
+K values. The shared memory loaders then read four neighboring floats
+per lane. That path needs `4*M*K` bytes for the left operand, plus
+`4*N*K` bytes if the right is transposed. It runs only if this amount
+fits the configured `cache_bytes` budget. A recording keeps its own
+scratch for each captured product. Set `cache_bytes=0` to skip this step.
 
 Use `layer[.bfloat16](x)` on `Linear` or `Conv2d`, or
 `x.matmul[.bfloat16](w, transpose_b=True)`. This rounds **both** operands

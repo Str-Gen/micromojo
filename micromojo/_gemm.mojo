@@ -387,6 +387,20 @@ def gpu_gemm[ta: Bool, tb: Bool](
 ) raises -> Bool:
     """Return whether the kernel included the requested addend."""
     var ctx = device.gpu_context()
+    comptime if not ta and default_accelerator()._is_sm_8x() and (
+        DeviceContext[].default_device_info.shared_memory_per_multiprocessor >= 128 * 1024
+    ):
+        # Each panel sees the same K-contiguous input many times. Pack it
+        # once so both loaders can issue 16-byte copies to shared memory.
+        var workspace = k * (m + n if tb else m)
+        if (batches == 1 and workspace <= device._state[].capacity and min(m, n) >= 1024
+            and 128 <= k <= min(m, n) and m % 128 == n % 128 == k % _PACK == 0):
+            var left = _pack_pair[.float32](device, a, b, True, False, k, 0, m, m, 1, _PACK)
+            comptime if tb:
+                var right = _pack_pair[.float32](device, b, a, True, False, k, 0, n, n, 1, _PACK)
+                return gpu_gemm[True, False](device, left[], right[], c, m, n, k, 1, alpha, beta, bias)
+            else:
+                return gpu_gemm[True, False](device, left[], b, c, m, n, k, 1, alpha, beta, bias)
     # Without a separate addend, beta scales C. With one, read a full
     # residual at the output index or broadcast a vector by column.
     var prior = ptr(c)
