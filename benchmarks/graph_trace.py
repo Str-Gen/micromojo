@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import gzip
 import math
 import statistics
 import sys
@@ -15,7 +16,7 @@ CONFIG = "node blocks threads registers shared local name".split()
 
 def read(path):
     groups = defaultdict(lambda: defaultdict(list))
-    with path.open() as file:
+    with (gzip.open(path, "rt") if path.suffix == ".gz" else path.open()) as file:
         reader = csv.DictReader(file, delimiter="\t")
         if reader.fieldnames != FIELDS:
             raise ValueError(f"{path} has an unexpected header")
