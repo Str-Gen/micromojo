@@ -164,9 +164,12 @@ def _multiply_tile[
     # Teams share small tiles, splitting K and merging within the block.
     comptime step = _depth[size, vec]
     comptime small = size <= _TILE
-    # On SM120, an incomplete row panel can keep the vector loads of B.
+    # An incomplete row panel can keep the vector loads of B.
     # The 8×16 register tile still requires full rows for contiguous A.
-    comptime tail_rows = default_accelerator()._is_sm_120x() and not transpose_a and not wide and (size == 128 or bounded)
+    comptime tail_rows = (
+        (default_accelerator()._is_sm_120x() or _large_ampere())
+        and not transpose_a and not wide and (size == 128 or bounded)
+    )
     comptime tail_depth = bounded and transpose_a and not transpose_b
     comptime edge = 8 if size == 128 else 4
     comptime pipelined = default_accelerator()._is_sm_8x_or_newer()
@@ -565,9 +568,14 @@ def gpu_gemm[ta: Bool, tb: Bool](
                         return launch[True, _TILE, bounded=True]()
                     if 768 < k <= 2048 and m % 64 == n % 64 == 0:
                         return launch[True, 64, height=64, bounded=True]()
-            # At most six 32² blocks per SM, or two waves when the
-            # 128² path would need scalar copies for the last rows.
             var partial = not ta and m % 128 != 0
+            # With transposed B, both inputs have contiguous K and
+            # larger tiles amortize their scalar copies sooner.
+            if partial and m >= 384 and n % 64 == 0 and k % _depth[64, True] == 0 and 768 <= k <= 2048:
+                var squares = ceildiv(m, 64) * (n // 64) * batches
+                if 2 * squares >= (1 if tb else 4) * sms:
+                    return launch[True, 64, height=64, bounded=True]()
+            # Up to six 32² blocks per SM, or twelve for partial panels.
             if (sms < tiles <= (12 if partial else 6) * sms and 32 <= k <= (1536 if partial else 1024)
                 and k % _depth[_TILE, True] == m % (4 if ta else 1) == n % 4 == 0):
                 return launch[True, _TILE]()
@@ -586,7 +594,7 @@ def gpu_gemm[ta: Bool, tb: Bool](
         # Beyond the first wave a transposed right operand benefits
         # from splitting K on larger tiles sooner.
         var panels = tiles // 2
-        comptime tail_rows = sm120 and not ta
+        comptime tail_rows = (large_ampere or sm120) and not ta
         var aligned = (tail_rows or m % _height[64] == 0) and n % 64 == k % _depth[64, True] == 0
         var short = k <= 256 or (k <= 512 and (not tb or panels > 4 * sms))
         var filled = panels <= 2 * sms or (not tb and 7 * sms <= 2 * panels <= 8 * sms)
