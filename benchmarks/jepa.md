@@ -2,8 +2,9 @@
 
 The [architecture ramp](../README.md#joint-embedding-prediction) checks
 small training problems. These larger synthetic workloads measure resident
-FP32 execution on GPULab cluster 11 with H200 NVLs, driver 580.196.11,
-Mojo 1.3.0 and MAX 26.8.0. All masks, inputs and model parameters are
+FP32 execution with Mojo 1.3.0 and MAX 26.8.0. The GPU measurements use
+GPULab cluster 11 with H200 NVLs and driver 580.196.11. The CPU measurements
+use a Xeon Platinum 8168 on cluster 103. All masks, inputs and model parameters are
 already on the device. Dataset reads, decoding, process startup and
 ahead-of-time compilation are outside the timed regions.
 
@@ -55,6 +56,49 @@ inside the process. It varies with compiler caches. The p95 is over
 window averages, so it cannot estimate individual request tail latency.
 The tables compare with `14c5552`, the first revision containing the
 image harness. That revision already supported selected queries.
+
+For each token count, the reference is the fastest median across the
+measured PyTorch 2.8.0 implementations, including both query strategies.
+On the GPU these use eager mode, CUDA graphs and Inductor with CUDA graphs.
+The PyTorch graphs include fused AdamW and the teacher update. Mojo
+captures forward and backward, then runs AdamW and the teacher update
+on the same stream for every replay. The CPU comparison uses eager PyTorch.
+Inference scores weight the encoder and masked prediction equally.
+
+### Reproducing the image runs
+
+Use the locked environment for Mojo and a Python environment with NumPy
+and PyTorch for the reference. Build both versions with the same compiler.
+On the CPU worker add `--target-accelerator=none` to both Mojo commands.
+
+```sh
+mkdir -p build/je-original
+git archive 14c5552 micromojo examples benchmarks/jepa_steps.mojo benchmarks/steps.mojo |
+    tar -xf - -C build/je-original
+pixi run --locked mojo build -O3 -I build/je-original -I build/je-original/examples \
+    build/je-original/benchmarks/jepa_steps.mojo -o build/jepa-baseline
+pixi run --locked mojo build -O3 -I . -I examples benchmarks/jepa_steps.mojo -o build/jepa-steps
+```
+
+The GPU process used the two logical CPUs in its allocation on the local NUMA
+node. Adjust affinity for the host. Choose a writable scratch directory with
+room for one grid's snapshots. The runner retains the timings and a separate
+CSV of numerical checks. Set `--trials 0` for verification alone.
+
+```sh
+export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2
+export TORCHINDUCTOR_COMPILE_THREADS=2 CUDA_VISIBLE_DEVICES=0 ALLOW_TF32=0
+taskset -c 33,81 python benchmarks/run_jepa.py build/b4.csv.gz --before build/jepa-baseline \
+    --scratch /dev/shm --sides 8 14 24 32 48 --batch 4 --reps 32 --trials 3
+taskset -c 33,81 python benchmarks/run_jepa.py build/b1.csv.gz --before build/jepa-baseline \
+    --scratch /dev/shm --sides 8 14 24 32 --batch 1 --reps 32 --trials 3
+```
+
+Use `python3 benchmarks/run_jepa.py --report build/b4.csv.gz` for all
+medians, p95s, examples per second, relative median absolute deviations
+and warmup times. Replace `--report` with `--score` for the fastest reference
+per case, geometric mean speedups and the count of p95s within 90% of
+that reference's p95. Both commands use only the Python standard library.
 
 ### Live tensor storage
 
