@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Every selected probe must print the same checks and updates as a full run.
+# Compare selected checks and updates against the same probe in the full run.
 set -euo pipefail
 
 device=${1:-cpu}
@@ -21,7 +21,20 @@ check_selection() {
         active
         /^PASS / { active = 0 }
     ' "$tmp/full" > "$tmp/expected"
-    "$ramp" "$device" "$@" | awk '/^RUN /, /^PASS /' > "$tmp/selected"
+    # Repeated embedding IDs scatter-add with GPU atomics. The order can
+    # change the last bits of the norm. Keep all other fields exact.
+    "$ramp" "$device" "$@" | awk '/^RUN /, /^PASS /' |
+        awk -v device="$device" '
+            NR == FNR { expected[FNR] = $0; next }
+            /^RUN / { repeated = /^RUN embedding \/ repeated ids / }
+            device == "gpu" && repeated && $5 == "grad_norm" {
+                split(expected[FNR], fields)
+                delta = $6 - fields[6]
+                if (-1e-7 <= delta && delta <= 1e-7)
+                    sub(/grad_norm [^ ]+/, "grad_norm " fields[6])
+            }
+            { print }
+        ' "$tmp/expected" - > "$tmp/selected"
     diff -u "$tmp/expected" "$tmp/selected"
 }
 

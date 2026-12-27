@@ -582,6 +582,9 @@ earlier models that share a random stream so each selected probe sees
 the same inputs and initial weights. Only selected probes run their
 checks and updates. `pixi run --locked test-ramp-selection -- gpu`
 compares both updates and gradient checks with a complete GPU run.
+It allows an absolute difference of `1e-7` in the GPU gradient norm
+for probe 25, where repeated IDs can accumulate in different orders.
+All other fields must match exactly.
 
 | Probes | Models / layers tested separately | Objective / new capability |
 |---|---|---|
