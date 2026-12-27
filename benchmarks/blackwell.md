@@ -196,6 +196,60 @@ taskset -c 17,37 python3 benchmarks/run_rectangles.py build/rows.csv.gz \
     --binaries build/rctrl1 build/rmask1 build/rhalf1
 ```
 
+## Rectangular BF16 projections
+
+[Raw windows](results/blackwell-rectangles-bf16.csv.gz) · [Initial resources](results/blackwell-rectangles-before.csv) ·
+[Updated resources](results/blackwell-rectangles-after.csv) · [Instructions](results/blackwell-rectangles-mma.csv)
+
+The BF16 sweep uses the same three trials, seven windows and 28 calls
+per window as the FP32 sweep. It includes operand conversion, optional
+transposition, padding and FP32 output stores. The three groups vary
+the row count. The first two also exercise transposed left operands,
+which move the varying dimension into the reduction. Each binary
+checked all 363,184,128 outputs per trial exactly against cuBLAS.
+The dyadic inputs are exact in BF16 and every partial sum fits in FP32.
+
+At `ecb93c8`, a partial packing tile can move four elements per lane
+when both dimensions are multiples of four. Invalid vectors write
+zeros into the padded destination. For odd output widths, indexing
+each lane at compile time also removes the stack allocation in the
+store code. The original 32, 64 and 96 square kernels with bounds
+checks used 32, 128 and 288 bytes of stack per thread respectively.
+At `a4144ef` complete columns have a separate path that checks only
+the rows. All ten tiled kernels now emit HMMA instructions and report
+zero stack bytes. This is a static compiler resource count.
+
+The table gives geometric means of the baseline median divided by
+each new median. The final three columns use the latter build.
+
+| Group | Packing and odd widths | With complete columns | p95 ratio | Wins | Minimum |
+|---|---:|---:|---:|---:|---:|
+| Partial | 1.0461× | 1.0546× | 1.0515× | 215/240 | 0.9554× |
+| Aligned | 1.0087× | 1.0077× | 1.0080× | 134/240 | 0.9626× |
+| Odd | 1.0121× | 1.0272× | 1.0230× | 109/120 | 0.9805× |
+| All | 1.0242× | 1.0302× | 1.0282× | 458/600 | 0.9554× |
+
+The largest relative slowdown was NT at 196 × 384 with reduction
+length 48, from 3.94 to 4.12 µs. The [BF16 suite](../tests/test_bf16.mojo)
+passed on CPU and GPU, including the four additional batched cases.
+Compute Sanitizer reported no leaks, memory errors or synchronization
+errors with the same configuration as the other device checks below.
+
+```bash
+export CUDA_VISIBLE_DEVICES=1
+for pair in mxbase:8d3eac6 mxvec:ecb93c8 mxfinal:a4144ef; do
+    name=${pair%:*}
+    mkdir -p build/"$name"-src
+    git archive "${pair#*:}" micromojo | tar xf - -C build/"$name"-src
+    pixi run --locked mojo build -O3 -I build/"$name"-src benchmarks/rectangles.mojo -o build/"$name"
+done
+taskset -c 17,37 python3 benchmarks/run_rectangles.py build/mixed-rows.csv.gz \
+    --bf16 --binaries build/mxbase build/mxvec build/mxfinal
+python3 benchmarks/instructions.py build/mxfinal --match _mma__mma --resources
+python3 benchmarks/instructions.py build/mxfinal --match _mma__mma
+python3 benchmarks/run_rectangles.py benchmarks/results/blackwell-rectangles-bf16.csv.gz
+```
+
 ## Device checks
 
 The aggregate suite at `9655763` passed on the host CPU and GPU.
