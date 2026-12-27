@@ -75,3 +75,47 @@ taskset -c 43,91 python benchmarks/run_lejepa.py build/call.csv.gz \
 
 For the first isolated comparison, omit the `git show` line. For the
 second, export `6117289` into both directories and keep that line.
+
+## Initializing parameters
+
+[Uniform samples](results/a100-sampling.csv.gz) · [Initial sweep](results/a100-sampling-initial.csv.gz) · [Harness](sampling.mojo)
+
+The same [generator](../micromojo/random.mojo) also fills parameters.
+Each lane can compute its SplitMix64 draw from the starting state and
+its index. This avoids constructing a list of FP32 values and transferring
+it from host memory. A device without FP64 falls back to CPU generation.
+Before timing, the harness checks every FP32 bit, the resulting state
+and the next draw against sequential host sampling for nine lengths
+and four ranges. The Gaussian path used by SIGReg consumes pairs of
+uniforms. It discards the last unused value at odd sizes and uses FP32
+trigonometry, so it has separate numerical checks.
+
+Median / p95 in µs for allocating and filling one tensor, including the
+upload for the host version on GPU. The CPU and GPU runs used different
+cores on the same worker. These times measure initialization only.
+
+| Elements | CPU host | CPU indexed | A100 host | A100 indexed |
+|---:|---:|---:|---:|---:|
+| 16 | 8.30 / 11.07 | 0.29 / 0.34 | 7.86 / 8.03 | 2.87 / 2.94 |
+| 6,144 | 35.75 / 38.96 | 5.05 / 5.30 | 27.31 / 29.62 | 2.81 / 2.91 |
+| 16,384 | 77.04 / 80.27 | 13.06 / 13.31 | 59.73 / 60.17 | 2.85 / 2.91 |
+| 294,912 | 1,139.66 / 1,180.42 | 442.24 / 459.03 | 1,109.73 / 1,122.62 | 5.37 / 5.53 |
+| 1,179,648 | 5,125.03 / 6,857.81 | 1,485.10 / 1,612.91 | 4,532.89 / 6,121.80 | 11.76 / 12.41 |
+| 16,777,216 | 89,913.77 / 97,555.70 | 9,386.73 / 14,897.15 | 92,497.45 / 108,887.47 | 52.74 / 53.88 |
+
+In the initial sweep, the indexed CPU path took 131.45 µs at 16,384
+elements. The host control in that run took 43.88 µs. Short fills now
+stay on one CPU worker below 65,536 elements. Compare each version
+with the control in its own run since the controls varied too.
+
+Build with the threshold from `3648193` or use `b5669b1` for the
+initial version. Each trial discards window zero and keeps seven windows
+of `max(1, min(64, 1048576 // count))` fills. Both devices use a 128 MiB
+buffer cache.
+
+```sh
+pixi run --locked mojo build -O3 -I . benchmarks/sampling.mojo -o build/sampling
+export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2
+for order in 0 1 0; do taskset -c 44,45 build/sampling cpu "$order"; done
+for order in 0 1 0; do taskset -c 43,91 build/sampling gpu "$order"; done
+```
