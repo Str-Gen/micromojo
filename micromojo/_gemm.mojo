@@ -43,7 +43,7 @@ comptime _depth[size: Int, vec: Bool] = 16 if (
 ) else BK
 comptime _threads[size: Int, vec: Bool, ta: Bool, wide: Bool = False, height: Int = _height[size]] = (
     (128 if vec or ta or default_accelerator()._is_sm_8x_or_newer() else 64)
-    if size <= _TILE else (128 if wide else (64 if size == 64 else 2 * height))
+    if size <= _TILE else (128 if wide else 2 * height)
 )
 
 
@@ -167,6 +167,7 @@ def _multiply_tile[
     # On SM120, an incomplete row panel can keep the vector loads of B.
     # The 8×16 register tile still requires full rows for contiguous A.
     comptime tail_rows = default_accelerator()._is_sm_120x() and not transpose_a and not wide and (size == 128 or bounded)
+    comptime tail_depth = bounded and transpose_a and not transpose_b
     comptime edge = 8 if size == 128 else 4
     comptime pipelined = default_accelerator()._is_sm_8x_or_newer()
     # The wide schedule doubles the thread tile from 8×8 to 8×16.
@@ -220,13 +221,13 @@ def _multiply_tile[
             var y = dst.unsafe_offset(inner * pitch + outer)
             var fits = start + outer < extent
             # The last team of a 32² block can have one less K slice.
-            # On vector paths the slices themselves are always complete.
+            # A bounded TN panel can also end inside the last K slice.
             var valid = fits or (along_k and not small and not (left and tail_rows))
-            comptime if not vec:
+            comptime if not vec or tail_depth:
                 valid = fits and k_start + tile * step + inner < k_stop
             elif size == _TILE:
                 valid = fits and k_start + tile * step < k_stop
-            comptime if size == 64 and not (left and tail_rows):
+            comptime if size == 64 and not tail_depth and not (left and tail_rows):
                 comptime assert vec and pipelined
                 async_copy[4 * width](x, y)
             elif pipelined:
@@ -556,6 +557,14 @@ def gpu_gemm[ta: Bool, tb: Bool](
 
     comptime if default_accelerator()._is_sm_8x_or_newer():
         comptime if large_ampere:
+            # In a weight gradient both operands have four contiguous
+            # output features, even with an incomplete K slice.
+            comptime if ta and not tb:
+                if k % _depth[_TILE, True] and m % 4 == n % 4 == 0 and sms < tiles <= 12 * sms:
+                    if 64 <= k <= 768:
+                        return launch[True, _TILE, bounded=True]()
+                    if 768 < k <= 2048 and m % 64 == n % 64 == 0:
+                        return launch[True, 64, height=64, bounded=True]()
             # At most six 32² blocks per SM, or two waves when the
             # 128² path would need scalar copies for the last rows.
             var partial = not ta and m % 128 != 0

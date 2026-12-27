@@ -139,6 +139,10 @@ def run(device: Device) raises:
         # 16-deep slice belongs to only one of the block's two teams.
         check[False, True](device, 397, 772, 48, 2, -0.5)
         check[True, False](device, 388, 644, 80, 2, 0.25)
+        # A partial reduction with both output edges, then a split
+        # reduction with full 64² panels on a large Ampere GPU.
+        check[True, False](device, 132, 260, 197, 5, -0.5)
+        check[True, False](device, 128, 128, 787, 9, 0.25)
         # On an 82-SM GPU use incomplete 32×64 panels, then 128²
         # tiles with a nonuniform prior and K slices on the last wave.
         check[False, False](device, 205, 512, 80, 3, 0.25)
