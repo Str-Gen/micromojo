@@ -1,4 +1,4 @@
-# RTX PRO 4500 Blackwell matrix products
+# RTX PRO 4500 Blackwell kernels
 
 [Original windows](results/blackwell-products-before.csv.gz) · [Updated windows](results/blackwell-products.csv.gz) ·
 [Instruction counts](results/blackwell-mma.csv) · [Harness](products.mojo) · [cuBLAS](blas_reference.mojo)
@@ -249,6 +249,62 @@ python3 benchmarks/instructions.py build/mxfinal --match _mma__mma --resources
 python3 benchmarks/instructions.py build/mxfinal --match _mma__mma
 python3 benchmarks/run_rectangles.py benchmarks/results/blackwell-rectangles-bf16.csv.gz
 ```
+
+## Short image attention
+
+[Raw windows and checksums](results/blackwell-attention-short.csv.gz) · [Harness](attention.mojo) ·
+[Dense reference](../tests/test_attention.mojo)
+
+The original schedule used row kernels whenever either sequence had
+fewer than 128 tokens. In the 196-patch model, a batch of four with
+12 heads still has 4,704 independent queries in the visible encoder.
+Sharing the key and value panels within a block can pay for the extra
+synchronization even at these lengths.
+
+At `7de4aa6` the SM120 dispatcher allows short attention tiles for
+unmasked, unshared heads when there are at least 24 queries and 32
+keys, and at least as many keys as queries. The initial minimum number
+of query rows per SM was 16 for 32-channel heads and 8 for 64-channel
+heads. These rules changed 228 of the 448 shapes below.
+
+On GPU 1 we varied the batch (1 or 4), number of heads (2, 4, 6, 8,
+12, 16 or 24), width (32 or 64) and 16 pairs of query and key lengths.
+Each graph replay runs either forward or forward and its complete
+reverse pass. Three trials each timed seven windows of 32 calls.
+Ratios are geometric means of earlier time divided by measured time.
+
+| Shapes | Forward median | Forward p95 | Wins | With reverse median | With reverse p95 | Wins |
+|---|---:|---:|---:|---:|---:|---:|
+| All | 1.766× | 1.768× | 332/448 | 1.706× | 1.706× | 330/448 |
+| Changed | 3.061× | 3.067× | 228/228 | 2.858× | 2.856× | 228/228 |
+
+With four images and 12 heads of width 64, self-attention over 98
+visible patches fell from 57.22 to 18.49 µs forward and from 182.97
+to 65.22 µs with reverse. The largest relative regression was in an
+unchanged row kernel at 72 queries and keys with four images and four
+heads of width 32, from 6.36 to 8.25 µs. Five forward and three reverse
+measurements on the unchanged path fell below 95% of baseline throughput.
+
+Build `benchmarks/attention.mojo` at `72603c3` with `-O3` and
+`-I` pointing to the package at `94ee0ef` for `shortbase` and
+`7de4aa6` for `shortsafe`. Use the same GPU and CPU affinity as the
+matrix products.
+
+```bash
+export CUDA_VISIBLE_DEVICES=1
+for order in 'shortbase shortsafe' 'shortsafe shortbase' 'shortbase shortsafe'; do
+    for binary in $order; do
+        for batch in 1 4; do
+            taskset -c 17,37 build/"$binary" short 32 "$batch"
+        done
+    done
+done
+```
+
+The archive prepends the trial and binary to each emitted row. Check
+the mean squares of the output and all three gradients separately
+from the timing windows. The unit test also compares individual values
+and gradients to a dense implementation.
 
 ## Device checks
 
