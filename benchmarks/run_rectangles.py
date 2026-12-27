@@ -12,6 +12,7 @@ from pathlib import Path
 CASES = {"partial": 360, "aligned": 297, "narrow": 203}
 MIXED = {"bf16-partial": 240, "bf16-aligned": 240, "bf16-odd": 120}
 PATCHES = {name.replace("bf16", "fp32"): count for name, count in MIXED.items()}
+REDUCTIONS = {"reduction": 288}
 HEADER = ["trial", "build", "group", "m", "n", "k", "layout", "window", "us"]
 
 
@@ -41,7 +42,8 @@ def report(path):
             slot = int(trial), int(window)
             samples = timings[build][key]
             us = float(value)
-            if (layout not in ("NN", "NT", "TN") or min(key[1:4]) < 1 or slot in samples
+            if (layout not in ("NN", "NT", "TN") or (group in REDUCTIONS and layout != "TN")
+                    or min(key[1:4]) < 1 or slot in samples
                     or not (1 <= slot[0] <= 3 and 1 <= slot[1] <= 7) or not math.isfinite(us) or us <= 0):
                 raise ValueError(f"invalid sample for {build} {key} {slot}")
             samples[slot] = us
@@ -50,7 +52,7 @@ def report(path):
     first, *rest = timings
     cases = timings[first].keys()
     counts = Counter(key[0] for key in cases)
-    if counts not in (CASES, MIXED, PATCHES):
+    if counts not in (CASES, MIXED, PATCHES, REDUCTIONS):
         raise ValueError("missing or unexpected shapes")
     summary = {}
     for build, rows in timings.items():
@@ -73,13 +75,17 @@ if __name__ == "__main__":
     parser.add_argument("archive", type=Path)
     parser.add_argument("--binaries", type=Path, nargs="+", help="create a fresh archive with the baseline first")
     grid = parser.add_mutually_exclusive_group()
-    grid.add_argument("--bf16", action="store_true", help="measure BF16 patch projections including packing")
-    grid.add_argument("--patches", action="store_true", help="measure the same patch projections in FP32")
+    grid.add_argument("--bf16", dest="groups", action="store_const", const=MIXED,
+                      help="measure BF16 patch projections including packing")
+    grid.add_argument("--patches", dest="groups", action="store_const", const=PATCHES,
+                      help="measure the same patch projections in FP32")
+    grid.add_argument("--reductions", dest="groups", action="store_const", const=REDUCTIONS,
+                      help="measure FP32 weight gradients with varying reduction lengths")
     args = parser.parse_args()
     if args.binaries:
         if len(args.binaries) < 2 or len({p.name for p in args.binaries}) != len(args.binaries):
             parser.error("provide at least two binaries with distinct file names")
-        sweep(args.archive, args.binaries, MIXED if args.bf16 else PATCHES if args.patches else CASES)
-    elif args.bf16 or args.patches:
+        sweep(args.archive, args.binaries, args.groups or CASES)
+    elif args.groups:
         parser.error("choose a grid only for new measurements with --binaries")
     report(args.archive)

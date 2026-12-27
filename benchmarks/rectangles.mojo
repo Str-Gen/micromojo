@@ -49,14 +49,24 @@ def main() raises:
     var group = String(args[2]) if len(args) > 2 else "partial"
     var mixed = group in ["bf16-partial", "bf16-aligned", "bf16-odd"]
     var patches = group in ["fp32-partial", "fp32-aligned", "fp32-odd"]
-    if len(args) > 3 or reps < 1 or (not mixed and not patches and group not in ["partial", "aligned", "narrow"]):
-        raise Error("use positive reps and partial|aligned|narrow or (fp32|bf16)-(partial|aligned|odd)")
+    var reduction = group == "reduction"
+    if len(args) > 3 or reps < 1 or (not mixed and not patches and not reduction and group not in ["partial", "aligned", "narrow"]):
+        raise Error("use positive reps and partial|aligned|narrow|reduction or (fp32|bf16)-(partial|aligned|odd)")
     var rows: List[Int] = [207, 253, 301, 345, 434, 492, 575, 721, 831, 1001, 1287, 1667, 1899, 2111, 2753]
     var axes: List[Tuple[Int, Int]] = [(256, 256), (320, 640), (640, 320)]
     if group == "aligned":
         rows = [256, 384, 512, 768, 896, 1024, 1152, 1536, 2048]
         axes = [(256, 512), (512, 256)]
-    if mixed or patches:
+    if reduction:
+        rows = [
+            63, 64, 65, 98, 128, 191, 196, 254, 294, 387, 392, 512,
+            513, 588, 701, 769, 784, 1023, 1176, 1218, 1510, 1839, 2047, 2049,
+        ]
+        axes = [
+            (256, 256), (256, 512), (320, 640), (384, 384), (384, 768), (768, 384),
+            (768, 768), (1536, 768), (768, 1536), (1024, 1024), (644, 388), (704, 592),
+        ]
+    elif mixed or patches:
         rows = [196, 392, 588, 784, 1176, 1568, 2352, 3136]
         if group in ["bf16-aligned", "fp32-aligned"]:
             rows = [128, 256, 384, 512, 768, 1152, 2304, 3456]
@@ -78,6 +88,9 @@ def main() raises:
     with d.gpu_context().push_context() as _:
         for m in rows:
             for n, k in axes:
+                if reduction:
+                    measure[True, False](d, k, n, m, reps)
+                    continue
                 if mixed:
                     measure[False, False, True](d, m, n, k, reps)
                     measure[False, True, True](d, m, n, k, reps)
