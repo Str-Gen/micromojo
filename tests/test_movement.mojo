@@ -56,19 +56,20 @@ def check_patches(device: Device) raises:
     expect(x.grad(), dx)
 
 
-def check_runs(device: Device) raises:
-    # Eight contiguous columns, with an unaligned base and row pitch.
-    var data = [Float32(i) for i in range(2 * 5 * 11)]
-    var x = F32(data, [2, 5, 11], device, requires_grad=True)
+def indexed_rows(device: Device, width: Int) raises:
+    # Unaligned narrow followed by repeated, invalid and out-of-order IDs.
+    var pitch = width + 3
+    var data = [Float32(i) for i in range(2 * 5 * pitch)]
+    var x = F32(data, [2, 5, pitch], device, requires_grad=True)
     var ids: List[Int32] = [4, -1, 0, 4, 5]
-    var y = x.narrow(-1, 1, 8).gather(I32(ids, [5], device), 1)
+    var y = x.narrow(-1, 1, width).gather(I32(ids, [5], device), 1)
     var expected = List[Float32]()
     var grad = List[Float32](length=len(data), fill=0)
     for batch in range(2):
         for id in ids:
-            for col in range(1, 9):
+            for col in range(1, width + 1):
                 if 0 <= id < 5:
-                    var i = (batch * 5 + Int(id)) * 11 + col
+                    var i = (batch * 5 + Int(id)) * pitch + col
                     expected.append(data[i])
                     grad[i] += data[i]
                 else:
@@ -76,6 +77,11 @@ def check_runs(device: Device) raises:
     expect(y, expected)
     y.backward(y.detach())
     expect(x.grad(), grad)
+
+
+def check_runs(device: Device) raises:
+    for width in [8, 47, 48, 4096]:
+        indexed_rows(device, width)
 
     # The repeated suffix crosses a vector boundary every 15 elements.
     var table = F32([Float32(i) for i in range(15)], [3, 5], device, requires_grad=True)

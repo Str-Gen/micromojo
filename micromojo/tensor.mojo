@@ -1055,12 +1055,42 @@ struct Tensor[dtype: DType = DType.float32](Copyable, Writable):
             comptime for l in range(w):
                 transfer[1](Int(c[0]) + l)
 
-        if not scatter and self.node[].device.is_gpu and inner % 4 == 0:
+        var n = self.numel() if scatter else res.numel()
+        comptime lanes = simd_width_of[Self.dtype]()
+        if not self.node[].device.is_gpu and n and inner >= lanes and (not scatter or inner % lanes == 0):
+            comptime if not scatter:
+                # Decode one ID per row, even when the row has a scalar tail.
+                def copy_rows(first: Int, stop: Int) {imm}:
+                    for row in range(first, stop):
+                        var k = Int(ids[unsafe_offset=row % count])
+                        var out = dst.unsafe_offset(row * inner)
+                        if 0 <= k < extent:
+                            var start = (row // count * extent + k) * inner
+                            unsafe_memcpy(dest=out, src=src.unsafe_offset(start), count=inner)
+                        else:
+                            for j in range(inner):
+                                out[unsafe_offset=j] = 0
+
+                self.node[].device._chunks(n // inner, inner + 8, copy_rows)
+            else:
+                # Own an independent stripe across all IDs, so duplicates
+                # add in input order without atomics or a temporary table.
+                def stripe[w: Int, al: Int = 1](c: Coord) {var}:
+                    var outer, col = divmod(Int(c[0]), inner)
+                    for row in range(count):
+                        var k = Int(ids[unsafe_offset=row])
+                        if 0 <= k < extent:
+                            var out = dst.unsafe_offset((outer * extent + k) * inner + col)
+                            var x = src.unsafe_offset((outer * count + row) * inner + col)
+                            out.unsafe_store(out.unsafe_load[width=w]() + x.unsafe_load[width=w]())
+
+                self.node[].device.launch[Self.dtype](n // count, stripe, cost=count)
+        elif not scatter and self.node[].device.is_gpu and inner % 4 == 0:
             def vector[w: Int, al: Int = 1](c: Coord) {var}:
                 transfer[w](Int(c[0]))
             self.node[].device.launch[Self.dtype, gpu_width=4](res.numel(), vector)
         else:
-            self.node[].device.launch[Self.dtype](self.numel() if scatter else res.numel(), body)
+            self.node[].device.launch[Self.dtype](n, body)
         return self._result(res^, SCATTER if scatter else GATHER, [self.copy()], [a], indices=indices.node.copy())
 
     def permute(self, order: List[Int]) raises -> Self:
