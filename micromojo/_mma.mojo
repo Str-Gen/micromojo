@@ -50,6 +50,8 @@ def _pack[dt: DType, whole: Bool](
             dst.unsafe_offset(off).unsafe_store[alignment=8](v.cast[dt]())
             return
     comptime if whole or (dt == _BF and default_accelerator()._is_sm_120x()):
+        # A partial tile can still use eight vector loads per row. Both
+        # physical strides must preserve alignment across batch offsets.
         if whole or (r % 4 == 0 and k % 4 == 0):
             var row, col = y * 4 + x // 8, x % 8 * 4
             var v = SIMD[DType.float32, 4](0)
@@ -102,7 +104,7 @@ def _operands[dt: DType, whole: Bool](
 
 
 @__llvm_metadata(MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(_THREADS)))
-def _mma[bm: Int, bk: Int, stages: Int, whole: Bool](
+def _mma[bm: Int, bk: Int, stages: Int, full_rows: Bool, full_cols: Bool](
     scratch: _Input, bias: _Input, stride: Int64,
     c: MutPointer[Float32, MutUntrackedOrigin],
     rows: Int64, cols: Int64, depth: Int64,
@@ -139,18 +141,19 @@ def _mma[bm: Int, bk: Int, stages: Int, whole: Bool](
     comptime for i in range(side // 8):
         comptime for j in range(side // 8):
             var r, s = row + i * 8, col + j * 8
-            if whole or (r < m and s < n):
+            if (full_rows or r < m) and (full_cols or s < n):
                 comptime frag = j * (side // 16) + i // 2
                 var pair = acc.load[width=2]((frag, (i % 2) * 2))
                 var index = (block_idx.z * m + r) * n
                 var start = index if stride > 0 else 0
                 var out = c.unsafe_offset(index + s)
-                if whole or n % 2 == 0:
+                if full_cols or n % 2 == 0:
                     if stride >= 0:
                         pair += bias.unsafe_offset(start + s).unsafe_load[width=2, alignment=8]()
                     out.unsafe_store[alignment=8](pair)
                 else:
-                    # SAFETY: the last odd column has only one valid lane.
+                    # Dynamic indexing of the last pair puts every fragment
+                    # on the stack. Keep the two lanes statically indexed.
                     comptime for lane in range(2):
                         if s + lane < n:
                             var value = pair[lane]
@@ -279,11 +282,11 @@ def _product(
             hopper(ctx, pair[], c, extra[], stride, m, n, depth, ceildiv(m, tile) * tile)
             return
 
-    def issue[side: Int, whole: Bool]() raises {imm}:
+    def issue[side: Int, full_rows: Bool, full_cols: Bool = full_rows]() raises {imm}:
         # Two three-stage 128² blocks use 96 KiB of a 100 KiB SM.
         comptime wide_stages = 3 if side == 128 and default_accelerator()._is_sm_120x() else 4
         comptime chunk, stages = (32, wide_stages) if side >= 96 else (_K, _STAGES)
-        ctx.enqueue_function[_mma[side, chunk, stages, whole]](
+        ctx.enqueue_function[_mma[side, chunk, stages, full_rows, full_cols]](
             pair[], extra[], stride, c, Int64(m), Int64(n), Int64(depth),
             grid_dim=(ceildiv(n, side), ceildiv(m, side), batches), block_dim=_THREADS,
             shared_mem_bytes=4 * side * chunk * stages,
@@ -293,6 +296,11 @@ def _product(
         if m % side == n % side == 0:
             issue[side, True]()
         else:
+            comptime if default_accelerator()._is_sm_120x():
+                # Patch counts can leave a partial row panel even when
+                # every output feature pair is present and aligned.
+                if n % side == 0:
+                    return issue[side, False, True]()
             issue[side, False]()
 
     comptime info = DeviceContext[].default_device_info
