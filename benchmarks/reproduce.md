@@ -323,3 +323,34 @@ just two modules, run
 `bash benchmarks/sanitize.sh fusion capture`. Both tests drop a populated
 cache without explicitly draining it. This exercises destruction order.
 The buffers must be released while their context can still enqueue frees.
+
+On the H200 worker, Compute Sanitizer 2025.3.1 reported a 34 MiB allocation
+at shutdown with the default MAX 26.8 memory manager. An isolated program
+using only MAX reproduced four allocations of exactly that size. Save this
+as `build/max-alloc.mojo` to distinguish the runtime behavior from tensor
+ownership in the package.
+
+```mojo
+from max.gpu.host import DeviceContext
+
+def main() raises:
+    var d = DeviceContext()
+    for i in [1, 3, 5, 12, 32, 63]:
+        var x = d.enqueue_create_buffer[DType.float32](i << 18)
+        x.enqueue_fill(Float32(i))
+        d.synchronize()
+        print(len(x))
+    d.synchronize()
+```
+
+```bash
+pixi run --locked mojo build -O3 build/max-alloc.mojo -o build/max-alloc
+compute-sanitizer --tool memcheck --leak-check full build/max-alloc
+MODULAR_DEVICE_CONTEXT_MEMORY_MANAGER_SIZE=0 \
+    compute-sanitizer --tool memcheck --leak-check full build/max-alloc
+```
+
+Bypassing the manager produced zero reported leaks in both the standalone
+program and the focused attention checks. This isolates an allocator effect
+in the diagnostic. It does not establish zero retention under the default
+manager. The throughput measurements used the default manager.
