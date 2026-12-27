@@ -197,6 +197,11 @@ To recompute the scores, run
 
 ## RTX PRO 4500 Blackwell
 
+The [repeat after tuning](#after-tuning-the-rectangular-products-and-adamw)
+keeps the original and the updated measurements separate.
+
+### Initial comparison
+
 [Windows](results/blackwell-steps.csv.gz) · [Snapshot checks](results/blackwell-steps.checks.csv) ·
 [Hardware and matrix products](blackwell.md)
 
@@ -251,6 +256,53 @@ Removing them from that case alone would move the mixed training
 reference from 55.4 to 153.5 µs and the replay ratio from 1.102× to
 1.351×. The complete file retains all 234,696,618 mixed comparisons,
 including the other PyTorch differences.
+
+### After tuning the rectangular products and AdamW
+
+[Repeated windows](results/blackwell-steps-repeat.csv.gz) · [Snapshot checks](results/blackwell-steps-repeat.checks.csv) ·
+[Isolating the changes](blackwell.md#rectangular-products-and-short-optimizer-lists)
+
+We repeated the entire timing sweep on GPU 0 with logical CPUs 16 and
+36 at `9655763`, using the same baseline, harness and reference settings
+as above. Compare versions **within** this table. It has its own timings
+for all 16 FP32 and 13 mixed programs.
+
+| Precision, model and batch | Infer one | Infer batch | Train batch | Train p95 |
+|---|---:|---:|---:|---:|
+| FP32 residual 1,024 | 6.2 / 6.2 / 6.9 | 92.2 / 86.7 / 91.2 | 186.8 / 183.3 / 183.1 | 191.3 |
+| FP32 MLP 1,024 | 6.8 / 6.2 / 6.2 | 41.0 / 35.2 / 34.7 | 113.0 / 105.4 / 96.7 | 106.0 |
+| FP32 ragged MLP 127 | 8.3 / 6.2 / 7.2 | 16.5 / 16.4 / 16.5 | 47.2 / 43.1 / 49.3 | 43.3 |
+| FP32 CNN 16 | 10.3 / 10.3 / 8.3 | 10.3 / 10.3 / 10.3 | 30.8 / 30.8 / 36.1 | 30.9 |
+| FP32 decoder 4 | 24.6 / 24.6 / 39.0 | 31.2 / 30.5 / 45.1 | 90.7 / 86.4 / 116.9 | 86.9 |
+| Mixed residual 1,024 | 8.3 / 6.2 / 10.4 | 31.7 / 24.6 / 25.0 | 77.7 / 64.8 / 55.4 | 65.3 |
+| Mixed MLP 1,024 | 8.2 / 6.2 / 9.5 | 18.5 / 16.4 / 24.7 | 55.4 / 51.3 / 74.0 | 53.3 |
+| Mixed ragged MLP 127 | 8.3 / 6.2 / 14.4 | 10.3 / 10.3 / 16.4 | 33.6 / 33.1 / 45.8 | 33.3 |
+| Mixed CNN 16 | 10.3 / 10.3 / 10.3 | 12.3 / 12.3 / 10.3 | 34.9 / 34.3 / 33.8 | 34.5 |
+| Mixed decoder 4 | 20.5 / 19.0 / 28.8 | 28.7 / 28.7 / 29.1 | 80.3 / 80.1 / 82.0 | 81.6 |
+
+| Execution | Train vs original | Train vs ref | Wins | Infer vs original | Infer vs ref | Wins | Infer p95 goal |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| FP32 replay | 1.047× | 1.107× | 3/5 | 1.063× | 1.099× | 8/10 | 4/10 |
+| FP32 eager | 1.029× | 0.975× | 3/5 | 1.065× | 1.032× | 6/10 | 4/10 |
+| Mixed replay | 1.061× | 1.115× | 3/5 | 1.141× | 1.342× | 9/10 | 6/10 |
+| Mixed eager | — | 0.915× | 2/5 | — | 1.224× | 6/10 | 5/10 |
+
+The worst replay throughput relative to the original was 0.9996×
+in FP32 and 1.0001× in mixed precision. The FP32 CNN training median
+was within 0.04% of the original. The largest relative median absolute
+deviations were below 0.78% for FP32 and 0.54% for mixed replay. The
+FP32 residual training difference from the compiled PyTorch graph was
+within this variation. The throughput-batch MLP still trailed PyTorch
+by 8.7 µs per FP32 training step. Mixed replay missed the reference on
+residual and CNN training. The p95 goal remains open in both precisions.
+
+We regenerated the two new Mojo programs' snapshots in each precision
+and reused the initial checks and saved values for the unchanged
+controls. All FP32 comparisons passed with maximum error below
+`1.50e-6`. Replay matched eager execution bit for bit in both
+precisions. Every mixed Mojo value also matched its initial counterpart,
+including the same 149 second-step predictions that required the
+independent rounding check.
 
 ## Xeon Platinum 8168
 
