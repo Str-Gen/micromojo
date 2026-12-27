@@ -4,7 +4,7 @@ from std.collections import Set
 from std.sys import size_of
 from layout import Coord
 from max.gpu.host import DeviceBuffer
-from flywheel import DeviceLink
+from flywheel import DeviceLink, LinkMethod
 from micromojo import Device, Tensor
 from micromojo.device import Ptr, ptr
 
@@ -109,7 +109,9 @@ struct GradientPair(Movable):
             raise Error("A bucket must hold at least one FP32 element")
         var a = _device(left)
         var b = _device(right)
-        var link = _Link(a.gpu_context(), b.gpu_context(), method=method)
+        var link = _Link(
+            a.gpu_context(), b.gpu_context(), method=LinkMethod.parse(method)
+        )
         var capacity = bucket_bytes // _Bytes
         var pieces = List[_Piece]()
         var buckets = List[_Bucket]()

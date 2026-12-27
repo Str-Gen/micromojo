@@ -546,8 +546,9 @@ rule from softmax. The standalone RoPE probe
 uses head dimension 4. The modern decoder uses two query heads and one KV head
 (the MQA endpoint of GQA). The residual CNN uses BatchNorm in training mode.
 The focused layer tests cover inference. The latent probe exercises cached
-decoding. Separate tests cover dropout and mixed precision. There is no
-distributed training support.
+decoding. Separate tests cover dropout and mixed precision. The optional
+[two-GPU example](benchmarks/data_parallel.md) averages replica gradients
+with Flywheel on a single host.
 Unrolled sequences use selection and stacking. Each selection backward still
 materializes a full input gradient, so training can scale quadratically in sequence length.
 

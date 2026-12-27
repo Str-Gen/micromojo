@@ -2,7 +2,7 @@
 
 [GradientPair](../examples/gradient_pair.mojo) is an optional data-parallel
 training example. It uses two micromojo streams, typed MAX buffers and
-the Flywheel DeviceLink from mojopps. The micromojo package has no new
+the Flywheel DeviceLink. The micromojo package has no new
 dependency. The example uses its internal storage and stream APIs. Keep
 the example at the same revision as micromojo.
 
@@ -65,13 +65,21 @@ second.step()
 
 ## Build and validate
 
-The tested Flywheel revision in mojopps was
-`dfb2d21b98f6e03573038ce3ac531d41ce790a30`. The scripts default to the
-adjacent project layout. Override `FLYWHEEL_SRC` with the directory
-containing `flywheel/link.mojo` in a checkout of this revision.
+The example uses Flywheel's typed `LinkMethod` API. The launcher defaults
+to `../../flywheel/src` and the io_uring submodule in that checkout.
+Set `FLYWHEEL_SRC` and `IO_URING_SRC` to use separate checkouts. Both
+paths name import roots. The second dependency is needed to package
+Flywheel even though gradient exchange reads no files and needs no
+kernel support for io_uring.
+
+The two-GPU checks on Quadro RTX 4000 used Flywheel
+`96dceb74c4bb92eb86e1da1aa7457e1dfbd48bf7` and io_uring
+`64aeba92f33736d1ce8621c4b3fd2396398df231`. Automatic and staged
+exchange passed. MAX rejected forced peer access on that pair.
 
 ```bash
-export FLYWHEEL_SRC="$PWD/../../mojo-packet-processing/mojopps/packages/flywheel/src"
+export FLYWHEEL_SRC="$PWD/../../flywheel/src"
+export IO_URING_SRC="$PWD/../../io_uring"
 pixi run --locked test-gradient-pair 0 staged
 pixi run --locked test-gradient-package 0 staged
 # With two devices
@@ -94,6 +102,8 @@ The isolated precompiled consumer passed on both hosts.
 
 ## H200 measurements
 
+The original measurements used Flywheel from mojopps at
+`dfb2d21b98f6e03573038ce3ac531d41ce790a30`.
 Cluster 201, two H200 SXM devices on NVLink, one Xeon Platinum 8480C
 host, driver 580.178.04, Linux x86-64, Mojo 1.3.0 and MAX 26.8.0.
 The benchmark binary was 4,232,176 bytes and took 20.86 s to build
@@ -166,7 +176,8 @@ random layers or batch normalization.
 
 ```bash
 set -euo pipefail
-export FLYWHEEL_SRC="$PWD/../../mojo-packet-processing/mojopps/packages/flywheel/src"
+export FLYWHEEL_SRC="$PWD/../../flywheel/src"
+export IO_URING_SRC="$PWD/../../io_uring"
 pixi run --locked build-data-parallel
 run_trial() {
     taskset -c 56-71 build/data-parallel 1 "$@"

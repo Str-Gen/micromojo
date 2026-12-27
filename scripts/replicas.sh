@@ -2,29 +2,36 @@
 # Two-GPU example. Keep the optional transport out of the core module.
 set -euo pipefail
 
-src=${FLYWHEEL_SRC:-../../mojo-packet-processing/mojopps/packages/flywheel/src}
+src=${FLYWHEEL_SRC:-../../flywheel/src}
+uring=${IO_URING_SRC:-"$src/../deps/io_uring"}
 if [[ ! -f $src/flywheel/link.mojo ]]; then
     echo "Set FLYWHEEL_SRC to the directory containing flywheel/link.mojo" >&2
     exit 1
 fi
+if [[ ! -f $uring/io_uring/__init__.mojo ]]; then
+    echo "Initialize Flywheel's io_uring submodule or set IO_URING_SRC to its checkout root" >&2
+    exit 1
+fi
+includes=(-I . -I examples -I "$src" -I "$uring")
 mkdir -p build
 case ${1:-} in
     test)
         shift
-        mojo build -O3 -I . -I examples -I "$src" tests/test_gradient_pair.mojo -o build/test-gradient-pair
+        mojo build -O3 "${includes[@]}" tests/test_gradient_pair.mojo -o build/test-gradient-pair
         build/test-gradient-pair "$@"
         ;;
     package)
         shift
         tmp=$(mktemp -d)
         trap 'rm -rf "$tmp"' EXIT
-        mojo precompile "$src/flywheel" -o "$tmp/flywheel.mojoc"
+        mojo precompile "$uring/io_uring" -o "$tmp/io_uring.mojoc"
+        mojo precompile -I "$tmp" "$src/flywheel" -o "$tmp/flywheel.mojoc"
         cp build/micromojo.mojoc tests/test_gradient_pair.mojo examples/gradient_pair.mojo "$tmp/"
         cd "$tmp"
         mojo run -I . test_gradient_pair.mojo "$@"
         ;;
     build)
-        mojo build -O3 -I . -I examples -I "$src" benchmarks/data_parallel.mojo -o build/data-parallel
+        mojo build -O3 "${includes[@]}" benchmarks/data_parallel.mojo -o build/data-parallel
         ;;
     *)
         echo "Expected test, package or build" >&2
