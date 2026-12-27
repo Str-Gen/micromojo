@@ -394,6 +394,55 @@ CUDA_VISIBLE_DEVICES=1 taskset -c 17,37 python benchmarks/compare_jepa.py \
 python3 benchmarks/run_jepa.py benchmarks/results/blackwell-jepa-rows.csv.gz --report
 ```
 
+#### Sharing the predictor context
+
+| Target blocks | Prediction | Prediction p95 | Training | Training p95 | Windows and verification |
+|---:|---:|---:|---:|---:|---|
+| 2 | 1.0002× | 0.9993× | 0.9986× | 0.9996× | [Windows](results/blackwell-jepa-2.csv.gz) · [Checks](results/blackwell-jepa-2.checks.csv) |
+| 4 | 1.0492× | 1.0516× | 1.0449× | 1.0407× | [Windows](results/blackwell-jepa-4.csv.gz) · [Checks](results/blackwell-jepa-4.checks.csv) |
+| 8 | 1.1038× | 1.1084× | 1.0890× | 1.0894× | [Windows](results/blackwell-jepa-8.csv.gz) · [Checks](results/blackwell-jepa-8.checks.csv) |
+
+With `C` visible patches and `K` target blocks of `T` patches
+each, the earlier predictor projected `K(C + T)` rows of keys and
+values per image. The [updated predictor](../examples/jepa.mojo)
+projects `C + KT` rows, then copies the common prefix and each private
+suffix into separate attention sequences. Backward sums each context
+gradient in a fixed order. The two-block control keeps the original
+schedule. For eight blocks with half the patches visible, each
+projection processes two ninths as many rows.
+
+Each ratio is the geometric mean of original time divided by updated
+time over widths 128, 384 and 768 and grids of 64, 256 and 576 patches.
+The same two quadrants are hidden in both builds. Increasing the block
+count divides the targets in their existing order, changing which
+tokens can attend to each other. Compare timings **within** a row.
+
+All 18 prediction and 18 training medians improved at four and eight
+blocks. At 768 channels, 576 patches and eight blocks, prediction fell
+from 1,334.35 to 1,162.12 µs, training from 5,360.62 to 4,788.59 µs.
+For each block count the updated build passed 253,058,066 comparisons
+against the original. Maximum absolute differences were 0, below
+`1.55e-6` and below `1.91e-6` respectively. Each build also passed
+bitwise checks between eager and replay. The [unit test](../tests/test_jepa.mojo)
+uses a different visible fraction and a nonuniform gradient seed,
+and exchanges individual target IDs to check isolation.
+
+Use the harness at `aa36eac` and the package at `94ee0ef`. Substitute
+the examples from `fafe4ed` for the control. With GPU 1 and CPUs 17
+and 37, each measure covers three trials, seven windows and 16 calls
+per window.
+
+```bash
+mkdir -p build/control
+git archive fafe4ed examples | tar -xf - -C build/control
+pixi run --locked mojo build -O3 -I . -I build/control/examples benchmarks/jepa_steps.mojo -o build/jrepeat
+pixi run --locked mojo build -O3 -I . -I examples benchmarks/jepa_steps.mojo -o build/jfinal
+for k in 2 4 8; do
+    CUDA_VISIBLE_DEVICES=1 taskset -c 17,37 python benchmarks/compare_jepa.py "build/blocks-$k.csv.gz" \
+        --binaries build/jrepeat build/jfinal --blocks "$k" --sides 8 16 24 --scratch /dev/shm
+done
+```
+
 ### Xeon Platinum 8168
 
 [Raw windows](results/xeon-jepa.csv.gz) · [Snapshot checks](results/xeon-jepa.checks.csv)

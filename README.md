@@ -13,6 +13,7 @@ pixi run --locked ramp -- cpu
 pixi run --locked ramp -- gpu       # requires a GPU
 pixi run --locked ramp -- gpu jepa  # just the 13 visual prediction probes
 pixi run --locked bench-jepa -- replay 24 14 4 selected
+pixi run --locked bench-jepa -- replay 16 24 4 selected --width 768 --blocks 8
 pixi run --locked bench-lejepa -- 8
 ```
 
@@ -648,6 +649,8 @@ context into keys and values once per sample. Each attention sequence
 then gets the same context prefix and a private target suffix. Backward
 sums the context gradients in block order. The mixed-precision path
 keeps the original order of BF16 rounding and summation.
+The [block-count sweep](benchmarks/jepa.md#sharing-the-predictor-context)
+measures two, four and eight blocks at fixed patch counts.
 
 Only the target rows of the **last** attention layer need queries, residuals
 and feed-forward outputs. All keys and values still participate. Pass
