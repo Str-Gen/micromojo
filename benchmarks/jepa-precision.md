@@ -52,6 +52,36 @@ bit patterns explicitly, evaluates every row and checks all gradients,
 moments, weights and teacher updates. Two synthetic updates cannot
 establish representation quality or convergence.
 
+### FP32 residuals and complete output tiles
+
+[Raw windows](results/a100-jepa-tiles.csv.gz) · [Snapshot checks](results/a100-jepa-tiles.checks.csv)
+
+A second sweep kept both original binaries and added a third, mixed
+build. It adds residuals in FP32 before storing the projection output,
+then skips row and column checks when the matrix fills every tile.
+Odd column counts still use a masked final store. The table shows
+**median µs for original / updated BF16** from this sweep.
+
+| Width | Patches | Encoder | Predict | Train |
+|---:|---:|---:|---:|---:|
+| 128 | 64 | 47.9 / 44.7 | 97.2 / 88.7 | 320.7 / 312.7 |
+| 128 | 196 | 76.9 / 74.6 | 145.8 / 139.8 | 537.8 / 522.9 |
+| 128 | 576 | 134.4 / 122.2 | 201.6 / 185.0 | 766.6 / 730.1 |
+| 384 | 64 | 78.5 / 73.2 | 148.2 / 133.8 | 538.2 / 513.1 |
+| 384 | 196 | 139.4 / 138.4 | 239.6 / 231.0 | 897.4 / 880.2 |
+| 384 | 576 | 293.7 / 279.9 | 322.9 / 294.9 | 1,284.6 / 1,228.2 |
+| 768 | 64 | 139.7 / 132.7 | 213.4 / 199.2 | 845.8 / 814.0 |
+| 768 | 196 | 236.3 / 242.0 | 367.7 / 368.8 | 1,491.6 / 1,496.0 |
+| 768 | 576 | 628.8 / 590.2 | 547.6 / 514.3 | 2,341.2 / 2,267.2 |
+
+The two mixed builds agreed bit for bit on all 251,982,866 values.
+The updated build reached 1.056× the original inference throughput
+and 1.032× the training throughput by geometric mean. All three
+regressions were at 196 patches and width 768. Against **this sweep's**
+FP32 control the ratios were 1.70× and 1.54× overall. The largest
+width reached 2.50× for inference and 2.09× for training. The FP32
+control predates the later Ampere matrix scheduling changes.
+
 ## Reproduce
 
 Use the [locked GPU setup](reproduce.md#gpulab-storage) and CPU affinity
@@ -67,3 +97,16 @@ pixi run --locked mojo build -O3 -I . -I examples -D BF16=1 benchmarks/jepa_step
 taskset -c 43,91 python benchmarks/jepa_precision.py build/precision.csv.gz --scratch /dev/shm
 python3 benchmarks/run_jepa.py --report build/precision.csv.gz
 ```
+
+For the second sweep use `b4e80c5` for both controls. To reproduce the
+third build, apply the following changes to a clean copy of that tree
+and recompile with `-D BF16=1` under a separate binary name.
+
+```sh
+git diff 668ac40 6fd3adf -- micromojo/_mma.mojo micromojo/_hopper.mojo micromojo/tensor.mojo | git apply
+```
+
+Pass the original mixed binary as
+`--before-bf16` and the new mixed binary as `--bf16`. The updated
+128-wide kernel is selected only on whole tiles. The measured version
+rechecked that condition at dispatch.
