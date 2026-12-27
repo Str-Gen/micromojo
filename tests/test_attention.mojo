@@ -52,6 +52,21 @@ def equal_keys(device: Device) raises:
         close(v.grad(), F.full(v.shape(), 4 * 277 / 135.0, device))
 
 
+def panel_peaks(device: Device) raises:
+    # Neighboring queries put all their mass on opposite ends. The last
+    # 16 keys must replace the running maximum for only half the rows.
+    var q = F([Float32(1 if i // 64 % 2 else -1) for i in range(128 * 64)], [1, 128, 64], device, requires_grad=True)
+    var sign = [Float32(1 if i < 16 * 64 else (-1 if i >= 1024 * 64 else 0)) for i in range(1040 * 64)]
+    var k = F([x * 128 for x in sign], [1, 1040, 64], device, requires_grad=True)
+    var v = F(sign.copy(), k.shape(), device, requires_grad=True)
+    var y = scaled_dot_product_attention(q, k, v)
+    close(y, q)
+    y.sum().backward()
+    close(q.grad(), F.full(q.shape(), 0, device))
+    close(k.grad(), F.full(k.shape(), 0, device))
+    close(v.grad(), F([abs(x) * 4 for x in sign], k.shape(), device))
+
+
 def future_peaks(device: Device) raises:
     # Every excluded future logit exceeds the allowed maximum by at
     # least 800. Including it in the online maximum would lose all mass.
@@ -132,6 +147,7 @@ def check(device: Device) raises:
     compare(device, 144, 272, 32, False, heads=4, kv=2)
     compare(device, 176, 144, 64, False, heads=4, kv=2)
     compare(device, 513, 512, 64, False)
+    panel_peaks(device)
     if device.is_gpu:
         equal_keys(device)
         future_peaks(device)

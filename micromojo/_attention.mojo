@@ -1,6 +1,7 @@
 """Exact online attention with linear saved state and a recomputing VJP."""
 
 from std.math import exp, sqrt
+from std.memory import stack_allocation
 from std.sys import simd_width_of
 from std.utils import StaticTuple
 from linalg.transpose import _process_tile
@@ -95,6 +96,67 @@ def _products[pack: Int, d: Int, tile: Int](
     return even
 
 
+@inline(.always)
+def _host_forward[d: Int, pack: Int](
+    q: Ptr[.float32], columns: Ptr[.float32], values: Ptr[.float32], y: Ptr[.float32], stats: Ptr[.float32],
+    base: Int, first: Int, heads: Int, kv: Int, s: Int, tracked: Bool,
+):
+    """Normalize one panel at a time, keeping only the running output between panels."""
+    comptime block, stripe, unroll = 512, 32, 2
+    comptime V = SIMD[.float32, 16]
+    comptime W = SIMD[.float32, stripe]
+    comptime scale = Float32(1 / sqrt(Float64(d)))
+    var weights = stack_allocation[block * pack, Float32, alignment=64]()
+    var denom = StaticTuple[Float32, pack](fill=0)
+    var maximum = StaticTuple[Float32, pack](fill=0)
+    for begin in range(0, s, block):
+        var length = min(block, s - begin)
+        # Eight queries share transposed K. Both this panel and its
+        # possible tail contain whole 16-key vectors.
+        var hi = StaticTuple[V, pack](fill=0)
+        for j in range(0, length, 16):
+            var scores = _products[pack, d, 16](q, columns, base, first + (begin + j) * kv, heads, kv)
+            comptime for p in range(pack):
+                weights.unsafe_offset(p * block + j).unsafe_store[alignment=64](scores[p])
+                hi[p] = max(hi[p], scores[p]) if j else scores[p]
+        var adjust = StaticTuple[Float32, pack](fill=0)
+        comptime for p in range(pack):
+            var peak = hi[p].reduce_max()
+            if begin:
+                peak = max(peak, maximum[p])
+                adjust[p] = exp((maximum[p] - peak) * scale)
+            maximum[p] = peak
+            var total = V(0)
+            for j in range(0, length, 16):
+                var ptr = weights.unsafe_offset(p * block + j)
+                var probs = exp((ptr.unsafe_load[width=16, alignment=64]() - peak) * scale)
+                ptr.unsafe_store[alignment=64](probs)
+                total += probs
+            denom[p] = denom[p] * adjust[p] + total.reduce_add()
+        # Keep two vector accumulators per query. Each task owns its
+        # rows of Y, so it can store partial sums there between panels.
+        comptime for col in range(0, d, stripe):
+            var acc = StaticTuple[W, pack](fill=0)
+            if begin:
+                comptime for p in range(pack):
+                    acc[p] = y.unsafe_offset((base + p * heads) * d + col).unsafe_load[width=stripe]() * adjust[p]
+            for j in range(0, length, unroll):
+                comptime for u in range(unroll):
+                    var row = first + (begin + j + u) * kv
+                    var v = values.unsafe_offset(row * d + col).unsafe_load[width=stripe]()
+                    comptime for p in range(pack):
+                        acc[p] = v.fma(W(weights[unsafe_offset=p * block + j + u]), acc[p])
+            comptime for p in range(pack):
+                if begin + length == s:
+                    acc[p] *= 1 / denom[p]
+                y.unsafe_offset((base + p * heads) * d + col).unsafe_store(acc[p])
+    if tracked:
+        comptime for p in range(pack):
+            var row = base + p * heads
+            stats[unsafe_offset=row * 3] = maximum[p]
+            stats[unsafe_offset=row * 3 + 1] = 1 / denom[p]
+
+
 def online[width: Int, pack: Int = 1, reverse_pack: Int = min(2, pack), host_panels: Bool = False](
     q: F, k: F, v: F, causal: Bool, window: Int, heads: Int, causal_block_size: Int,
 ) raises -> F:
@@ -111,9 +173,6 @@ def online[width: Int, pack: Int = 1, reverse_pack: Int = min(2, pack), host_pan
     var stats = F.unsafe_empty(q.device(), [rows, 3]) if tracked else y.copy()
     var pq, pk, pv = q.unsafe_ptr(), k.unsafe_ptr(), v.unsafe_ptr()
     var py, ps = y.unsafe_ptr(), stats.unsafe_ptr()
-
-    var panel = _panels(k) if host_panels else k.copy()
-    var columns = panel.unsafe_ptr()
 
     def forward[lanes: Int](row: Int, lane: Int) {var}:
         comptime team = min(lanes, capacity // 8)
@@ -137,11 +196,8 @@ def online[width: Int, pack: Int = 1, reverse_pack: Int = min(2, pack), host_pan
             comptime for j in range(tile):
                 var index = start + j * groups + group
                 positions[j] = first + (index if pack > 1 else min(index, hi - 1)) * kv_heads
-            comptime if host_panels:
-                scores = _products[pack, width, tile](pq, columns, base, positions[0], heads, kv_heads)
             comptime for p in range(pack):
-                comptime if not host_panels:
-                    scores[p] = _dots[width, team](query[p], pk, positions, d, col)
+                scores[p] = _dots[width, team](query[p], pk, positions, d, col)
                 var peak = scores[p].reduce_max() if start == lo else max(m[p], scores[p].reduce_max())
                 var correction = Float32(0) if start == lo else exp((m[p] - peak) * scale)
                 acc[p] *= correction
@@ -175,16 +231,20 @@ def online[width: Int, pack: Int = 1, reverse_pack: Int = min(2, pack), host_pan
                     ps[unsafe_offset=r * 3 + 1] = 1 / denom[p]
 
     comptime if host_panels:
-        def host(row: Int) {var}:
-            forward[1](row, 0)
+        var panel = _panels(k)
+        var columns = panel.unsafe_ptr()
+
+        def host(row: Int) {imm}:
+            var _, base, first = _pair[pack, 1](row, rows // pack, t, heads, s, kv_heads, False)
+            _host_forward[width, pack](pq, columns, pv, py, ps, base, first, heads, kv_heads, s, tracked)
 
         q.device()._parallel(host, rows // pack)
+        _ = panel^
     else:
         if not try_tiled[width, False](
             q, k, v, y, y, y, y, stats, heads, causal=causal, window=window, group=causal_block_size, write=True, second=tracked,
         ):
             q.node[].device.rows[block_threshold=8192](rows // pack, d * (min(window, s) if window else s), forward)
-    _ = panel^
     if not tracked:
         return y^
     return q._result(
