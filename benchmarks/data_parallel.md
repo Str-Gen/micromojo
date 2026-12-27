@@ -152,6 +152,30 @@ Timing rotates between one GPU (variant 0) and both (variant 1) for seven
 windows after warmup. Each step includes replay, any exchange, AdamW and
 the teacher update. Times are synchronized wall microseconds per global step.
 
+### Sweep and validate both models
+
+The [pair runner](run_pair.py) runs three trials of each of the 12 image
+shapes or 20 [LeJEPA](lejepa.md#scaling-after-fusion) combinations below.
+It alternates the shape order, checks both verification updates and
+requires seven windows per variant per trial. Each row reports the
+actual transport, median and p95 in µs for one and two GPUs, the ratio
+of medians and the largest reported absolute difference. Byte counts
+cover both transfer directions together.
+
+```sh
+pixi run --locked bench-jepa-pair -- auto 14 5 0
+pixi run --locked bench-lejepa-pair -- auto moments 5 11 0
+python3 -S benchmarks/run_pair.py build/images.csv.gz
+python3 -S benchmarks/run_pair.py build/sketches.csv.gz --model lejepa
+python3 -S benchmarks/run_pair.py benchmarks/results/blackwell-jepa-pair-tiled.csv.gz --report
+python3 -S benchmarks/run_pair.py benchmarks/results/blackwell-lejepa-fused-pair.csv.gz --report
+```
+
+Use `--method peer` or `--method staged` to require one transport.
+Pass `--binaries` followed by multiple builds of the same benchmark to
+rotate their order within each shape. The older H200 NVL archive below
+uses a separate table format.
+
 ## Image prediction on two H200 NVLs
 
 The [raw windows](results/h200-pair.csv.gz) cover seven splits on GPULab
