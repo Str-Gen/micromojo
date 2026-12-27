@@ -578,6 +578,43 @@ For unmasked inference use `model.encoder(patches)` inside `with device.no_grad(
 pixel isolation and gradients. The [two-GPU check](benchmarks/data_parallel.md)
 also compares unequal shards with a joint batch.
 
+For a two-step training example, save this as `train_image.mojo` in the
+repository root and run `pixi run --locked mojo run -I . -I examples train_image.mojo`.
+Use `Device()` for CPU execution.
+
+```mojo
+from micromojo import AdamW, Device, RNG, update_ema
+from micromojo.nn import smooth_l1_loss
+from jepa import BlockMask, MaskedPrediction, PatchGrid, patchify
+
+
+def main() raises:
+    var d = Device.gpu()
+    var rng = RNG(42)
+    var images = rng.uniform([2, 32, 32, 3], -1, 1, d, requires_grad=False)
+    var patches = patchify(images, 4)
+    var grid = PatchGrid(1, 8, 8)
+    var hidden = [grid.quadrant(i) + grid.quadrant(3 - i) for i in range(2)]
+    var mask = BlockMask(d, grid.size(), hidden, 2)
+    var model = MaskedPrediction(grid, mask, 48, 128, 64, d, rng)
+    var teacher = model.encoder.frozen()
+    var opt = AdamW(model.parameters(), lr=1e-4)
+    for _ in range(2):
+        opt.zero_grad()
+        var target = teacher.targets(patches, mask)
+        var loss = smooth_l1_loss(model(patches), target)
+        loss.backward()
+        opt.step()
+        update_ema(teacher.parameters(), model.encoder.parameters(), 0.99)
+        print(loss.item())
+    with d.no_grad():
+        print(model.encoder(patches).shape())
+```
+
+The two 32×32 images each give 64 patches of 48 values. The mask hides
+two 4×4 quadrants per image. The final unmasked features have shape
+`[2, 64, 128]`.
+
 The [V-JEPA](https://arxiv.org/abs/2404.08471) probes use space-time patches.
 The [action predictor](examples/jepa_actions.mojo) takes a different input
 from the video encoder. It encodes each frame separately to prevent future
