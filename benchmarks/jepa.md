@@ -229,6 +229,47 @@ checked bit for bit. Maximum absolute error was below `6.26e-6` and the
 largest relative median absolute deviation for updated selected-query
 replay or full-image encoding was 0.074% rounded up.
 
+#### FP32 tiles for partially filled grids
+
+[Raw windows](results/a100-jepa-panels.csv.gz) · [Control checks](results/a100-jepa-panels.checks.csv) · [PyTorch checks](results/a100-jepa-panels.torch.csv)
+
+The largest gap above prompted a narrower experiment. A projection
+can have enough work for several waves of 32×32 tiles while leaving
+many SMs idle with 128×128 tiles. The smaller tiles also keep aligned
+vector loads on some partial rows. This run changed only
+[`_gemm.mojo`](../micromojo/_gemm.mojo) from `b4e80c5` to `bd65635`.
+It used the same A100, batch of four and 16 calls per window. Entries
+are **control / updated medians in µs** across three alternating trials.
+
+| Width | Patches | Encoder | Predict | Train |
+|---:|---:|---:|---:|---:|
+| 128 | 64 | 58.41 / 58.42 | 109.62 / 109.62 | 378.16 / 378.29 |
+| 128 | 196 | 76.98 / 76.90 | 133.01 / 132.97 | 521.09 / 521.43 |
+| 128 | 576 | 163.05 / 161.52 | 201.01 / 200.99 | 814.61 / 814.65 |
+| 384 | 64 | 119.92 / 119.86 | 176.26 / 176.23 | 651.86 / 651.90 |
+| 384 | 196 | 261.53 / 241.73 | 323.12 / 323.24 | 1,306.94 / 1,306.22 |
+| 384 | 576 | 567.97 / 567.96 | 652.51 / 536.84 | 2,510.52 / 2,238.03 |
+| 768 | 64 | 309.77 / 276.89 | 327.78 / 327.70 | 1,309.49 / 1,305.01 |
+| 768 | 196 | 875.83 / 694.76 | 797.98 / 709.87 | 3,323.07 / 3,054.85 |
+| 768 | 576 | 1,636.28 / 1,636.43 | 1,506.69 / 1,407.89 | 5,797.48 / 5,615.64 |
+
+The 196-patch encoder at width 768 improved by 1.26×. The earlier
+PyTorch median of 574.7 µs remains faster. Training at width 128
+changed by less than 0.1% in each case.
+
+Each comparison covered 251,982,866 values. The maximum absolute
+differences were `2.63e-6` against the previous algorithm and `6.11e-6`
+against eager PyTorch, rounded up. Both passed the FP32 tolerances.
+The changed summation order changed the bits of 99,399,103 values
+against the control. This run did not retime PyTorch.
+
+For each tree, build `jepa_steps.mojo` as below and run
+`taskset -c 43,91 build/jepa-steps replay 16 SIDE 4 selected --width WIDTH`
+for sides 8, 14 and 24. Append an existing directory to export the
+snapshots. Use `python benchmarks/jepa_reference.py gpu --batch 4 --side SIDE --width WIDTH --verify REF_DIR --check MOJO_DIR`
+to check that output, and `python -S benchmarks/run_jepa.py --report benchmarks/results/a100-jepa-panels.csv.gz`
+for medians and p95.
+
 ### Xeon Platinum 8168
 
 [Raw windows](results/xeon-jepa.csv.gz) · [Snapshot checks](results/xeon-jepa.checks.csv)
