@@ -4,6 +4,7 @@ from std.testing import assert_equal, assert_raises, assert_true
 from micromojo import AdamW, Device, RNG, gpu_target_available, update_ema
 from micromojo.nn import smooth_l1_loss
 from jepa import BlockMask, MaskedPrediction, PatchGrid, patchify
+from jepa_actions import ActionPredictor
 from ramp_common import F32
 
 
@@ -151,10 +152,47 @@ def step_equivalence(d: Device) raises:
         assert_true((ta.targets(x, mask) - y).square().sum().item() > 0)
 
 
+def conditioning(d: Device) raises:
+    var rng = RNG(55)
+    var x = rng.uniform([2, 3, 4, 12], -1, 1, d)
+    var actions = rng.uniform([2, 3, 7], -1, 1, d)
+    var states = rng.uniform([2, 3, 5], -1, 1, d)
+    var model = ActionPredictor(actions, states, 4, 12, 8, d, rng)
+    var y = model(x)
+    for stop in [1, 2]:
+        y.narrow(1, 0, stop).sum().backward()
+        for data in [x.copy(), actions.copy(), states.copy()]:
+            var g = data.grad()
+            assert_equal(g.narrow(1, stop, 3 - stop).square().sum().item(), Float32(0))
+            assert_true(g.select(1, stop - 1).square().sum().item() > 0)
+            data.zero_grad()
+
+    # Replace the visual inputs after the first frame with the predictor's
+    # own outputs. Teacher forcing on this sequence must recreate the rollout.
+    model.rollout = True
+    with assert_raises():
+        _ = model(x)
+    var first = x.narrow(1, 0, 1)
+    var rolled = model(first)
+    close(rolled.select(1, 0), y.select(1, 0))
+    model.rollout = False
+    var history = F32.cat([first.copy(), rolled.narrow(1, 0, 2)], axis=1)
+    close(rolled, model(history))
+    rolled.select(1, 2).sum().backward()
+    var last_grad = actions.grad()
+    actions.zero_grad()
+    model(history.detach()).select(1, 2).sum().backward()
+    assert_true((last_grad - actions.grad()).square().sum().item() > 0, "detached rollout")
+    close(last_grad.select(1, 2), actions.grad().select(1, 2))
+    with assert_raises():
+        _ = ActionPredictor(actions, states.narrow(1, 0, 2), 4, 12, 8, d, rng)
+
+
 def check(d: Device) raises:
     patches_and_masks(d)
     masking(d)
     step_equivalence(d)
+    conditioning(d)
     print("JEPA patch order, masking, prediction gradients, AdamW and EMA PASS", d.name())
 
 

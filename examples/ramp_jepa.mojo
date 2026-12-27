@@ -4,6 +4,7 @@ from std.testing import assert_equal, assert_true
 from micromojo import Device, Linear, RNG, update_ema
 from micromojo.nn import l1_loss, mse_loss, smooth_l1_loss
 from jepa import BlockMask, MaskedPrediction, PatchEncoder, PatchGrid, patchify
+from jepa_actions import ActionPredictor
 from ramp_common import BATCH, F32, I32, Model, Objective, probe, run_probe
 
 
@@ -97,3 +98,19 @@ def run_jepa(device: Device) raises:
         "video / predict future tubelets from a visible prefix",
         MaskedPrediction(space_time, future, 24, 12, 8, device, rng), video, l1_loss[.float32],
     )
+
+    # Each frame gets its own encoder attention. Joint video features
+    # here would leak future observations into the causal predictor.
+    var encoder = PatchEncoder(PatchGrid(1, 2, 2), 48, 12, 2, device, rng).frozen()
+    var frames = encoder(patchify(clip.reshape([BATCH * 4, 8, 8, 3]), 4)).reshape([BATCH, 4, 4, 12])
+    assert_true(not frames.requires_grad())
+    var actions = rng.uniform([BATCH, 3, 7], -1, 1, device, requires_grad=False)
+    var states = rng.uniform([BATCH, 3, 7], -1, 1, device, requires_grad=False)
+    var next_frames = frames.narrow(1, 1, 3)
+    for rollout in [False, True]:
+        var init = RNG(709)
+        var predictor = ActionPredictor(actions, states, 4, 12, 8, device, init, rollout=rollout)
+        run_probe(
+            "V-JEPA 2-AC / three-step rollout" if rollout else "V-JEPA 2-AC / teacher-forced next frame",
+            predictor, frames.narrow(1, 0, 1 if rollout else 3), Objective(next_frames, l1_loss[.float32]),
+        )
