@@ -134,7 +134,51 @@ Timing rotates between one GPU (variant 0) and both (variant 1) for seven
 windows after warmup. Each step includes replay, any exchange, AdamW and
 the teacher update. Times are synchronized wall microseconds per global step.
 
-## H200 measurements
+## Image prediction on two H200 NVLs
+
+The [raw windows](results/h200-pair.csv.gz) cover seven splits on GPULab
+cluster 11 with the Flywheel and io_uring revisions above. The host was an
+EPYC 9275F. The GPUs had an NV6 link and driver 580.196.11. The process used
+logical CPUs 33 and 81. Use Mojo 1.3.0 and MAX 26.8.0 with the package at
+`af10242` to reproduce this run.
+
+Each cell is **median / p95 µs** over 21 windows of 24 updates, from three
+processes. The one-GPU column comes from the same processes as the peer
+column. The last column divides the single-GPU median by the peer median.
+The inputs, masks, initial weights and number of updates stay fixed.
+
+| Patches | Images per GPU | One GPU | Two, peer | Two, staged | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 64 | 4 + 4 | 328 / 328 | 356 / 358 | 381 / 381 | 0.92× |
+| 196 | 2 + 3 | 416 / 416 | 432 / 432 | 456 / 457 | 0.96× |
+| 196 | 4 + 4 | 476 / 478 | 445 / 446 | 471 / 472 | 1.07× |
+| 576 | 4 + 4 | 852 / 854 | 677 / 680 | 703 / 704 | 1.26× |
+| 1,024 | 4 + 4 | 1,204 / 1,206 | 891 / 895 | 913 / 915 | 1.35× |
+| 2,304 | 4 + 4 | 3,907 / 3,911 | 2,582 / 2,589 | 2,603 / 2,606 | 1.51× |
+| 1,024 | 8 + 8 | 1,950 / 1,954 | 1,250 / 1,254 | 1,270 / 1,276 | 1.56× |
+
+With eight images at 64 patches, splitting the batch cost 28 µs. At
+1,024 patches it saved 313 µs. Each exchange moved 1,491,456 useful bytes
+across the two directions and reserved 2,982,912 bytes on device. Staging
+added 1,491,456 pinned host bytes and 20–26 µs per step. Across the 42
+verification runs the largest absolute difference from a joint batch was
+`1.44e-6` rounded up. Both replica states stayed bitwise equal.
+
+```bash
+for method in peer staged
+do
+    for shape in '8 8' '14 8' '24 8' '32 8' '48 8' '32 16' '14 5'
+    do
+        set -- $shape
+        for trial in 1 2 3
+        do
+            taskset -c 33,81 build/jepa-pair "$method" "$1" "$2" 24
+        done
+    done
+done
+```
+
+## Earlier H200 SXM measurements
 
 The original measurements used Flywheel from mojopps at
 `dfb2d21b98f6e03573038ce3ac531d41ce790a30`.
