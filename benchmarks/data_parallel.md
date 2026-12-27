@@ -186,8 +186,10 @@ shapes or 20 [LeJEPA](lejepa.md#scaling-after-fusion) combinations below.
 It alternates the shape order, checks both verification updates and
 requires seven windows per variant per trial. Each row reports the
 actual transport, median and p95 in µs for one and two GPUs, the ratio
-of medians and the largest reported absolute difference. Byte counts
-cover both transfer directions together.
+of medians and the largest reported absolute difference. `gradient_bytes`
+and `loss_bytes` count traffic per step in both directions together.
+The last four columns give the gradient exchange count, gradient scratch
+on both GPUs and retained pinned storage for gradients and loss messages.
 
 ```sh
 pixi run --locked bench-jepa-pair -- auto 14 5 0

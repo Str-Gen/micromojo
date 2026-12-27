@@ -95,7 +95,8 @@ def report(rows, batch_sweep=False):
     labels = ["width", "patches", "batch"] if model == "jepa" else ["message", "batch", "directions"]
     out = csv.writer(sys.stdout, lineterminator="\n")
     out.writerow(["build", "transport", *labels, "reps", "single_us", "single_p95", "pair_us", "pair_p95",
-                  "speedup", "worst_check", "gradient_bytes", "loss_bytes"])
+                  "speedup", "worst_check", "gradient_bytes", "loss_bytes",
+                  "exchanges", "gradient_device_bytes", "gradient_pinned_bytes", "loss_pinned_bytes"])
     transfers = {}
     for key in sorted(expected):
         build, shape = key
@@ -122,7 +123,7 @@ def report(rows, batch_sweep=False):
             samples = sorted(t for (_, v, _), t in times[key].items() if v == variant)
             stats.extend([statistics.median(samples), samples[math.ceil(.95 * len(samples)) - 1]])
         out.writerow([build, actual, *shape, reps, *(round(x, 3) for x in stats), round(stats[0] / stats[2], 4),
-                      max(checks[key].values()), volume, loss])
+                      max(checks[key].values()), volume, loss, exchanges, scratch, staged, host])
 
 
 if __name__ == "__main__":
