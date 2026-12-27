@@ -33,6 +33,14 @@ def measure(d: Device, batch: Int, sketches: Int, reps: Int, output: String) rai
     var start = perf_counter_ns()
     var graph = d.capture(compute)
     var setup = perf_counter_ns() - start
+    if not reps:
+        # One byte view per allocation recorded by Device.alloc. Inputs,
+        # model state and the separate redraw are outside this recording.
+        var storage = 0
+        for buf in graph._buffers[]:
+            storage += len(buf)
+        print(batch, sketches, len(graph._buffers[]), storage, sep=",")
+        return
 
     def redraw() raises {mut rng, imm}:
         model.regularizer.resample(rng)
@@ -65,8 +73,8 @@ def main() raises:
     var reps = Int(args[1]) if len(args) > 1 else 8
     var output = String(args[2]) if len(args) > 2 else ""
     var batch = Int(args[3]) if len(args) > 3 else 32
-    if min(reps, batch) < 1 or len(args) > 4:
-        raise Error("usage: lejepa-steps [reps] [snapshot directory or empty string] [batch]")
+    if reps < 0 or batch < 1 or len(args) > 4 or (not reps and output):
+        raise Error("usage: lejepa-steps [reps, 0 for storage] [snapshot directory or empty string] [batch]")
     var d = Device.gpu(cache_bytes=128 << 20)
     for count in [64, 256, 1024]:
         measure(d, batch, count, reps, output)
