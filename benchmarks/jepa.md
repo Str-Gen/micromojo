@@ -469,6 +469,36 @@ one header. Recompute the comparisons with
 python3 -S benchmarks/run_jepa.py benchmarks/results/blackwell-jepa-short.csv.gz --score
 ```
 
+#### Checking the cutoff across neighboring image sizes
+
+[FP32 windows](results/blackwell-jepa-cutoff.csv.gz) · [Checks](results/blackwell-jepa-cutoff.checks.csv)
+
+A separate run isolated [the cutoff](blackwell.md#fewer-rows-per-multiprocessor)
+from the matrix changes. On GPU 0 the [comparison harness](compare_jepa.py)
+rotated the same three builds for all 15 combinations of encoder
+widths 128, 384 and 768 with grid sides 8, 10, 12, 14 and 16. The
+table gives selected-query replay medians in µs for the 14×14 grid
+with four images and 16 calls per window.
+
+| Width | Encoder | Predict | Train |
+|---:|---:|---:|---:|
+| 128 | 49.36 / 49.29 / 49.36 | 76.05 / 73.84 / 71.97 | 289.00 / 272.63 / 265.34 |
+| 384 | 133.26 / 133.26 / 133.27 | 188.65 / 155.02 / 154.98 | 774.72 / 647.84 / 647.43 |
+| 768 | 356.84 / 356.87 / 356.78 | 458.39 / 393.82 / 393.65 | 2,169.87 / 1,831.17 / 1,834.62 |
+
+In column order the three builds are `67d5eed` (original attention),
+`7de4aa6` (first cutoff) and `6e0508f` (lower cutoff). Across all 15
+shapes, the lower cutoff reached 1.078× the original training throughput
+and 1.059× the inference throughput. The corresponding ratios against the
+first cutoff were 1.009× and 1.005×. At width 128 the 64-patch
+encoder improved from 30.99 to 29.00 µs. No case lost more than 0.2%
+relative to the first cutoff.
+
+Each candidate passed 408,622,110 comparisons against the original
+with maximum absolute error below `1.67e-6`. All three builds matched
+their own eager snapshots bitwise. To repeat, pass the binaries in
+the order above with `--sides 8 10 12 14 16`.
+
 #### Sharing the predictor context
 
 | Target blocks | Prediction | Prediction p95 | Training | Training p95 | Windows and verification |
