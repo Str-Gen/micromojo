@@ -50,14 +50,21 @@ def main() raises:
     var mixed = group in ["bf16-partial", "bf16-aligned", "bf16-odd"]
     var patches = group in ["fp32-partial", "fp32-aligned", "fp32-odd"]
     var reduction = group in ["reduction", "reduction-edges"]
-    if len(args) > 3 or reps < 1 or (not mixed and not patches and not reduction and group not in ["partial", "aligned", "narrow"]):
-        raise Error("use positive reps and partial|aligned|narrow|reduction|reduction-edges or (fp32|bf16)-(partial|aligned|odd)")
+    var general = group in ["partial", "aligned", "narrow", "ragged"]
+    if len(args) > 3 or reps < 1 or not (mixed or patches or reduction or general):
+        raise Error("expected positive reps and a group from run_rectangles.py")
     var rows: List[Int] = [207, 253, 301, 345, 434, 492, 575, 721, 831, 1001, 1287, 1667, 1899, 2111, 2753]
     var axes: List[Tuple[Int, Int]] = [(256, 256), (320, 640), (640, 320)]
     if group == "aligned":
         rows = [256, 384, 512, 768, 896, 1024, 1152, 1536, 2048]
         axes = [(256, 512), (512, 256)]
-    if reduction:
+    if group == "ragged":
+        rows = [17, 31, 43, 69, 117, 127, 253, 511, 911, 1537]
+        axes = [
+            (33, 17), (97, 67), (207, 145), (254, 129), (257, 513),
+            (513, 255), (515, 257), (586, 767), (769, 515),
+        ]
+    elif reduction:
         rows = [
             63, 64, 65, 98, 128, 191, 196, 254, 294, 387, 392, 512,
             513, 588, 701, 769, 784, 1023, 1176, 1218, 1510, 1839, 2047, 2049,
@@ -104,5 +111,5 @@ def main() raises:
                     continue
                 measure[False, False](d, m, n, k, reps)
                 measure[False, True](d, m, n, k, reps)
-                if m % (4 if patches else 16) == 0:
+                if group == "ragged" or m % (4 if patches else 16) == 0:
                     measure[True, False](d, k, n, m, reps)

@@ -14,6 +14,7 @@ MIXED = {"bf16-partial": 240, "bf16-aligned": 240, "bf16-odd": 120}
 PATCHES = {name.replace("bf16", "fp32"): count for name, count in MIXED.items()}
 REDUCTIONS = {"reduction": 288}
 EDGES = {"reduction-edges": 288}
+RAGGED = {"ragged": 270}
 HEADER = ["trial", "build", "group", "m", "n", "k", "layout", "window", "us"]
 
 
@@ -53,7 +54,7 @@ def report(path):
     first, *rest = timings
     cases = timings[first].keys()
     counts = Counter(key[0] for key in cases)
-    if counts not in (CASES, MIXED, PATCHES, REDUCTIONS, EDGES):
+    if counts not in (CASES, MIXED, PATCHES, REDUCTIONS, EDGES, RAGGED):
         raise ValueError("missing or unexpected shapes")
     summary = {}
     for build, rows in timings.items():
@@ -84,6 +85,8 @@ if __name__ == "__main__":
                       help="measure FP32 weight gradients with varying reduction lengths")
     grid.add_argument("--reduction-edges", dest="groups", action="store_const", const=EDGES,
                       help="measure FP32 weight gradients with small, large and partial output grids")
+    grid.add_argument("--ragged", dest="groups", action="store_const", const=RAGGED,
+                      help="exercise partial FP32 vectors in all three product orientations")
     args = parser.parse_args()
     if args.binaries:
         if len(args.binaries) < 2 or len({p.name for p in args.binaries}) != len(args.binaries):
