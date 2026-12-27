@@ -95,19 +95,24 @@ def main() raises:
     var args = argv()
     var methods = ["dense", "online", "causal", "window"]
     if len(args) > 1 and args[1] == "boundary":
-        if len(args) > 2:
-            raise Error("usage: attention boundary")
-        # Freeze the 82-SM sweep so different builds see the same shapes.
+        var sms = Int(args[2]) if len(args) > 2 else 82
+        if len(args) > 3 or sms <= 0 or sms > Int.max // 16:
+            raise Error("usage: attention boundary [positive SM count]")
+        # Freeze the SM count so different builds see the same shapes.
         var device = Device.gpu(cache_bytes=256 << 20)
+        var found = False
         for width in [32, 64]:
             for heads in [4, 6, 8, 10, 12, 16, 24]:
                 for t in [32, 48, 56, 64, 72, 81, 92, 98, 109, 112, 121, 127]:
-                    var low = 82 * (8 if width == 32 else 4)
+                    var low = sms * (8 if width == 32 else 4)
                     if not low <= heads * t < low * 2:
                         continue
+                    found = True
                     for s in [t, 2 * t, 3 * t, 4 * t, 512, 1024]:
                         for train in [False, True]:
                             replay(device, t, width, 0, 0, train, 48, batch=1, heads=heads, keys=s)
+        if not found:
+            raise Error("no short grids for this SM count")
         return
     if len(args) > 1 and args[1] == "short":
         var reps = Int(args[2]) if len(args) > 2 else 32

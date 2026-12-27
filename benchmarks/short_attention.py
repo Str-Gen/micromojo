@@ -14,7 +14,19 @@ HEADER = "trial build batch queries keys heads width mode metric value".split()
 WINDOWS = tuple(map(str, range(1, 8)))
 
 
-def sweep(path, binaries, boundary):
+def boundary_shapes(sms):
+    shapes = set()
+    for width in (32, 64):
+        low = sms * (8 if width == 32 else 4)
+        for heads in (4, 6, 8, 10, 12, 16, 24):
+            for q in (32, 48, 56, 64, 72, 81, 92, 98, 109, 112, 121, 127):
+                if low <= heads * q < 2 * low:
+                    for k in (q, 2 * q, 3 * q, 4 * q, 512, 1024):
+                        shapes.add((1, q, k, heads, width))
+    return shapes
+
+
+def sweep(path, binaries, boundary, sms=None):
     with gzip.open(path, "xt") as file:
         writer = csv.writer(file, lineterminator="\n")
         writer.writerow(HEADER)
@@ -23,6 +35,8 @@ def sweep(path, binaries, boundary):
                 for batch in ((1,) if boundary else (1, 4)):
                     print("Timing", trial, exe.name, batch, flush=True)
                     args = ["boundary"] if boundary else ["short", "32", str(batch)]
+                    if boundary and sms is not None:
+                        args.append(str(sms))
                     out = subprocess.check_output([exe.resolve(), *args], text=True)
                     for row in csv.reader(out.splitlines()):
                         if int(row[0]) != batch:
@@ -53,7 +67,13 @@ def report(path, sms=None, boundary=False, control=None):
     others = [name for name in runs if name != control]
     shapes = {shape for shape, _ in runs[control]}
     expected = {(shape, mode) for shape in shapes for mode in ("infer", "vjp")}
-    count = 330 if boundary else 448
+    count = 448
+    if boundary:
+        sms = sms or 82
+        grid = boundary_shapes(sms)
+        if shapes != grid:
+            raise ValueError(f"expected {len(grid)} shapes for {sms} SMs")
+        count = len(grid)
     if len(shapes) != count or any(cases.keys() != expected for cases in runs.values()):
         raise ValueError(f"expected the same {count} shapes in both modes for every build")
 
@@ -78,7 +98,7 @@ def report(path, sms=None, boundary=False, control=None):
             groups.append(f"d{d}")
             if d == 32:
                 blocks = b * h * ((q + 15) // 16)
-                groups.append("one-wave" if blocks <= 82 else "extra-wave")
+                groups.append("one-wave" if blocks <= sms else "extra-wave")
         elif sms:
             # Two 32-channel query rows count as one 64-channel row.
             work = b * q * h * d if 24 <= q <= k and k >= 32 else 0
@@ -101,16 +121,17 @@ def report(path, sms=None, boundary=False, control=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
-    grid = parser.add_mutually_exclusive_group()
-    grid.add_argument("--sms", type=int, help="group by equivalent 64-channel query rows per SM")
-    grid.add_argument("--boundary", action="store_true", help="use 330 short grids near the 82-SM cutoff")
+    parser.add_argument("--sms", type=int, help="group by equivalent 64-channel query rows per SM")
+    parser.add_argument("--boundary", action="store_true", help="sweep grids close to the cutoff (default 82 SMs)")
     parser.add_argument("--control", help="compare against this build (default is the first in the archive)")
     parser.add_argument("--binaries", type=Path, nargs="+", help="measure these builds before reporting")
     args = parser.parse_args()
     if args.sms is not None and args.sms < 1:
         parser.error("use a positive SM count")
+    if args.boundary and not boundary_shapes(args.sms or 82):
+        parser.error("no short grids for this SM count")
     if args.binaries:
         if len(args.binaries) < 2 or len(set(p.name for p in args.binaries)) != len(args.binaries):
             parser.error("use at least two binaries with distinct names")
-        sweep(args.archive, args.binaries, args.boundary)
+        sweep(args.archive, args.binaries, args.boundary, args.sms)
     report(args.archive, args.sms, args.boundary, args.control)
