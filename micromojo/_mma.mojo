@@ -49,7 +49,7 @@ def _pack[dt: DType, whole: Bool](
             var v = src.unsafe_offset(off).unsafe_load[width=4, alignment=16]()
             dst.unsafe_offset(off).unsafe_store[alignment=8](v.cast[dt]())
             return
-    comptime if whole or (dt == _BF and default_accelerator()._is_sm_120x()):
+    comptime if whole or (dt == _BF and (default_accelerator()._is_sm_120x() or _large_ampere())):
         # A partial tile can still use eight vector loads per row. A
         # multiple of four along the contiguous axis keeps each row
         # and batch aligned even if the other dimension is odd.
@@ -297,7 +297,7 @@ def _product(
         if m % side == n % side == 0:
             issue[side, True]()
         else:
-            comptime if default_accelerator()._is_sm_120x():
+            comptime if default_accelerator()._is_sm_120x() or _large_ampere():
                 # Patch counts can leave a partial row panel even when
                 # every output feature pair is present and aligned.
                 if n % side == 0:
