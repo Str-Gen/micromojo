@@ -362,6 +362,11 @@ fixed causal window.
 An additive `mask=`, wider heads or a different value width use the dense
 single-head, noncausal composition. Unsupported combinations raise.
 
+On CPUs with native 16-wide FP32 vectors, full attention with 32- or
+64-wide heads reuses a 16-key slice across four queries. The reverse
+pass applies the same grouping to key and value gradients. This path
+requires both sequence lengths to be multiples of 16 and at least 128.
+
 [Latent attention](examples/ramp_latent.mojo) keeps one low-rank vector and
 one rotary key per token for all heads. The example moves the key projection
 onto the query and applies the value projection after attention, following

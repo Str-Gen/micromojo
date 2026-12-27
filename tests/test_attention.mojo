@@ -129,6 +129,8 @@ def check(device: Device) raises:
     # Packed queries, shared heads and partial last tiles.
     compare(device, 576 if device.is_gpu else 1024, 1024, 64, False, heads=2)
     compare(device, 512, 576, 64, False, heads=2)
+    compare(device, 144, 272, 32, False, heads=4, kv=2)
+    compare(device, 176, 144, 64, False, heads=4, kv=2)
     compare(device, 513, 512, 64, False)
     if device.is_gpu:
         equal_keys(device)

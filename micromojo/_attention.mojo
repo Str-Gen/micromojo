@@ -1,6 +1,7 @@
 """Exact online attention with linear saved state and a recomputing VJP."""
 
 from std.math import exp, sqrt
+from std.sys import simd_width_of
 from std.utils import StaticTuple
 from max.gpu import WARP_SIZE
 from max.gpu.primitives import block, warp
@@ -9,6 +10,7 @@ from .tensor import CUSTOM, Tensor
 from ._tiled_attention import _causal_range, try_tiled
 
 comptime F = Tensor[.float32]
+comptime _WIDE_CPU = simd_width_of[DType.float32]() >= 16
 
 
 @inline(.always)
@@ -33,7 +35,7 @@ def _dots[width: Int, team: Int, w: Int, depth: Int](
 ) -> SIMD[.float32, depth]:
     # Both sweeps use the forward reduction order. Subtract the raw
     # maximum before scaling so large, equal scores cancel exactly.
-    comptime step = 8 if width else w
+    comptime step = (16 if team == 1 and _WIDE_CPU else 8) if width else w
     var sums = StaticTuple[SIMD[.float32, step], depth](fill=0)
     comptime for j in range(0, w, step):
         var part = x.slice[step, offset=j]()
@@ -49,7 +51,7 @@ def _dots[width: Int, team: Int, w: Int, depth: Int](
     return result
 
 
-def online[width: Int, pack: Int = 1](
+def online[width: Int, pack: Int = 1, reverse_pack: Int = min(2, pack)](
     q: F, k: F, v: F, causal: Bool, window: Int, heads: Int, causal_block_size: Int,
 ) raises -> F:
     """Pack adjacent rows only for full, unmasked tiles. Each then reuses the loaded key and value."""
@@ -71,7 +73,7 @@ def online[width: Int, pack: Int = 1](
         comptime groups = lanes // team
         comptime w = capacity // team
         var group, rank = divmod(lane, team)
-        comptime tile = 8 if pack > 1 else (16 if lanes == 1 and width else 4)
+        comptime tile = 16 if lanes == 1 and width and (pack == 1 or _WIDE_CPU) else (8 if pack > 1 else 4)
         var col = rank * w
         var pos, base, first = _pair[pack, lanes](row, rows // pack, t, heads, s, kv_heads, causal and not window)
         var lo, hi = 0, s
@@ -130,7 +132,7 @@ def online[width: Int, pack: Int = 1](
         return y^
     return q._result(
         y^, CUSTOM, [q.copy(), k.copy(), v.copy(), stats^],
-        [Int(causal), window, heads, causal_block_size], vjp=_backward[width, min(2, pack)],
+        [Int(causal), window, heads, causal_block_size], vjp=_backward[width, reverse_pack],
     )
 
 
@@ -167,7 +169,7 @@ def _backward[width: Int, pack: Int](y: F, dy: F, inputs: List[F]) raises -> Lis
         var count = (k.numel() if by_key else q.numel()) // (d * pack)
 
         def visit[lanes: Int](row: Int, lane: Int) {var}:
-            comptime depth = 4 if width and lanes == 1 else (2 if width and pack == 1 else 1)
+            comptime depth = (16 if pack == 4 else 4) if width and lanes == 1 else (2 if width and pack == 1 else 1)
             comptime team = min(lanes, capacity // 8)
             comptime groups = lanes // team
             comptime w = capacity // team
