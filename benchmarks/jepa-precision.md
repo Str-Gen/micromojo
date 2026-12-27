@@ -82,6 +82,32 @@ FP32 control the ratios were 1.70× and 1.54× overall. The largest
 width reached 2.50× for inference and 2.09× for training. The FP32
 control predates the later Ampere matrix scheduling changes.
 
+### Packing partial panels
+
+[Raw windows](results/a100-jepa-packing.csv.gz) · [Snapshot checks](results/a100-jepa-packing.checks.csv)
+
+The [vector copies and stores](a100.md) in `6503c13` recovered the
+losses at width 768 and 196 patches. With four images, the following
+**median µs before / after** include all casts and packing. The control
+uses `9fe4d68` for both precisions. Both mixed binaries use the same
+attention schedule.
+
+| Width at 196 patches | Encoder | Predict | Train |
+|---:|---:|---:|---:|
+| 128 | 73.14 / 67.03 | 137.97 / 123.09 | 518.12 / 482.69 |
+| 384 | 134.94 / 124.54 | 226.41 / 213.85 | 863.57 / 824.12 |
+| 768 | 240.63 / 225.38 | 363.28 / 342.82 | 1,473.12 / 1,419.54 |
+
+Across widths and 64, 196 and 576 patches, 16 of 18 inference medians
+and eight of nine training medians fell. Geometric mean ratios were
+1.030× and 1.021× respectively. The other medians changed by less
+than 0.1%. All 251,982,866 values agreed bit for bit between mixed
+builds, including optimizer and teacher states. Against FP32 the new
+mixed path reached 1.688× for inference and 1.536× for training.
+14,050,939 values exceeded the FP32 error bound, with maximum
+absolute difference below 0.009971. The largest change in a scalar
+training loss was below 0.000161.
+
 ## Reproduce
 
 Use the [locked GPU setup](reproduce.md#gpulab-storage) and CPU affinity
