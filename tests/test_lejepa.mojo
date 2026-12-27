@@ -12,6 +12,20 @@ from ramp_common import F32
 
 def check_moments(d: Device) raises:
     """Vary the seed of each real and imaginary component independently."""
+    # Resolve the phase error before averaging, including both endpoints
+    # of the low-angle interval and the sign change at zero.
+    var angles = [Float32(i - 256) / 256 for i in range(513)]
+    var samples = F32(angles, [1, 1, len(angles)], d, requires_grad=True)
+    var unit = fourier_mean(samples, F32([1], [1], d))
+    var phases = unit.values()
+    unit.sum().backward()
+    var slopes = samples.grad().values()
+    for i in range(len(angles)):
+        var ca, sa = cos(Float64(angles[i])), sin(Float64(angles[i]))
+        assert_true(abs(Float64(phases[i]) - ca) < 2e-7)
+        assert_true(abs(Float64(phases[i + len(angles)]) - sa) < 2e-7)
+        assert_true(abs(Float64(slopes[i]) - (ca - sa)) < 3e-7)
+
     var rng = RNG(157)
     var freq = F32([-2.125, -0.5, 0, 0.125, 3], [5], d)
     var t = freq.values()

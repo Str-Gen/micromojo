@@ -1,12 +1,30 @@
 """Empirical characteristic functions and their input derivatives at fixed frequencies."""
 
 from std.math import cos, sin
+from std.sys.info import is_nvidia_gpu
 from layout import Coord
 from max.gpu.host import DeviceAttribute, DeviceContext
 from max.gpu.primitives import warp
 from micromojo import Tensor, gpu_target_available
 
 comptime F = Tensor[.float32]
+
+
+@inline(.always)
+def _phase(x: Float32) -> Tuple[Float32, Float32]:
+    # Small systematic errors in the native GPU trig instructions
+    # survive averaging. On [-1, 1] the first omitted cosine and sine
+    # terms are bounded by 1/12! and 1/13!. Share x² and use the same
+    # phases for the moments and the VJP.
+    comptime if is_nvidia_gpu():
+        if abs(x) <= 1:
+            var z = x * x
+            var c = Float32(1 / 40320) - z * Float32(1 / 3628800)
+            var s = Float32(1 / 362880) - z * Float32(1 / 39916800)
+            c = Float32(1 / 24) + z * (Float32(-1 / 720) + z * c)
+            s = Float32(1 / 120) + z * (Float32(-1 / 5040) + z * s)
+            return (1 + z * (-0.5 + z * c), x + x * z * (Float32(-1 / 6) + z * s))
+    return (cos(x), sin(x))
 
 
 def _backward(y: F, dy: F, inputs: List[F]) raises -> List[Optional[F]]:
@@ -31,7 +49,8 @@ def _backward(y: F, dy: F, inputs: List[F]) raises -> List[Optional[F]]:
                 var angle = value * freq
                 var a = seed[unsafe_offset=start + k]
                 var b = seed[unsafe_offset=start + k + half]
-                acc += freq * (b * cos(angle) - a * sin(angle))
+                var ca, sa = _phase(angle)
+                acc += freq * (b * ca - a * sa)
             g[unsafe_offset=i] = acc * scale
 
     data.device().launch(data.numel(), apply, cost=count * 8)
@@ -79,8 +98,9 @@ def fourier_mean(data: F, frequencies: F) raises -> F:
             var freq = t[unsafe_offset=k]
             for i in range(start, min(start + span, n)):
                 var angle = x[unsafe_offset=(batch * n + i) * width + channel] * freq
-                a += cos(angle)
-                b += sin(angle)
+                var ca, sa = _phase(angle)
+                a += ca
+                b += sa
         # All lanes participate. Sum adjacent sample ranges first, so
         # the two halves of an aligned batch only meet in the last add.
         comptime if lanes > 1:
