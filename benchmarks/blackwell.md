@@ -323,6 +323,41 @@ the mean squares of the output and all three gradients separately
 from the timing windows. The unit test also compares individual values
 and gradients to a dense implementation.
 
+### Fewer rows per multiprocessor
+
+[Three-build windows and checksums](results/blackwell-attention-cutoff.csv.gz) · [Runner](short_attention.py)
+
+At `6e0508f` the minimum for these short unmasked cases fell to four
+query rows per SM at width 64 and eight at width 32. The 82-SM device
+can now tile a batch of four 64-patch images with two wide heads
+(512 query rows). The long-sequence, causal and shared-head rules
+are unchanged. We retimed the same control and first schedule alongside
+the new one. The table compares the control with the new schedule.
+
+| Shapes | Forward median | Forward p95 | Wins | With reverse median | With reverse p95 | Wins |
+|---|---:|---:|---:|---:|---:|---:|
+| All | 1.878× | 1.877× | 383/448 | 1.846× | 1.843× | 370/448 |
+| Initial tiled set | 3.049× | 3.047× | 228/228 | 2.863× | 2.854× | 228/228 |
+| Additional tiles | 1.393× | 1.402× | 82/83 | 1.525× | 1.527× | 83/83 |
+| Unchanged | 1.005× | 1.001× | 73/137 | 0.999× | 0.998× | 59/137 |
+
+The one slower tiled forward had 121 queries, 363 keys and six
+32-channel heads at batch one. It went from 11.02 to 12.44 µs.
+Three reverse cases on the unchanged path fell below 95% of baseline.
+All 2,240 output and gradient mean squares agreed within the FP32
+bound across builds and trials.
+
+Build the two binaries above and `shortlow` at `6e0508f`. The runner
+checks the three trials of each binary and reports both median and
+p95 ratios. For the grouped rows, two 32-channel query rows count
+as one 64-channel row.
+
+```bash
+CUDA_VISIBLE_DEVICES=1 taskset -c 17,37 python3 -S benchmarks/short_attention.py \
+    build/short.csv.gz --sms 82 --binaries build/shortbase build/shortsafe build/shortlow
+python3 -S benchmarks/short_attention.py benchmarks/results/blackwell-attention-cutoff.csv.gz --sms 82
+```
+
 ## Device checks
 
 The aggregate suite at `9655763` passed on the host CPU and GPU.
