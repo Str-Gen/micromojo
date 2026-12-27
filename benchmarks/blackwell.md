@@ -1,0 +1,107 @@
+# RTX PRO 4500 Blackwell matrix products
+
+[Original windows](results/blackwell-products-before.csv.gz) · [Updated windows](results/blackwell-products.csv.gz) ·
+[Instruction counts](results/blackwell-mma.csv) · [Harness](products.mojo) · [cuBLAS](blas_reference.mojo)
+
+GPULab cluster 104, Xeon w5-3535X, GPU 1, logical CPUs 17 and 37,
+driver 615.71.09, PyTorch 2.8.0+cu128 runtime image, Mojo 1.3.0 and
+MAX 26.8.0. The GPU exposed 82 multiprocessors. A second GPU on the
+same host ran independent comparisons with its own CPU affinity.
+
+## Comparing the same arithmetic
+
+Each entry gives **µs for NN / NT / TN**. The first three columns use
+medians. The last gives nearest-rank p95 for the updated kernels.
+Each trial rotates the modes across seven synchronized windows of
+eight products. Three trials alternate the binaries. The harness checks
+every output against cuBLAS on dyadic inputs before timing.
+
+Both BF16 measurements start with FP32 data, round each operand once
+and accumulate into FP32. The reference uses a conversion kernel and
+`cublasGemmEx` with its default algorithm. Reference times come from
+the updated binary. The archives also include prepacked multiplication,
+conversion and packing in isolation.
+
+| Type and side | Before, `3648193` | Updated, `968dab6` | cuBLAS | Updated p95 |
+|---|---:|---:|---:|---:|
+| FP32 1,024 | 76.07 / 79.00 / 73.59 | 76.06 / 79.04 / 73.63 | 80.90 / 93.19 / 71.96 | 76.57 / 79.59 / 74.00 |
+| FP32 2,048 | 502.48 / 522.34 / 459.82 | 484.90 / 513.12 / 458.98 | 491.15 / 580.00 / 475.94 | 489.60 / 516.14 / 460.80 |
+| FP32 4,096 | 4130.41 / 4553.99 / 4344.72 | 4083.81 / 4272.30 / 3979.21 | 4095.00 / 4833.84 / 4025.02 | 4114.21 / 4289.48 / 4000.74 |
+| BF16 1,024 | 23.65 / 23.37 / 24.13 | 19.62 / 19.39 / 20.05 | 21.90 / 22.13 / 22.06 | 19.79 / 19.48 / 20.39 |
+| BF16 2,048 | 143.31 / 149.08 / 137.66 | 129.82 / 129.63 / 130.06 | 138.90 / 141.75 / 138.80 | 131.35 / 130.82 / 131.22 |
+| BF16 4,096 | 1137.35 / 1138.08 / 1148.37 | 1044.96 / 1028.92 / 1056.40 | 1074.64 / 1085.08 / 1069.95 | 1050.75 / 1032.74 / 1062.89 |
+
+All 12 medians at 2,048 and 4,096 met the 95% cuBLAS throughput
+target. The smallest margin over cuBLAS was 0.27% at 4,096 FP32 NN,
+within the spread of the windows. The 1,024 FP32 path stayed unchanged.
+Its TN median trailed cuBLAS by 2.3%. These results cover one GPU and
+one cuBLAS algorithm. We did not measure a hardware peak.
+
+### Where the gains came from
+
+[BF16](../micromojo/_mma.mojo) uses a three-stage ring for 128×128
+outputs. Two 48 KiB blocks fit the shared memory budget on one SM.
+The dispatcher requires a padded reduction of at least 512, both
+output dimensions divisible by 128 and enough blocks to cover at
+least half the real SM count. It avoids adding padding for a 96-row
+panel when a 128-row kernel can consume the operands directly.
+At 2,048 NT, packing fell from 25.93 to 14.75 µs even though the
+prepacked multiply rose from 109.15 to 112.86 µs. At 4,096 NN
+the prepacked multiply fell from 919.30 to 824.16 µs. The component
+times use separate windows and need not sum to the combined median.
+
+All seven packed kernels in the binary contained HMMA and LDGSTS.
+These are static counts. The [BF16 replay test](../tests/test_bf16.mojo)
+changes the operands and residuals under capture and checks both
+gradients. It also checks two distinct batches with a 1,031-wide
+reduction padded in the packed inputs.
+
+[FP32](../micromojo/_gemm.mojo) reorients aligned, reused panels from
+2,048 rows and columns up, subject to the configured scratch budget.
+It keeps the regular register tile when the left input is transposed.
+Packing a 4,096-square product requires 64 MiB for NN and 128 MiB
+for NT. The benchmark gives each process a 256 MiB cache. With too
+small a budget the dispatcher uses the direct layout. Captures keep
+their own buffers, so this budget does not cap total GPU memory.
+
+## Effect on image prediction
+
+[Full-step windows](results/blackwell-jepa-panels.csv.gz) · [Checks](results/blackwell-jepa-panels.checks.csv)
+
+At batch four, width 768 and 576 patches the updated mixed encoder went
+from **590.22 to 564.14 µs**, prediction from **487.90 to 463.98 µs**
+and the complete training step from **2,350.47 to 2,273.32 µs**.
+The training p95 moved from 2,372.03 to 2,286.77 µs. Across all nine
+[width and length combinations](jepa-precision.md#rtx-pro-4500-blackwell)
+the geometric mean gains were just 1.006× for inference and 1.005×
+for training. Most small projections follow the same path as before.
+
+All 251,982,866 values in the two-update and inference snapshots
+matched the earlier BF16 build bit for bit. Both precisions also
+matched their own eager runs exactly on replay. The 14,049,402
+cross-precision differences outside the FP32 band remain.
+
+## Reproduce
+
+Use the [locked GPU environment](reproduce.md#gpulab-storage), the
+harness at `968dab6`, and the image's cuBLAS and disassembly tools.
+
+```bash
+export CUDA_VISIBLE_DEVICES=1
+for rev in 3648193 968dab6; do
+    mkdir -p build/"$rev"
+    git archive "$rev" micromojo | tar -xf - -C build/"$rev"
+    pixi run --locked mojo build -O3 -I build/"$rev" benchmarks/products.mojo -o build/products-"$rev"
+    pixi run --locked mojo build -O3 -I build/"$rev" -I examples -D BF16=1 \
+        benchmarks/jepa_steps.mojo -o build/mixed-"$rev"
+done
+for rev in 3648193 968dab6 968dab6 3648193 3648193 968dab6; do
+    taskset -c 17,37 build/products-"$rev" 8 >> build/products-"$rev".csv
+done
+python benchmarks/instructions.py build/products-968dab6 --match _mma
+pixi run --locked mojo build -O3 -I build/3648193 -I examples benchmarks/jepa_steps.mojo -o build/jepa-steps
+taskset -c 17,37 python benchmarks/jepa_precision.py build/panels.csv.gz \
+    --before-bf16 build/mixed-3648193 --bf16 build/mixed-968dab6 --scratch /dev/shm
+```
+
+The raw product archives prepend the trial number to each emitted row.
