@@ -20,15 +20,17 @@ case ${1:-} in
         mojo build -O3 "${includes[@]}" tests/test_gradient_pair.mojo -o build/test-gradient-pair
         build/test-gradient-pair "$@"
         ;;
-    jepa)
+    jepa|lejepa)
+        name=$1
         shift
-        mojo build -O3 "${includes[@]}" tests/test_jepa_pair.mojo -o build/test-jepa-pair
-        build/test-jepa-pair "$@"
+        mojo build -O3 "${includes[@]}" "tests/test_${name}_pair.mojo" -o "build/test-$name-pair"
+        "build/test-$name-pair" "$@"
         ;;
-    bench-jepa)
+    bench-jepa|bench-lejepa)
+        name=${1#bench-}
         shift
-        mojo build -O3 "${includes[@]}" benchmarks/jepa_pair.mojo -o build/jepa-pair
-        build/jepa-pair "$@"
+        mojo build -O3 "${includes[@]}" "benchmarks/${name}_pair.mojo" -o "build/$name-pair"
+        "build/$name-pair" "$@"
         ;;
     stream)
         shift
@@ -49,7 +51,7 @@ case ${1:-} in
         mojo build -O3 "${includes[@]}" benchmarks/data_parallel.mojo -o build/data-parallel
         ;;
     *)
-        echo "Expected test, jepa, bench-jepa, stream, package or build" >&2
+        echo "Expected test, jepa, lejepa, bench-jepa, bench-lejepa, stream, package or build" >&2
         exit 1
         ;;
 esac

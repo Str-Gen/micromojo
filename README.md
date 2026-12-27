@@ -729,6 +729,9 @@ changes the projection values at the same address.
 gradients against scalar FP64 quadrature on the full interval. The
 [LeJEPA benchmark](benchmarks/lejepa.md) times fresh directions and
 complete AdamW updates separately for 64, 256 and 1,024 directions.
+The [two-GPU example](benchmarks/lejepa.md#two-gpu-training) exchanges
+either features or characteristic function means before computing
+the global penalty. It needs Flywheel only for the two-device run.
 
 The [dense video example](examples/dense_jepa.mojo) follows the
 [V-JEPA 2.1 dense loss](https://arxiv.org/html/2603.14482v1#S2.SS3).

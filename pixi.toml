@@ -19,6 +19,8 @@ test-package = { cmd = "bash scripts/check_package.sh", depends-on = ["package"]
 test-gradient-pair = "bash scripts/replicas.sh test"
 test-jepa-pair = "bash scripts/replicas.sh jepa"
 bench-jepa-pair = "bash scripts/replicas.sh bench-jepa"
+test-lejepa-pair = "bash scripts/replicas.sh lejepa"
+bench-lejepa-pair = "bash scripts/replicas.sh bench-lejepa"
 bench-jepa-stream = "bash scripts/replicas.sh stream"
 test-gradient-package = { cmd = "bash scripts/replicas.sh package", depends-on = ["package"] }
 build-data-parallel = "bash scripts/replicas.sh build"

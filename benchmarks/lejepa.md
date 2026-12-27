@@ -119,3 +119,57 @@ export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2
 for order in 0 1 0; do taskset -c 44,45 build/sampling cpu "$order"; done
 for order in 0 1 0; do taskset -c 43,91 build/sampling gpu "$order"; done
 ```
+
+## Two-GPU training
+
+[SketchShard](../examples/sketch_pair.mojo) · [Unequal-shard check](../tests/test_lejepa_pair.mojo) · [Full update](lejepa_pair.mojo)
+
+The consistency term averages over samples independently. SIGReg
+squares a **batch mean**. Averaging already squared local errors loses
+the cross terms between shards. Both GPUs therefore use the same
+random directions and exchange one message before backward. Choose
+either of two exact decompositions.
+
+* `features` sends the projected samples and concatenates them in rank
+  order. Both GPUs evaluate the sketch on all samples. For V views,
+  global batch N and feature width D the two directions together
+  transfer `4 V N D` bytes in FP32.
+* `moments` sends the real and imaginary local means at each knot.
+  Combine them in rank order with weights `n_i / N` before subtracting
+  the Gaussian or squaring. For S directions and K knots the two
+  directions together transfer `16 V S K` bytes. Each GPU evaluates
+  the trigonometric functions only on its own samples.
+
+Let `C_i` be local consistency and `P` the global penalty, including its
+factor N. The objective is `0.95 * sum_i (n_i / N) C_i + 0.05 * P`.
+Received values are detached, so the derivative of P on each device
+already represents that shard's contribution. Seed backward on
+`[C_i, P]` with `[0.95, 0.05 * N / n_i]`. This cancels the weight that
+`GradientPair.average` will apply to the second derivative contribution.
+For reporting, weight the local consistency terms and count P once.
+The backward seeds are not the reporting weights.
+
+The [eager test](../tests/test_lejepa_pair.mojo) deliberately puts two
+different distributions on shards of two and three samples. It checks
+that the naive local penalties disagree and compares both corrected
+values and every input gradient to a full batch on two successive draws.
+The recorded version splits each graph at the exchange. Replay both
+local projections, exchange, replay both backwards, average gradients
+by shard size and step two independent optimizers. The first two steps
+compare the two loss terms, directions, gradients, weights and both
+Adam moments to a full batch. Both replicas must agree exactly on
+parameter state and gradients.
+
+Use the [optional import roots](data_parallel.md) and two CUDA devices.
+The benchmark arguments select the transport, message, global batch,
+number of directions and steps per window. Zero steps verifies only.
+The first GPU receives the shorter shard for odd batches.
+
+```sh
+export FLYWHEEL_SRC=$PWD/../../flywheel/src
+export IO_URING_SRC=$PWD/../../io_uring
+pixi run --locked test-lejepa-pair auto
+pixi run --locked bench-lejepa-pair -- auto moments 5 11 0
+build/lejepa-pair auto features 32 256 8
+build/lejepa-pair auto moments 32 256 8
+```

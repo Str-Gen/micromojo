@@ -114,6 +114,9 @@ encoder weights. Each is also compared to a single full-query batch
 (`atol=2e-5`, `rtol=2e-4`). Automatic, peer and staged transport passed
 on two H200 NVLs on GPULab cluster 11. Automatic selected peer transfer.
 Each reduction exchanged 93,312 bytes across both directions.
+For a loss that depends on the entire batch, see the
+[LeJEPA example](lejepa.md#two-gpu-training). It combines statistics
+before differentiating and uses the same gradient exchange afterwards.
 
 For a larger [JEPA comparison](jepa_pair.mojo), use the same import roots
 and run the following commands on a pair of CUDA GPUs.
