@@ -77,6 +77,28 @@ def _store4[vec: Bool](c: _Write, index: Int, col: Int, remaining: Int, var valu
         _store[4](dst, 0, remaining, 0, value)
 
 
+def _row_kernel[team: Int](
+    a: _Read, b: _Read, c: _Write, m: Int64, n: Int64, k: Int64, alpha: Float32, beta: Float32, prior: _Write,
+):
+    """Use adjacent columns of B when a warp per dot would stride through rows."""
+    comptime groups = 512 // team
+    var rows, cols, depth = Int(m), Int(n), Int(k)
+    var group, lane = divmod(thread_idx.x, team)
+    var row = block_idx.z * rows + block_idx.y
+    var col = block_idx.x * team + lane
+    var acc = Float32(0)
+    if col < cols:
+        for t in range(group, depth, groups):
+            acc += a[unsafe_offset=row * depth + t] * b[unsafe_offset=(block_idx.z * depth + t) * cols + col]
+    var total = _merge[groups, team, 1](acc)
+    if not group and col < cols:
+        var index = row * cols + col
+        var add = beta * c[unsafe_offset=index] if beta != 0 else Float32(0)
+        if prior != c:
+            add = prior[unsafe_offset=col]
+        c[unsafe_offset=index] = alpha * total + add
+
+
 def _outer_kernel(
     a: _Read, b: _Read, c: _Write, m: Int64, n: Int64, k: Int64, alpha: Float32, beta: Float32, prior: _Write,
 ):
@@ -330,6 +352,27 @@ def gpu_gemm[ta: Bool, tb: Bool](
 ) raises -> Bool:
     """Return whether the kernel included the requested column bias."""
     var ctx = device.gpu_context()
+    # An optional column bias replaces the beta * C term.
+    var prior = ptr(bias.value()) if bias else ptr(c)
+    var sms = max(ctx.device().get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT), 1)
+    comptime if not tb and default_accelerator()._is_sm_8x_or_newer():
+        # A transposed single row also stores its K entries consecutively.
+        # Leave long aligned vectors on MAX's full-warp schedule.
+        var aligned_vector = m == 1 and n >= 128 and k > 512 and n % 32 == k % 32 == 0
+        var outputs = m * n * batches
+        if ((not ta or m == 1) and m <= 16 and n >= 4 and 128 <= k <= 2048
+            and outputs <= min(8 * sms, 4096) and not aligned_vector):
+            def small[team: Int]() raises {imm}:
+                device.gpu_context().enqueue_function[_row_kernel[team]](
+                    a, b, c, Int64(m), Int64(n), Int64(k), alpha, beta, prior,
+                    grid_dim=(ceildiv(n, team), m, batches), block_dim=512,
+                )
+
+            if outputs <= 2 * sms or k >= 512:
+                small[4]()
+            else:
+                small[8]()
+            return Bool(bias)
     comptime if not tb:
         # MAX gives adjacent lanes adjacent outputs, with no tail masks.
         comptime lanes = DeviceContext[].default_device_info.warp_size
@@ -360,9 +403,6 @@ def gpu_gemm[ta: Bool, tb: Bool](
             else:
                 _max_one[tb, "gpu"](ptr(a), ptr(b), ptr(c), m, n, k, ctx)
             return False
-    # An optional column bias replaces the beta * C term.
-    var prior = ptr(bias.value()) if bias else ptr(c)
-    var sms = max(ctx.device().get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT), 1)
     comptime if ta and not tb and default_accelerator()._is_sm_8x_or_newer():
         # A warp per dot product would stride through both inputs. Use up to
         # two 8×8 blocks per SM, keeping short, wide products on the pipeline.
