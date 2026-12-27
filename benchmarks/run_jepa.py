@@ -140,6 +140,7 @@ def samples(data, batch, side, variant, *, bf16=False, blocks=2):
 
 
 def sweep(args):
+    shapes = [(argparse.Namespace(**vars(args), width=w), side) for w in args.widths for side in args.sides]
     precision = ["precision"] if args.bf16 else []
     if args.bf16:
         # Snapshot files store FP32 accumulators in both modes. Check
@@ -152,9 +153,9 @@ def sweep(args):
         checks = csv.writer(file, lineterminator="\n")
         checks.writerow(["batch", "tokens", "width", "blocks", "engine", "variant", "reference", "query_rows",
                          "bitwise", "values", "outside", "max_abs", *(["precision", "file"] if args.bf16 else [])])
-        for side in args.sides:
-            print("Checking", side**2, "tokens", flush=True)
-            verify(args, side, checks)
+        for config, side in shapes:
+            print("Checking", config.width, "channels,", side**2, "tokens", flush=True)
+            verify(config, side, checks)
             file.flush()
     if not args.trials:
         return
@@ -162,18 +163,18 @@ def sweep(args):
     out = csv.writer(buf, lineterminator="\n")
     out.writerow([*FIELDS, "blocks", "trial", "reps", *METRICS, *precision])
     for trial in range(1, args.trials + 1):
-        for side in args.sides if trial % 2 else reversed(args.sides):
-            jobs = list(runs(args, side))
+        for config, side in shapes if trial % 2 else reversed(shapes):
+            jobs = list(runs(config, side))
             if trial % 2 == 0:
                 jobs.reverse()
             elif trial > 1:
                 mid = len(jobs) // 2
                 jobs = jobs[mid:] + jobs[:mid]
             for engine, variant, cmd in jobs:
-                print("Timing", trial, side**2, engine, variant, flush=True)
+                print("Timing", trial, config.width, side**2, engine, variant, flush=True)
                 data = subprocess.check_output(cmd, text=True)
                 for mode, how, values in samples(data, args.batch, side, variant, bf16=args.bf16, blocks=args.blocks):
-                    row = [args.batch, side**2, args.width, mode, how, engine, args.blocks, trial, args.reps, *values]
+                    row = [args.batch, side**2, config.width, mode, how, engine, args.blocks, trial, args.reps, *values]
                     out.writerow(row + (["bf16"] if args.bf16 else []))
     with args.out.open("xb") as file:
         file.write(gzip.compress(buf.getvalue().encode(), mtime=0))
@@ -301,7 +302,8 @@ if __name__ == "__main__":
     parser.add_argument("--scratch", type=Path, help="temporary directory for binary snapshots")
     parser.add_argument("--sides", type=int, nargs="+", default=[8, 14, 24, 32])
     parser.add_argument("--batch", type=int, default=4)
-    parser.add_argument("--width", type=int, default=128, help="encoder channels, with 64 channels per head")
+    parser.add_argument("--width", dest="widths", type=int, action="append",
+                        help="encoder channels (default 128), repeat to sweep multiple widths")
     parser.add_argument("--blocks", type=int, default=2, help="split the hidden half into equal target blocks")
     parser.add_argument("--reps", type=int, default=32)
     parser.add_argument("--trials", type=int, default=3, help="zero only checks snapshots")
@@ -313,8 +315,9 @@ if __name__ == "__main__":
         parser.error("--bf16 requires a CUDA device")
     if not options.binary:
         options.binary = Path("build/jepa-steps-bf16" if options.bf16 else "build/jepa-steps")
-    if options.width < 1 or options.width % 64:
-        parser.error("--width must be a positive multiple of 64")
+    options.widths = options.widths or [128]
+    if len(set(options.widths)) != len(options.widths) or any(w < 1 or w % 64 for w in options.widths):
+        parser.error("use distinct positive multiples of 64 for --width")
     if options.blocks < 1 or any(n**2 // 2 % options.blocks for n in options.sides):
         parser.error("--blocks must divide half the patch count for every side")
     if (options.trials < 0 or min(options.batch, options.reps, *options.sides) < 1

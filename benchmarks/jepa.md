@@ -710,6 +710,8 @@ node. Adjust affinity for the host. Choose a writable scratch directory with
 room for one grid's snapshots. The runner retains the timings and a separate
 CSV of numerical checks. Set `--trials 0` for verification alone.
 Set `--width` to a positive multiple of 64 to vary the number of heads.
+Repeat the flag to put several widths in one archive. Each trial visits
+every width and side, reversing the shape order on even trials.
 Encoder and predictor heads stay at 64 and 32 channels respectively.
 For instance, `--width 384` gives both blocks six heads. The runner
 checks the wider model against PyTorch, including both updates, and
@@ -724,6 +726,9 @@ taskset -c 33,81 python benchmarks/run_jepa.py build/b4.csv.gz --before build/je
     --scratch /dev/shm --sides 8 14 24 32 48 --batch 4 --reps 32 --trials 3
 taskset -c 33,81 python benchmarks/run_jepa.py build/b1.csv.gz --before build/jepa-baseline \
     --scratch /dev/shm --sides 8 14 24 32 --batch 1 --reps 32 --trials 3
+taskset -c 33,81 python benchmarks/run_jepa.py build/widths.csv.gz \
+    --scratch /dev/shm --sides 8 14 24 --batch 4 --reps 16 --width 128 --width 384 --width 768
+python -S benchmarks/run_jepa.py build/widths.csv.gz --score
 ```
 
 For [Blackwell](#rtx-pro-4500-blackwell) use logical CPUs `16,36` on
