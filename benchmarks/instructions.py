@@ -11,6 +11,7 @@ from pathlib import Path
 
 
 OPCODES = ("FFMA", "HGMMA", "HMMA", "IMMA", "LDGSTS", "UTMALDG", "UTMASTG")
+RESOURCES = ("registers", "stack_bytes", "static_shared_bytes", "local_bytes")
 
 
 def objects(data):
@@ -35,15 +36,22 @@ def objects(data):
         yield bytes(image[:end])
 
 
-def inspect(binary, tool, match):
+def inspect(binary, tool, match, *, resources=False):
     for image in objects(binary.read_bytes()):
         if match.encode() not in image:
             continue
         with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
             f.write(image)
             f.flush()
-            sass = subprocess.check_output([tool, "--dump-sass", f.name], text=True)
-        for section in re.split(r"Function\s*:\s*", sass)[1:]:
+            flag = "--dump-resource-usage" if resources else "--dump-sass"
+            output = subprocess.check_output([tool, flag, f.name], text=True)
+        if resources:
+            for name, usage in re.findall(r"Function\s+(\S+):\s*([^\n]+)", output):
+                if match in name:
+                    fields = dict(re.findall(r"(\w+):(\d+)", usage))
+                    yield [name, *(int(fields[k]) for k in ("REG", "STACK", "SHARED", "LOCAL"))]
+            continue
+        for section in re.split(r"Function\s*:\s*", output)[1:]:
             name = section.splitlines()[0].strip()
             if match in name:
                 yield [name, *(len(re.findall(rf"\b{op}\b", section)) for op in OPCODES)]
@@ -73,14 +81,16 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--cuobjdump", default="cuobjdump")
     parser.add_argument("--match", default="micromojo", help="substring of the embedded function name")
-    parser.add_argument("--check-ptx", metavar="TARGET", help="assemble all embedded PTX for e.g. sm_75 and exit")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-ptx", metavar="TARGET", help="assemble all embedded PTX for e.g. sm_75 and exit")
+    mode.add_argument("--resources", action="store_true", help="read per-kernel register and storage requirements")
     args = parser.parse_args()
     if args.check_ptx:
         check_ptx(args.binary, args.check_ptx)
         sys.exit()
-    rows = list(inspect(args.binary, args.cuobjdump, args.match))
+    rows = list(inspect(args.binary, args.cuobjdump, args.match, resources=args.resources))
     if not rows:
         parser.error("no matching CUDA functions")
     out = csv.writer(sys.stdout, lineterminator="\n")
-    out.writerow(["kernel", *OPCODES])
+    out.writerow(["kernel", *(RESOURCES if args.resources else OPCODES)])
     out.writerows(rows)
