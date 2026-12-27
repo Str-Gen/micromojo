@@ -156,6 +156,9 @@ def run(device: Device) raises:
     check[True, True](device, 64, 68, 640, 1, -0.25)
     check[False, True](device, 65, 131, 581, 12, 0.25)
     if not device.is_gpu:
+        # Short projections with a final single vector and partial row groups.
+        check[False, False](device, 43, 144, 37, 1, 0)
+        check[False, False](device, 133, 16, 97, 1, 0)
         # A packed left panel with incomplete final row and column tiles.
         check[True, False](device, 1032, 1552, 128, 1, 0)
         check[True, True](device, 1024, 1040, 256, 1, 0)

@@ -696,14 +696,17 @@ def _panels[ta: Bool, tb: Bool, pack_a: Bool = False](
     device._parallel(task, ceildiv(m, mb) * across)
 
 
-def _outer[single: Bool](
+def _outer[single: Bool, transpose_a: Bool = True](
     device: Device, a: ImmPointer[Float32, _], b: ImmPointer[Float32, _], c: MutPointer[Float32, _],
     m: Int, n: Int, k: Int,
 ) raises:
-    """AᵀB for tall A. With one output row the left operand is just a vector."""
+    """Reuse each row of B across a small group of output rows."""
     comptime w = simd_width_of[DType.float32]()
     var stride = 128 if single and n * k >= 1 << 19 else n
-    var rows = 4 if m < 64 else 12
+    var rows = 4 if transpose_a and m < 64 else 12
+    comptime if not transpose_a:
+        stride = 64 if n >= 128 and m <= 128 else n
+    var across = ceildiv(n, stride)
 
     def stripe(t: Int) {imm}:
         def work[width: Int, height: Int](col: Int, row: Int) {imm}:
@@ -712,23 +715,29 @@ def _outer[single: Bool](
             for p in range(k):
                 var v = b.unsafe_offset(p * n + col).unsafe_load[width=width]()
                 comptime for j in range(height):
-                    acc[j] = v.fma(Vec(a[unsafe_offset=p * m + row + j]), acc[j])
+                    var index = p * m + row + j if transpose_a else (row + j) * k + p
+                    acc[j] = v.fma(Vec(a[unsafe_offset=index]), acc[j])
             comptime for j in range(height):
                 c.unsafe_offset((row + j) * n + col).unsafe_store(acc[j])
 
         comptime if single:
             tile[[8 * w, w, 1], [1]](t * stride, 0, min(n, (t + 1) * stride), 1, work)
+        elif not transpose_a:
+            var i, j = divmod(t, across)
+            tile[[2 * w, w], [12, 6, 1]](
+                j * stride, i * rows, min(n, (j + 1) * stride), min(m, (i + 1) * rows), work
+            )
         else:
             tile[[2 * w, w, 2, 1], [6, 4, 1]](0, t * rows, n, min(m, (t + 1) * rows), work)
 
-    device._parallel(stripe, ceildiv(n, stride) if single else ceildiv(m, rows))
+    device._parallel(stripe, ceildiv(m, rows) * across)
 
 
 def cpu_gemm[transpose_a: Bool, transpose_b: Bool](
     device: Device, a: ImmPointer[Float32, _], b: ImmPointer[Float32, _], c: MutPointer[Float32, _],
     m: Int, n: Int, k: Int, batches: Int = 1,
 ) raises:
-    """Compute `c = op(a) @ op(b)` with MAX's matmul or a direct VJP tile."""
+    """Compute `c = op(a) @ op(b)` with MAX's matmul or a direct tile."""
     comptime if simd_width_of[DType.float32]() < 8:
         # Keep a single query on the library GEMM path, including a batch of one.
         if m == 1 and 16384 <= n * k < 1 << 22:
@@ -740,6 +749,10 @@ def cpu_gemm[transpose_a: Bool, transpose_b: Bool](
     comptime if not transpose_b:
         if batches == m == 1 and n and k:
             return _outer[True](device, a, b, c, 1, n, k)
+    comptime if not transpose_a and not transpose_b and simd_width_of[DType.float32]() == 16:
+        # Skip packing short projections. A full tile keeps 24 vectors live.
+        if batches == 1 and m >= 12 and n % 16 == 0 and k <= 256 and 1 << 14 <= m * n * k <= 1 << 22:
+            return _outer[False, False](device, a, b, c, m, n, k)
     comptime if simd_width_of[DType.float32]() == 8:
         if batches == 1 and min(m, n) >= 64 and k % 128 == 0 and n % 16 == 0 and k:
             # Large panels need enough workers to reuse the packed tiles.
