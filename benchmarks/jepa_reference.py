@@ -12,26 +12,27 @@ from reference import sampler
 from verify import compare
 
 
-def positions(side, width):
+def positions(side, width, *, target=None):
     r, c = np.indices((side, side)).reshape(2, -1)
     pairs = np.arange(width // 2)
     angles = np.stack([r, c], axis=1)[:, pairs % 2] * 10000.0 ** (-4 * (pairs // 2) / width)
     data = np.stack((np.sin(angles), np.cos(angles)), axis=-1).reshape(side**2, width)
-    return torch.tensor(data, device=device, dtype=torch.float32)
+    return torch.tensor(data, device=device if target is None else target, dtype=torch.float32)
 
 
 def norm(x):
     return F.layer_norm(x, (x.shape[-1],))
 
 
-def block(x, weights, queries=None):
+def block(x, weights, queries=None, *, heads=None):
     q, k, v, out, up, down = weights
+    heads = args.width // 64 if heads is None else heads
     h = norm(x)
     z = x if queries is None else queries
     features = h if queries is None else norm(z)
 
     def split(t):
-        return t.view(*t.shape[:-1], args.width // 64, -1).transpose(1, 2)
+        return t.view(*t.shape[:-1], heads, -1).transpose(1, 2)
 
     y = F.scaled_dot_product_attention(split(features @ q), split(h @ k), split(h @ v))
     z = z + y.transpose(1, 2).reshape(z.shape) @ out
