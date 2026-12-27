@@ -2,7 +2,7 @@
 
 from micromojo import gpu_target_available
 from std.testing import assert_equal
-from micromojo import Device
+from micromojo import Device, Tensor
 from micromojo._gemm import gemm, gpu_gemm
 
 
@@ -70,6 +70,16 @@ def run(device: Device) raises:
     check[True, False](device, 7, 11, 1031, 2, 0.25)
     check[True, False](device, 7, 13, 8193, 1, 0)
     check[True, False](device, 27, 16, 4096, 1, 0)
+    # Small XᵀY with nonzero beta, multiple batches and an uneven final group.
+    check[True, False](device, 16, 24, 129, 2, 0.25)
+    check[True, False](device, 64, 64, 1152, 1, -0.5)
+    check[True, False](device, 48, 128, 393, 1, 0.5)
+    comptime F = Tensor[.float32]
+    var left = F.full([2, 257, 16], 1, device)
+    var right = F.full([2, 257, 24], -0.5, device)
+    var bias = F([Float32(i) for i in range(24)], [24], device)
+    var biased = left.matmul(right, transpose_a=True, bias=bias.copy())
+    assert_equal(biased.values(), [Float32(i % 24) - 128.5 for i in range(2 * 16 * 24)])
     # Two local slices on a partial tile, alone and within a longer split.
     check[True, False](device, 513, 257, 127, 1, -0.5)
     check[True, True](device, 53, 117, 401, 2, 0.25)

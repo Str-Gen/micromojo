@@ -77,6 +77,29 @@ def _store4[vec: Bool](c: _Write, index: Int, col: Int, remaining: Int, var valu
         _store[4](dst, 0, remaining, 0, value)
 
 
+def _outer_kernel(
+    a: _Read, b: _Read, c: _Write, m: Int64, n: Int64, k: Int64, alpha: Float32, beta: Float32, prior: _Write,
+):
+    """Reduce XᵀY in 8×8 tiles. Both operands have contiguous rows along the output axes."""
+    var rows, cols, depth = Int(m), Int(n), Int(k)
+    var batch, tile = divmod(block_idx.x, rows * cols // 64)
+    var i, j = divmod(tile, cols // 8)
+    var group, lane = divmod(thread_idx.x, 4)
+    var r, col = 8 * i + 4 * (lane // 2), 8 * j + 4 * (lane % 2)
+    var acc = StaticTuple[_Vec, 4](fill=0)
+    # Four lanes form an outer product of two 8-element spans. A single
+    # block owns the output tile, including the final uneven K slice.
+    for t in range(group, depth, 128):
+        var x = _load[4, True](a, batch * depth + t, rows, r)
+        var y = _load[4, True](b, batch * depth + t, cols, col)
+        comptime for p in range(4):
+            acc[p] = y.fma(_Vec(x[p]), acc[p])
+    comptime for p in range(4):
+        var value = _merge[128, 4, 4](acc[p])
+        if not group:
+            _store4[True](c, (batch * rows + r + p) * cols + col, col, 4, value * alpha, beta, prior)
+
+
 @__llvm_metadata(MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(_threads[size, vec, transpose_a])))
 def _gemm_kernel[transpose_a: Bool, transpose_b: Bool, vec: Bool, size: Int](
     a: _Read, b: _Read, c: _Write, partial: _Write,
@@ -337,6 +360,17 @@ def gpu_gemm[ta: Bool, tb: Bool](
             return False
     # An optional column bias replaces the beta * C term.
     var prior = ptr(bias.value()) if bias else ptr(c)
+    var sms = max(ctx.device().get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT), 1)
+    comptime if ta and not tb and default_accelerator()._is_sm_8x_or_newer():
+        # A warp per dot product would stride through both inputs. Use up to
+        # two 8×8 blocks per SM, keeping short, wide products on the pipeline.
+        var outputs = m * n * batches
+        if (m % 8 == n % 8 == 0 and 512 <= outputs <= 128 * sms
+            and 128 <= k <= 2048 and (k > 256 or outputs <= 4096)):
+            ctx.enqueue_function[_outer_kernel](
+                a, b, c, Int64(m), Int64(n), Int64(k), alpha, beta, prior, grid_dim=outputs // 64, block_dim=512,
+            )
+            return Bool(bias)
     # A full output tile wastes most lanes on vector and very small products.
     if m * n * batches <= 4096 and k <= 2048 and (k >= 32 or min(m, n) < 16):
         var pa, pb, pc = ptr(a), ptr(b), ptr(c)
@@ -359,7 +393,6 @@ def gpu_gemm[ta: Bool, tb: Bool](
 
         device.rows(m * n * batches, k, dot)
         return Bool(bias)
-    var sms = max(ctx.device().get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT), 1)
     var tiles = ceildiv(m, _TILE) * ceildiv(n, _TILE) * batches
 
     def launch[vec: Bool, size: Int]() raises {imm} -> Bool:
