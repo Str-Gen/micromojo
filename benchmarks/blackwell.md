@@ -81,6 +81,51 @@ matched the earlier BF16 build bit for bit. Both precisions also
 matched their own eager runs exactly on replay. The 14,049,402
 cross-precision differences outside the FP32 band remain.
 
+## Rectangular products and short optimizer lists
+
+[Whole-step windows](results/blackwell-short-adamw.csv.gz) · [Initial reference sweep](gpulab-steps.md#rtx-pro-4500-blackwell)
+
+The initial reference sweep found two regressions over `8952468`.
+We isolated them on GPU 0 with logical CPUs 16 and 36, using 128
+replay iterations per window. Each column gives a median in µs over
+21 windows. All five programs ran once per trial. Trial two reversed
+the order and trial three moved the first program to the end.
+
+| Training, batch | Original | New tiles | Short AdamW | ReLU fold only | Both folds + short AdamW |
+|---|---:|---:|---:|---:|---:|
+| Residual 1,024 | 195.62 | 191.82 | 191.93 | 192.38 | 192.26 |
+| MLP 1,024 | 112.71 | 104.53 | 104.57 | 104.52 | 104.63 |
+| Ragged MLP 127 | 47.13 | 43.05 | 43.06 | 43.05 | 43.05 |
+| CNN 16 | 30.77 | 32.79 | 30.76 | 32.80 | 30.76 |
+| Decoder 4 | 90.67 | 86.34 | 86.36 | 86.33 | 86.38 |
+
+Two changes in `5be915d` affect the MLPs. At 1,024 × 256 outputs
+and K = 512 the 32 × 64 panel took 16.43 µs versus 20.53 µs for
+32 × 32. At 768 × 256 outputs and the same K, the smaller panel
+still led at 15.15 versus 16.12 µs. That puts the switch between
+96 and 128 full panels on 82 SMs. With ragged inputs, 127 × 513
+outputs and K = 255, the 32-row tile took 6.19 µs versus 8.26 µs
+for 16 rows. At 127 × 257 with K = 513 the 16-row tile won. These
+isolated product timings used seven windows of 60 calls. In the full
+run the two throughput-batch inference medians went from 41.00 to
+34.87 µs and 16.41 to 16.40 µs relative to the original package.
+
+For CNN training, a CUDA activity trace found 20 kernels in the
+forward and backward graph and one separate optimizer kernel. One
+experiment combined ReLU backward with the bias gradient reduction.
+It saved a launch and added work to each reduction thread. A second
+variant also did this for GELU. Neither improved on reducing the
+optimizer's argument list alone, so both folds were discarded.
+`9655763` retains one optimizer launch and passes at most four sets
+of pointers when only two to four parameters remain. Its replay
+matched the short-list prototype across all 18,053,586 saved values.
+
+To repeat the retained versions build the current replay harness
+with each package as in the [step instructions](gpulab-steps.md#reproduce-the-gpu-run).
+Use `8952468`, `5be915d` and `9655763`, running each as
+`CUDA_VISIBLE_DEVICES=0 taskset -c 16,36 build/replay 128 all`.
+The archive prefixes each harness row with trial and build.
+
 ## Reproduce
 
 Use the [locked GPU environment](reproduce.md#gpulab-storage), the
