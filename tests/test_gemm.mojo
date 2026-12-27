@@ -69,6 +69,10 @@ def run(device: Device) raises:
             check[Bool(ta), Bool(tb)](device, 68, 128, 24, 64, -0.5)
             check[Bool(ta), Bool(tb)](device, 128, 68, 48, 64, 0.25)
             check[Bool(ta), Bool(tb)](device, 68, 128, 48, 64, -0.5)
+            # Complete 32×64 panels, then one short row or column.
+            check[Bool(ta), Bool(tb)](device, 96, 128, 48, 48, 0.25)
+            check[Bool(ta), Bool(tb)](device, 95, 128, 32, 48, -0.25)
+            check[Bool(ta), Bool(tb)](device, 96, 127, 32, 48, -0.5)
             # The intermediate tile with partial rows, columns and K.
             check[Bool(ta), Bool(tb)](device, 68, 68, 268, 56, -0.25)
             # Unit scaling enables the SIMD-group kernel. Exercise both
@@ -128,6 +132,10 @@ def run(device: Device) raises:
         var a = F.full([768, 528], 0.25, device)
         var b = F.full([528, 768], -0.5, device)
         assert_equal((a @ b).values(), List[Float32](length=768 * 768, fill=-66))
+        var features = F.full([4608, 128], 0.125, device)
+        var seed = F.full([4608, 256], -0.5, device)
+        var grad = features.matmul(seed, transpose_a=True)
+        assert_equal(grad.values(), List[Float32](length=128 * 256, fill=-288))
         # Two blocks per SM on a wide GPU. Exercise an 8×16 register
         # tile with a partial last column, then both axes and a K split.
         var x = F.full([2048, 128], 0.25, device)
