@@ -65,6 +65,29 @@ captures forward and backward, then runs AdamW and the teacher update
 on the same stream for every replay. The CPU comparison uses eager PyTorch.
 Inference scores weight the encoder and masked prediction equally.
 
+### H200 kernel trace
+
+[Nsight Systems totals](results/h200-jepa-kernels.csv) cover 18 replays
+per graph at batch four, including four warmups. At 1,024 patches the
+encoder went from 16 to 13 launches, masked prediction from 40 to 33
+and forward plus backward from 129 to 108. The separate AdamW and teacher
+updates went from 11 launches to three per step. The small parameter
+tensors share launches in groups of up to eight on the same stream.
+
+Summed kernel times inside the training graph fell from 1,365 to 805 µs
+per replay. In the updated graph, matrix products took 366 µs and tiled
+attention took 325 µs. At 2,304 patches, attention alone took 1,192 µs of
+1,936 µs. No graph kernel reported local memory. The original implementation
+used row-wise attention, which contributes to the total and has no tiled
+kernel entry. These sums exclude launch gaps and the optimizer. Use the
+synchronized training windows for end-to-end comparisons.
+
+```sh
+nsys profile --sample=none --cpuctxsw=none --trace=cuda --cuda-graph-trace=node \
+    -o build/je-trace build/jepa-steps replay 2 32 4 selected
+nsys export -t sqlite -o build/je-trace.sqlite build/je-trace.nsys-rep
+```
+
 ### Xeon Platinum 8168
 
 [Raw windows](results/xeon-jepa.csv.gz) · [Snapshot checks](results/xeon-jepa.checks.csv)
