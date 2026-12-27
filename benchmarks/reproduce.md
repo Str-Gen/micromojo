@@ -9,6 +9,24 @@ trials with an `invalid-` prefix. The scorer excludes this prefix. On a
 fresh run verify each engine before scoring, especially the CNN bias
 gradient and moments on Metal. See [the recorded discrepancy](steps.md#scope-of-the-results).
 
+## GPULab storage
+
+The [H200 runs](h200.md) used the PyTorch image
+`pytorch/pytorch:2.8.0-cuda12.6-cudnn9-runtime` and one locked default Pixi
+environment for both revisions. The container layer had a 10 GB limit on
+new data. Installing PyTorch, the CUDA wheels and profiling tools into a
+fresh container exceeded it. Use the image's Python for the references.
+Build the older revision from a source archive using `-I` and the same
+compiler as the current one. This also keeps their toolchains identical.
+
+Use mounted project storage for datasets and large tool caches. Check
+`df -h` and the mount options inside the job before building. On this
+worker, `/dev/shm` was a separate, non-executable tmpfs. It held package
+downloads, traces and short-lived numerical snapshots. Binaries and
+compiler caches that load shared objects need an executable filesystem.
+The [JEPA runner](jepa.md#reproducing-the-image-runs) takes a scratch
+directory and removes each grid's snapshots before starting the next one.
+
 ## Build and verify
 
 ```sh
