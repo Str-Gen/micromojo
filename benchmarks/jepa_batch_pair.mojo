@@ -195,6 +195,9 @@ def measure(
             a.synchronize()
             b.synchronize()
             if stream and cold and trial:
+                if reader.method() == .mmap:
+                    # Release the last shard mapping before eviction.
+                    reader = open_reader(paths, method, group * m * rgb.stride)
                 evict(paths)
             var before = disk_bytes()
             var start = perf_counter_ns()
@@ -338,8 +341,7 @@ def main() raises:
     var cold = args[7] == "cold"
     var method = ReadMethod.parse(args[8])
     if (
-        method == .mmap
-        or (profile and steps < 2)
+        (profile and steps < 2)
         or (not cold and args[7] != "warm")
         or batch < 2
         or batch > 8192

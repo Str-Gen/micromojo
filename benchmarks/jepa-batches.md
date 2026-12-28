@@ -24,7 +24,7 @@ build/jepa-batches build 14 4 128 2048 16 3 cold auto --profile
 
 Arguments are directory, even patch-grid side, global batch, encoder
 width (multiple of 64), steps per pass, steps per read, timed passes,
-`warm` or `cold`, and `auto`, `pread`, `uring` or `direct`. Repeat the
+`warm` or `cold`, and `auto`, `pread`, `uring`, `direct` or `mmap`. Repeat the
 same command with each required method. Direct single-file windows
 must be page aligned. Each layout holds `steps * batch * side² * 48`
 RGB bytes. Allow room for all three layouts, filesystem block rounding
@@ -79,8 +79,10 @@ A warmup precedes alternating resident and streamed passes. Elapsed time
 in nanoseconds includes the final drain. Throughput counts global images
 per second. The required input rate is resident images/s times
 `side² * 48` bytes. Setup, generation, cache eviction and validation are
-outside the timer. Cold passes fsync and request eviction of only these
-fixtures. Check the per-pass Linux `read_bytes` delta. It may include
+outside the timer. Cold passes release retained mappings and any
+single window holding the full file, fsync and request eviction of only
+these fixtures. Reopening those readers counts as setup. Check the
+per-pass Linux `read_bytes` delta. It may include
 readahead, block rounding and worker accounting. A tmpfs or network
 mount is unsuitable for a local disk claim.
 

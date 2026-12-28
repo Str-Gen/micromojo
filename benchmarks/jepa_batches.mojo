@@ -277,12 +277,16 @@ def measure(
     var source: Optional[FileWindows] = None
     var reader: Optional[BatchReader] = None
     var feed: Optional[BatchFeed] = None
-    if layout == "single":
+
+    def open_windows() raises {imm} -> FileWindows:
         var windows = FileWindows(
             paths[0], method=method, window_bytes=size * group
         )
         windows.attach(ctx)
-        source = windows^
+        return windows^
+
+    if layout == "single":
+        source = open_windows()
     else:
         var files = open_reader(paths, method, size * group)
         feed = BatchFeed(ctx, files)
@@ -379,7 +383,16 @@ def measure(
 
             d.synchronize()
             if stream and cold and trial:
+                # A live mapping can keep the file resident. A single
+                # staged window can even retain the entire input.
+                if layout == "single":
+                    if group == rgb.steps or source.value().method() == .mmap:
+                        source = None
+                elif reader.value().method() == .mmap:
+                    reader = open_reader(paths, method, size * group)
                 evict(paths)
+                if layout == "single" and not source:
+                    source = open_windows()
             var before = disk_bytes()
             var cpu = external_call["clock", Int]()
             var t = perf_counter_ns()
@@ -464,7 +477,7 @@ def main() raises:
     if len(args) != 10 and not profile:
         raise Error(
             "jepa-batches DIR SIDE BATCH WIDTH STEPS GROUP PASSES warm|cold"
-            " auto|pread|uring|direct [--profile]"
+            " auto|pread|uring|direct|mmap [--profile]"
         )
     var side = Int(args[2])
     var batch = Int(args[3])
@@ -477,7 +490,6 @@ def main() raises:
     if (
         (profile and steps < 2)
         or (not cold and args[8] != "warm")
-        or method == .mmap
         or width <= 0
         or width % 64
         or group < 1
