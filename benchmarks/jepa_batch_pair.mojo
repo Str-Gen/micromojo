@@ -355,10 +355,11 @@ def main() raises:
         var rgb = RGB(tmp.name, side, batch, steps)
         var larger = batch - batch // 2
         if not group:
-            # Share one reader cache of loose files and one default slot per side.
+            # Each preparation has only one backward pass to hide behind.
+            # Keep the lookahead short even if many images fit in a slot.
             group = min(
                 steps,
-                max(1, min(32 // larger, (8 << 20) // larger // rgb.stride)),
+                max(1, min(8 // larger, (8 << 20) // larger // rgb.stride)),
             )
         if group > steps or group > 4096 // larger:
             raise Error("group exceeds step count or sample budget")

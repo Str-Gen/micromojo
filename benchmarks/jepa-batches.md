@@ -1,6 +1,6 @@
 # JEPA training from local files
 
-Use the locked Linux GPU environment and Flywheel `053d368` with its pinned
+Use the locked Linux GPU environment and Flywheel `acfd006` with its pinned
 io_uring 0.3.0 submodule. The default paths assume the two sibling checkouts
 used by [the replica examples](data_parallel.md#build-and-validate).
 Set `FLYWHEEL_SRC` to Flywheel's `src` directory to use a different checkout.
@@ -69,9 +69,12 @@ The two devices share one reader. Two alternating one-slot feeds per
 device hold at most one current and one upcoming group. Both callbacks
 remain live while each step decodes its own slices. After launching the
 graphs, prepare the next inputs while backward runs, before waiting for
-the gradient exchange. Grouping changes only I/O. By default each side
-takes up to 32 images where a batch fits and stays within the default
-slot size. Set `--group=1` for one optimizer step per read.
+the gradient exchange. Grouping changes only I/O. The default groups
+whole steps up to eight images and 8 MiB per side, with a minimum of
+one step. A batch of eight gives each GPU four images per step. This
+leaves two backward passes per group to prepare the next inputs, one
+for each GPU. Larger groups can make a single preparation outlast
+the computation. Use `--group=1` for one optimizer step per read.
 
 ## Reading the results
 
