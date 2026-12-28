@@ -426,6 +426,11 @@ def measure(
             assert_equal(pos, len(resident))
             assert_equal(len(steps), rgb.steps)
             if trial:
+                # Keep startup and the final drain distinct from the steady
+                # state without adding any clocks inside the training loop.
+                var first_wait = waits[0]
+                var first_submit = steps[0]
+                var drain = elapsed - (last - t)
                 sort(Span(waits))
                 sort(Span(steps))
                 print(
@@ -445,6 +450,9 @@ def measure(
                     percentile(steps, 95),
                     percentile(steps, 99),
                     cpu_us,
+                    first_wait,
+                    first_submit,
+                    drain,
                     sep=",",
                 )
                 if profile:
@@ -459,6 +467,7 @@ def measure(
         if case .some(ref reason) = files.fallback_reason():
             print("fallback", reason)
     elif case .some(ref windows) = source:
+        print("feed", layout, "overlap", windows.overlaps())
         if case .some(ref reason) = windows.fallback_reason():
             print("fallback", reason)
     print(
@@ -514,7 +523,7 @@ def main() raises:
         rgb.verify_patches(d, resident)
         print(d.name(), "RGB bytes", len(resident), args[8])
         print(
-            "layout,requested,actual,transfer,trial,elapsed_ns,samples_s,read_bytes,deliveries,wait50,wait95,wait99,submit50,submit95,submit99,cpu_us"
+            "layout,requested,actual,transfer,trial,elapsed_ns,samples_s,read_bytes,deliveries,wait50,wait95,wait99,submit50,submit95,submit99,cpu_us,first_wait_ns,first_submit_ns,drain_ns"
         )
         for layout in ["single", "loose", "indexed"]:
             measure(

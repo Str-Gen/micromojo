@@ -261,6 +261,10 @@ def measure(
             var elapsed = perf_counter_ns() - start
             var physical = disk_bytes() - before
             if trial:
+                var first_a = waits_a[0] if stream else 0
+                var first_b = waits_b[0] if stream else 0
+                var first_step = times[0]
+                var drain = elapsed - (last - start)
                 sort(Span(times))
                 sort(Span(waits_a))
                 sort(Span(waits_b))
@@ -280,6 +284,10 @@ def measure(
                     percentile(waits_b, 50) if stream else 0,
                     percentile(waits_b, 95) if stream else 0,
                     percentile(waits_b, 99) if stream else 0,
+                    first_a,
+                    first_b,
+                    first_step,
+                    drain,
                     sep=",",
                 )
                 if profile:
@@ -369,7 +377,7 @@ def main() raises:
             a.name(), b.name(), "same device", same, "RGB bytes", len(rgb.data)
         )
         print(
-            "layout,method,trial,elapsed_ns,samples_s,read_bytes,step50,step95,step99,a50,a95,a99,b50,b95,b99"
+            "layout,method,trial,elapsed_ns,samples_s,read_bytes,step50,step95,step99,a50,a95,a99,b50,b95,b99,a_first_ns,b_first_ns,first_step_ns,drain_ns"
         )
         for layout in ["loose", "indexed"]:
             measure(

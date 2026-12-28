@@ -99,6 +99,16 @@ each host preparation, including I/O overlapped by GPU work. Pair step
 times include exchange and host dispatch. All percentiles are p50, p95
 and p99 in ns. Use enough observations before interpreting a tail.
 
+The final columns separate startup and drain costs using the same host
+timestamps. `first_wait_ns` measures pass start to the first callback.
+`a_first_ns` and `b_first_ns` give the two initial preparation durations
+on the pair, zero for resident input. `first_submit_ns` or `first_step_ns`
+includes these waits and the first update submission. `drain_ns` runs
+from the last submission through the return of the synchronized loop.
+The host can enter a callback before the GPU has finished the upload.
+For single-file input the `feed` line reports whether the last scan used
+a separate upload stream.
+
 Run `--profile` separately. It adds two one-thread device timestamps per
 step, read back after the drain. The two-device variant prints A then B.
 Step intervals run from one end stamp to the next. The gap between an end
