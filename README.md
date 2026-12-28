@@ -701,7 +701,8 @@ For changing inputs, the [Flywheel example](benchmarks/jepa-stream.md)
 streams raw RGB batches to a GPU. It normalizes the bytes and forms
 non-overlapping patches in one kernel before replaying the encoder or
 the complete training step. The [batch benchmarks](benchmarks/jepa-batches.md)
-compare resident images with one file, loose files and four indexed shards. These optional examples need
+compare resident images with one file, loose files and four indexed shards,
+including disjoint inputs to two replicas. These optional examples need
 Flywheel and io_uring on the import path.
 
 For a two-step training example, save this as `train_image.mojo` in the

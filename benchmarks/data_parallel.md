@@ -6,6 +6,9 @@ the Flywheel DeviceLink. The micromojo package has no new
 dependency. The example uses its internal storage and stream APIs. Keep
 the example at the same revision as micromojo.
 
+For disjoint training inputs from one Flywheel reader, see the
+[two-device RGB benchmark](jepa-batches.md#two-devices).
+
 ## Contract
 
 Give the constructor two lists of distinct tracked leaves. The lists must

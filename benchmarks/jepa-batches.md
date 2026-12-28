@@ -47,6 +47,32 @@ pass, including warmup, checks RNG state, masks, patches, targets,
 predictions, loss, gradients, both AdamW moments, parameters and frozen
 teacher exactly. See [the single-file control](jepa-stream.md).
 
+## Two devices
+
+```bash
+pixi run --locked bench-jepa-batch-pair -- build 8 5 64 37 2 warm auto --profile
+build/jepa-batch-pair build 14 8 128 512 5 warm auto
+build/jepa-batch-pair build 14 8 128 512 3 warm auto --profile
+```
+
+Here the pass count immediately follows the step count. Select GPUs 0 and
+1 by default. Append `--same-device` for two contexts with staged gradient
+exchange on GPU 0. This checks scheduling only. The pair uses fixed
+opposite-quadrant masks at global batch positions, as in `jepa_pair`.
+Replica A gets the first floor(batch / 2) images, B gets the rest.
+Each uses the same indices for the resident and streamed controls.
+GradientPair averages the two local means weighted by their image counts.
+Each replica must match its own resident training run exactly, and
+updated parameters must also agree across replicas.
+
+The two devices share one reader. Two alternating one-slot feeds per
+device hold at most one current and one upcoming group. Both callbacks
+remain live while each step decodes its own slices. After launching the
+graphs, prepare the next inputs while backward runs, before waiting for
+the gradient exchange. Grouping changes only I/O. By default each side
+takes up to 32 images where a batch fits and stays within the default
+slot size. Set `--group=1` for one optimizer step per read.
+
 ## Reading the results
 
 A warmup precedes alternating resident and streamed passes. Elapsed time
@@ -61,11 +87,13 @@ mount is unsuitable for a local disk claim.
 On one GPU the wait percentiles measure time to enter each callback,
 including slot backpressure. Resident input has a single callback.
 Submit percentiles include host dispatch and any wait since the last
-step. CPU microseconds are process time. All percentiles are p50, p95
+step. CPU microseconds are process time. For the pair, a and b measure
+each host preparation, including I/O overlapped by GPU work. Pair step
+times include exchange and host dispatch. All percentiles are p50, p95
 and p99 in ns. Use enough observations before interpreting a tail.
 
 Run `--profile` separately. It adds two one-thread device timestamps per
-step, read back after the drain.
+step, read back after the drain. The two-device variant prints A then B.
 Step intervals run from one end stamp to the next. The gap between an end
 and the following start includes transfer dependencies, scheduling and
 the probes themselves. Compare with resident gaps on the same device.
