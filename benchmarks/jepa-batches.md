@@ -1,10 +1,12 @@
 # JEPA training from local files
 
-Use the locked Linux GPU environment and Flywheel `acfd006` with its pinned
+Use the locked Linux GPU environment and Flywheel `afb5f12` with its pinned
 io_uring 0.3.0 submodule. The default paths assume the two sibling checkouts
 used by [the replica examples](data_parallel.md#build-and-validate).
 Set `FLYWHEEL_SRC` to Flywheel's `src` directory to use a different checkout.
 The core MicroMojo package does not import either transport.
+See [JEPA input measurements](jepa-batch-results.md) for the comparison
+with resident training, including separate results for two physical GPUs.
 
 ## One device
 
