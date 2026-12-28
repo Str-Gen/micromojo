@@ -700,8 +700,9 @@ also compares unequal shards with a joint batch.
 For changing inputs, the [Flywheel example](benchmarks/jepa-stream.md)
 streams raw RGB batches to a GPU. It normalizes the bytes and forms
 non-overlapping patches in one kernel before replaying the encoder or
-the complete training step. Only this optional input path and the
-two-device example need Flywheel and io_uring on the import path.
+the complete training step. The [batch benchmarks](benchmarks/jepa-batches.md)
+compare resident images with one file, loose files and four indexed shards. These optional examples need
+Flywheel and io_uring on the import path.
 
 For a two-step training example, save this as `train_image.mojo` in the
 repository root and run `pixi run --locked mojo run -I . -I examples train_image.mojo`.

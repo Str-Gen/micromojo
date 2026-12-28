@@ -22,6 +22,7 @@ bench-jepa-pair = "bash scripts/replicas.sh bench-jepa"
 test-lejepa-pair = "bash scripts/replicas.sh lejepa"
 bench-lejepa-pair = "bash scripts/replicas.sh bench-lejepa"
 bench-jepa-stream = "bash scripts/replicas.sh stream"
+bench-jepa-batches = "bash scripts/replicas.sh batches"
 test-gradient-package = { cmd = "bash scripts/replicas.sh package", depends-on = ["package"] }
 build-data-parallel = "bash scripts/replicas.sh build"
 test-cpu = "mkdir -p build && mojo build --target-accelerator=none -O3 -I . -I examples tests/run.mojo -o build/tests-cpu && build/tests-cpu"

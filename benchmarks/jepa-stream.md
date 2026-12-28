@@ -27,6 +27,10 @@ checks targets, loss, gradients, both AdamW moments, all updated model
 parameters and the frozen teacher. A short final window is valid if
 it contains only whole batches.
 
+For a disk-backed comparison with loose files and indexed shards, see
+[JEPA batches](jepa-batches.md). It uses the same decode kernel, training
+step and exact model checks, and generates its own fixtures in Mojo.
+
 ## Run
 
 Use the [same Flywheel and io_uring checkouts as the replica test](data_parallel.md#build-and-validate).

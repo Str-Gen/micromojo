@@ -32,10 +32,11 @@ case ${1:-} in
         mojo build -O3 "${includes[@]}" "benchmarks/${name}_pair.mojo" -o "build/$name-pair"
         "build/$name-pair" "$@"
         ;;
-    stream)
+    stream|batches)
+        name=$1
         shift
-        mojo build -O3 "${includes[@]}" benchmarks/jepa_stream.mojo -o build/jepa-stream
-        build/jepa-stream "$@"
+        mojo build -O3 "${includes[@]}" "benchmarks/jepa_${name}.mojo" -o "build/jepa-$name"
+        "build/jepa-$name" "$@"
         ;;
     package)
         shift
@@ -51,7 +52,7 @@ case ${1:-} in
         mojo build -O3 "${includes[@]}" benchmarks/data_parallel.mojo -o build/data-parallel
         ;;
     *)
-        echo "Expected test, jepa, lejepa, bench-jepa, bench-lejepa, stream, package or build" >&2
+        echo "Expected test, jepa, lejepa, bench-jepa, bench-lejepa, stream, batches, package or build" >&2
         exit 1
         ;;
 esac
