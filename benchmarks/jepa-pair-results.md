@@ -7,7 +7,7 @@ model with a global batch of eight and two steps per read. Both
 GPUs trained disjoint halves of every batch and exchanged gradients
 on every step.
 
-These measurements use the same MicroMojo `60f0197`, Flywheel
+The main comparisons use the same MicroMojo `60f0197`, Flywheel
 `0e3bea1`, io_uring `64aeba9` and Mojo 1.3.0 (`421b1046`) as the
 [one-GPU sweep](jepa-batch-results.md). We compared the source and
 precompiled versions on each pair. The two older allocations in the
@@ -15,9 +15,9 @@ precompiled versions on each pair. The two older allocations in the
 
 ## Hardware and transport
 
-Each GPULab allocation had two distinct GPUs, eight allowed CPU
-threads and 32 GiB of RAM. Both runs reported NVIDIA driver 615.71.09
-and Linux 5.15. The PCI bus IDs below are from inside the jobs.
+Both GPULab jobs in the table had two distinct GPUs, eight allowed
+CPU threads and 32 GiB of RAM. Both reported NVIDIA driver 615.71.09
+and Linux 5.15. The PCI bus IDs came from inside the jobs.
 
 | Pair | GPUs | PCI bus IDs | Path between GPUs | Gradient exchange |
 | --- | --- | --- | --- | --- |
@@ -144,6 +144,35 @@ and the observed read count matched the payload.
 
 ```sh
 build/jepa-batch-pair build 14 8 128 6144 3 cold auto
+```
+
+### Conda packages built on another host
+
+We repeated the sustained run on a different PRO 4500 worker, using
+MicroMojo `ac8b927` and the same reader and training code. We built
+Flywheel `b08a116` and io_uring `64aeba9` on Ryzen and installed both
+Conda packages on the worker. We checked both `.mojoc` hashes before
+compilation. Neither library's source tree was present. The GPUs on
+PCI buses 16 and CA shared NUMA node 0. They used host staging and
+the `pread` fallback on overlay storage.
+
+Loose files reached **22,270 images/s** against 22,627 resident
+(98.48% paired share). Indexed shards reached **22,330 images/s**
+against 22,490 resident (99.33%). Each streamed pass read 603.98 MB
+loose or 462.42 MB indexed. Both layouts again finished at loss
+0.15600471 after 24,576 updates per replica. Because the resident
+rates also changed, use each worker's own control for comparison.
+
+To repeat with two GPUs, put the MicroMojo source under `app/` in a
+fresh Pixi workspace with both reader packages installed. Run from
+the workspace root with a system C compiler. The first run checks
+the uneven 2 + 3 split and a partial final read on tmpfs.
+
+```sh
+mkdir -p build
+pixi run --locked mojo build -O3 -I app -I app/examples app/benchmarks/jepa_batch_pair.mojo -o build/jepa_batch_pair
+build/jepa_batch_pair /dev/shm 8 5 64 37 2 warm auto --profile
+build/jepa_batch_pair build 14 8 128 6144 3 cold auto
 ```
 
 ## Cached and explicit controls
