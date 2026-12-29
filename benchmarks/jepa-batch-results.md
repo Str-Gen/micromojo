@@ -1,41 +1,52 @@
 # JEPA input measurements
 
-Can the reader feed the next optimizer step while the GPU is busy?
-For the 14 × 14 model, the sustained single-GPU test on machine A needs
-about 142 MB/s of RGB. The reader delivered 15,125 images/s from
-loose files and 14,978 from four indexed shards, both within 1% of
-their resident controls. The short 8 × 8 step needs less bandwidth
-but leaves much less time to open files and wait for individual reads.
+On an RTX 5080, the sustained 14 × 14 training run used roughly
+142 MB/s of RGB. Loose files delivered **15,123 images/s** and four
+indexed shards **14,980 images/s**. Both rates were within 1% of
+training on the same bytes already in device memory. The shorter
+8 × 8 step needs less bandwidth but gives the reader much less time
+to get the next batch ready.
 
-Use the [benchmark commands and description](jepa-batches.md) to
-repeat these tests. The single-device runs use MicroMojo `21b908a`,
-Flywheel `afb5f12`, io_uring `64aeba9` and Mojo 1.3.0 (`421b1046`).
-The [two-device results](#two-physical-devices) give separate revisions
-for those runs.
+Use the [benchmark commands](jepa-batches.md) to reproduce the runs.
+We measured MicroMojo `60f0197` with Flywheel `0e3bea1`, io_uring
+`64aeba9` (v0.3.0), Mojo 1.3.0 (`421b1046`) and MAX 26.8.0. The
+experiments below use Linux machines with local NVMe storage.
+See [two physical GPUs](jepa-pair-results.md) for the separate
+container runs, including their different storage and I/O limits.
 
-- [One GPU on local storage](#disk-backed-training-on-one-gpu)
-- [Effect of grouping](#grouping) and [when to request the next files](#when-to-request-the-next-files)
-- [Host waits](#host-wait-and-step-distributions) and [device gaps](#device-time-and-gaps)
-- [Two GPUs on worker storage](#two-physical-devices)
+- [Disk-backed training](#disk-backed-training-on-one-gpu) and
+  [the sustained run](#sustained-run-on-a)
+- [Grouping](#grouping) and [the short training step](#short-steps-and-cold-starts)
+- [Host waits](#host-wait-and-step-distributions) and
+  [device gaps](#device-time-and-gaps)
+- [Precompiled readers](#precompiled-readers) and
+  [two contexts on one GPU](#two-contexts-on-one-gpu)
 
 ## What was compared
 
-A single file uses FileWindows. Loose images and indexed shards use
-BatchReader and BatchFeed. The resident run includes decoding the same
-RGB bytes from device memory. Every case fits the **entire** input on the
-device. Each stream has its own matching resident model. The two sides
-alternate first position between passes and take the same number of
-optimizer steps. Dataset creation, validation and eviction run outside
-the timed passes. Timing includes decoding, masks on one GPU, the forward
-and backward passes, AdamW and a final drain. The replica runs also
-include gradient exchange.
+A single file uses `FileWindows`. Loose files and indexed shards use
+`BatchReader` and `BatchFeed`. Each layout has a separate resident
+control with the **full input** in device memory. Both models decode
+identical RGB bytes in the same order. They start from the same
+weights and use identical masks and optimizer updates. The two
+models alternate which runs first on each pass.
 
-Each layout passed the full byte and patch checks before timing. The
-checks after each pass compare final inputs, masks, outputs including
-loss, parameter gradients, optimizer moments, parameters and frozen
-teacher with the resident control. No tolerances were used in these
-comparisons. Different devices or different update counts can produce
-different results.
+The timer covers input delivery, decoding, mask draws, forward and
+backward passes, AdamW and the final drain. Fixture construction,
+verification, eviction and reader construction are outside that
+timer. The benchmark checks the bytes, boundaries and decoded patches
+before timing. Each pass ends with exact comparisons of final input,
+masks, outputs including loss, gradients, optimizer moments, parameters
+and the frozen teacher. There is no tolerance in these checks.
+
+Each GPU ran 69 configurations including the two-context and profiling
+controls, with 308 timed streamed/resident pairs. The precompiled
+comparison added 27 configurations and 98 pairs per GPU. These totals
+exclude the sustained run and the extra short-step repetitions. Within
+a host, the printed final losses also agreed for the 22 configurations
+common to both builds. We compare a model against its own resident
+control on the same device. Of 12 matched end points, four printed
+losses differed slightly between A and Ryzen, by at most 0.000000684.
 
 ### Machines
 
@@ -56,123 +67,222 @@ different results.
 ## Disk-backed training on one GPU
 
 Each rate is the median **images/s** across five measured passes after
-one warmup. IQR is the interquartile range of the streamed rate. Share
-is the ratio to that run's resident rate. Small excursions above 100%
-reflect run variation. The fastest explicit rate is the best median of
-four separate runs requesting pread, buffered io_uring, direct I/O or
-mmap. Explicit share compares the fastest method with its own interleaved
-resident control. Auto / best compares the two streamed rates directly.
-Clocks may vary between runs.
+one warmup. IQR is the interquartile range of the streamed rate in
+images/s. Share is the median of the five ratios of streamed to
+resident rate, pairing each pass with its own control. It can differ
+from dividing the displayed medians. Small excursions above 100%
+reflect variation between passes.
+
+The fastest explicit rate is the best median of four runs requesting
+pread, buffered io_uring, direct I/O or mmap. Explicit share compares
+that method with its own resident passes. Auto / best compares the
+streamed medians. Each device used a separate upload stream with
+pinned host slots for all three default layouts at these sizes.
+The method column gives the methods reported at pass end. The reader
+can switch during a pass.
 
 Need is resident images/s × grid side² × 48 in decimal MB/s.
-Read reports the median change in Linux `read_bytes` in MB per streamed
-pass after requesting eviction. Page and block rounding, readahead and
-accounting for kernel workers can change this number. For example, 8,192
-loose files with 3,072 bytes each can require 33.55 MB at 4 KiB per file.
-Auto chose shows the last reported method. It can change within a pass.
-The loose and indexed BatchFeed runs on one GPU used a separate upload
-stream for pinned transfers. FileWindows submitted on the consumer stream.
+Read reports the median change in Linux `read_bytes` per streamed pass
+after requesting eviction. Page and block rounding, readahead and
+accounting for kernel workers can change that number. For example,
+8,192 files of 3,072 bytes can require 33.55 MB at 4 KiB per file.
 
-| Host, grid, input | Auto chose | Auto | Resident | Share | IQR | Need MB/s | Read MB | Best explicit | Explicit share | Auto / best |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| A 8 single | uring | 20,619 | 21,545 | 95.70% | 40 | 66.2 | 25.17 | 21,218 mmap | 98.83% | 97.2% |
-| A 8 loose | pread | 21,398 | 21,548 | 99.31% | 8 | 66.2 | 33.55 | 21,395 uring | 99.42% | 100.0% |
-| A 8 indexed | uring | 21,319 | 21,595 | 98.72% | 41 | 66.3 | 25.17 | 21,268 pread | 98.39% | 100.2% |
-| A 14 single | uring | 15,006 | 15,189 | 98.79% | 3 | 142.9 | 77.07 | 15,044 direct | 99.06% | 99.8% |
-| A 14 loose | direct | 15,118 | 15,134 | 99.90% | 2 | 142.4 | 79.69 | 15,121 direct | 99.91% | 100.0% |
-| A 14 indexed | direct | 15,084 | 15,142 | 99.62% | 8 | 142.5 | 80.74 | 15,080 direct | 99.59% | 100.0% |
-| A 24 single | uring | 3,020 | 3,037 | 99.44% | 2 | 84.0 | 56.62 | 3,019 pread | 99.40% | 100.0% |
-| A 24 loose | direct | 3,037 | 3,034 | 100.13% | 2 | 83.9 | 56.62 | 3,036 pread | 99.84% | 100.0% |
-| A 24 indexed | direct | 3,037 | 3,044 | 99.75% | 4 | 84.2 | 56.62 | 3,027 pread | 99.98% | 100.3% |
-| B 8 single | uring | 20,781 | 21,714 | 95.70% | 6 | 66.7 | 25.17 | 21,462 mmap | 98.88% | 96.8% |
-| B 8 loose | pread | 21,484 | 21,712 | 98.95% | 3 | 66.7 | 33.55 | 21,467 direct | 98.89% | 100.1% |
-| B 8 indexed | uring | 21,459 | 21,708 | 98.86% | 6 | 66.7 | 25.17 | 21,460 direct | 98.85% | 100.0% |
-| B 14 single | uring | 15,149 | 15,324 | 98.86% | 4 | 144.2 | 77.07 | 15,182 direct | 99.15% | 99.8% |
-| B 14 loose | direct | 15,240 | 15,254 | 99.90% | 1 | 143.5 | 79.69 | 15,240 uring | 99.91% | 100.0% |
-| B 14 indexed | direct | 15,210 | 15,263 | 99.65% | 13 | 143.6 | 80.74 | 15,213 pread | 99.67% | 100.0% |
-| B 24 single | uring | 3,056 | 3,070 | 99.54% | 4 | 84.9 | 56.62 | 3,049 direct | 99.75% | 100.2% |
-| B 24 loose | direct | 3,077 | 3,071 | 100.19% | 1 | 84.9 | 56.62 | 3,068 direct | 100.26% | 100.3% |
-| B 24 indexed | direct | 3,059 | 3,057 | 100.06% | 5 | 84.5 | 56.62 | 3,057 direct | 100.07% | 100.1% |
-| Ryzen 8 single | uring | 20,415 | 22,127 | 92.26% | 404 | 68.0 | 25.17 | 21,467 mmap | 96.47% | 95.1% |
-| Ryzen 8 loose | pread | 21,969 | 21,939 | 100.14% | 301 | 67.4 | 33.55 | 20,924 uring | 95.34% | 105.0% |
-| Ryzen 8 indexed | pread | 21,126 | 22,146 | 95.39% | 788 | 68.0 | 25.17 | 21,715 pread | 98.93% | 97.3% |
-| Ryzen 14 single | uring | 15,516 | 15,957 | 97.24% | 316 | 150.1 | 77.07 | 15,727 direct | 98.92% | 98.7% |
-| Ryzen 14 loose | direct | 15,804 | 15,880 | 99.52% | 498 | 149.4 | 100.66 | 15,732 direct | 99.45% | 100.5% |
-| Ryzen 14 indexed | uring | 15,574 | 15,972 | 97.51% | 359 | 150.3 | 77.07 | 15,854 direct | 99.20% | 98.2% |
-| Ryzen 24 single | uring | 4,236 | 4,239 | 99.92% | 117 | 117.2 | 56.62 | 4,314 pread | 102.02% | 98.2% |
-| Ryzen 24 loose | direct | 4,310 | 4,348 | 99.14% | 99 | 120.2 | 58.72 | 4,342 uring | 100.40% | 99.3% |
-| Ryzen 24 indexed | pread | 4,193 | 4,342 | 96.57% | 80 | 120.0 | 56.62 | 4,350 direct | 100.35% | 96.4% |
+| Host · grid · input | Auto chose | Auto | Resident | Share | IQR | Need MB/s | Read MB | Best explicit | Explicit share | Auto / best |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A · 8 · single | uring | 21,525 | 21,565 | 99.89% | 46 | 66.2 | 25.17 | pread 21,615 | 99.92% | 99.59% |
+| A · 8 · loose | pread | 21,327 | 21,528 | 99.02% | 12 | 66.1 | 33.55 | pread 21,382 | 99.08% | 99.74% |
+| A · 8 · indexed | uring | 21,346 | 21,635 | 98.60% | 59 | 66.5 | 25.17 | pread 21,366 | 98.65% | 99.90% |
+| A · 14 · single | uring | 15,086 | 15,182 | 99.37% | 2 | 142.8 | 77.07 | direct 15,097 | 99.39% | 99.92% |
+| A · 14 · loose | direct | 15,103 | 15,133 | 99.81% | 11 | 142.4 | 79.69 | direct 15,118 | 99.90% | 99.90% |
+| A · 14 · indexed | direct | 15,077 | 15,141 | 99.58% | 13 | 142.5 | 80.74 | direct 15,086 | 99.63% | 99.94% |
+| A · 24 · single | uring | 3,033 | 3,040 | 99.78% | 4 | 84.0 | 56.62 | pread 3,032 | 99.79% | 100.01% |
+| A · 24 · loose | direct | 3,040 | 3,042 | 99.94% | 0 | 84.1 | 56.62 | pread 3,034 | 99.78% | 100.21% |
+| A · 24 · indexed | direct | 3,032 | 3,046 | 99.61% | 5 | 84.2 | 56.62 | mmap 3,025 | 99.67% | 100.26% |
+| B · 8 · single | uring | 21,710 | 21,715 | 99.98% | 13 | 66.7 | 25.17 | direct 21,695 | 99.98% | 100.07% |
+| B · 8 · loose | pread | 21,476 | 21,712 | 98.91% | 3 | 66.7 | 33.55 | direct 21,467 | 98.89% | 100.05% |
+| B · 8 · indexed | uring | 21,470 | 21,750 | 98.73% | 10 | 66.8 | 25.17 | uring 21,464 | 98.87% | 100.03% |
+| B · 14 · single | uring | 15,230 | 15,333 | 99.29% | 11 | 144.3 | 77.07 | direct 15,235 | 99.47% | 99.97% |
+| B · 14 · loose | direct | 15,248 | 15,257 | 99.94% | 14 | 143.5 | 79.69 | uring 15,245 | 99.93% | 100.02% |
+| B · 14 · indexed | direct | 15,225 | 15,264 | 99.74% | 13 | 143.6 | 80.74 | uring 15,225 | 99.75% | 100.01% |
+| B · 24 · single | uring | 3,066 | 3,069 | 99.87% | 0 | 84.9 | 56.62 | pread 3,056 | 99.83% | 100.33% |
+| B · 24 · loose | direct | 3,071 | 3,071 | 99.94% | 5 | 84.9 | 56.62 | direct 3,061 | 100.33% | 100.33% |
+| B · 24 · indexed | direct | 3,060 | 3,068 | 99.69% | 5 | 84.8 | 56.62 | direct 3,062 | 100.41% | 99.93% |
+| Ryzen · 8 · single | uring | 22,274 | 22,320 | 99.57% | 148 | 68.6 | 25.17 | uring 22,176 | 99.31% | 100.44% |
+| Ryzen · 8 · loose | pread | 21,307 | 22,218 | 96.73% | 725 | 68.3 | 33.55 | direct 22,036 | 99.28% | 96.69% |
+| Ryzen · 8 · indexed | pread | 21,945 | 22,307 | 98.38% | 668 | 68.5 | 25.17 | uring 21,918 | 98.55% | 100.13% |
+| Ryzen · 14 · single | uring | 15,915 | 16,103 | 99.08% | 172 | 151.5 | 77.07 | direct 16,014 | 99.56% | 99.38% |
+| Ryzen · 14 · loose | direct | 15,852 | 16,080 | 98.79% | 186 | 151.3 | 100.66 | direct 15,969 | 99.17% | 99.27% |
+| Ryzen · 14 · indexed | uring | 16,076 | 16,040 | 100.22% | 83 | 150.9 | 77.07 | pread 15,880 | 98.82% | 101.23% |
+| Ryzen · 24 · single | uring | 4,333 | 4,398 | 99.23% | 72 | 121.6 | 56.62 | direct 4,386 | 100.22% | 98.79% |
+| Ryzen · 24 · loose | direct | 4,322 | 4,376 | 99.60% | 82 | 121.0 | 58.72 | direct 4,373 | 99.76% | 98.83% |
+| Ryzen · 24 · indexed | uring,pread | 4,326 | 4,388 | 99.01% | 41 | 121.3 | 56.62 | direct 4,360 | 99.49% | 99.24% |
+
+The largest shortfall against an explicit reader was 3.31%, on Ryzen
+with four small loose files per step. The
+[first wait](#short-steps-and-cold-starts) accounts for much of the
+elapsed-time difference on that workload.
 
 ### Sustained run on A
 
 Each pass of 12,288 updates covers 49,152 images, 462.42 MB of RGB,
-with the 14 × 14 model. The three timed passes and warmup give 49,152
-updates **per model**. Every input path finished with loss 0.17962202.
-Wait includes host backpressure once the two slots fill.
+with the 14 × 14 model. The warmup and three measured passes give
+49,152 updates **per model for each layout**. Every layout finished
+with loss 0.17962202. Wait gives the median of each pass's p50, p95
+and p99 in µs. It includes backpressure when both slots are busy.
+
+| Input | Auto | Resident | Share | IQR | Need MB/s | Read MB | Wait µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| single | 15,038 | 15,148 | 99.27% | 9 | 142.5 | 462.42 | 4096.5 / 4101.9 / 4103.7 |
+| loose | 15,123 | 15,019 | 100.55% | 24 | 141.3 | 478.15 | 4078.2 / 4179.7 / 4206.4 |
+| indexed | 14,980 | 15,026 | 99.69% | 13 | 141.4 | 484.44 | 4118.8 / 4261.1 / 4335.4 |
 
 ```sh
 build/jepa-batches build 14 4 128 12288 16 3 cold auto
 ```
 
-| Input | Auto | Resident | Share | IQR | Need MB/s | Read MB | Wait µs |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| single | 14,957 | 15,149 | 98.73% | 1 | 142.5 | 462.42 | 4121 / 4131 / 4139 |
-| loose | 15,125 | 15,021 | 100.69% | 1 | 141.3 | 478.15 | 4079 / 4178 / 4196 |
-| indexed | 14,978 | 15,027 | 99.68% | 6 | 141.4 | 484.44 | 4121 / 4277 / 4337 |
-
 ### Grouping
 
-One optimizer step and one disk read are independent units. For
-example, to change just the group size in the short test, run
+One read can supply several consecutive optimizer updates. Changing
+the read size leaves the input order, model batch and number of
+optimizer steps unchanged. The callback waits for a complete group.
+The following runs used five measured passes. A longer wait per
+group can coexist with the same rate per image.
 
 ```sh
 build/jepa-batches build 8 4 64 2048 8 5 cold auto
 build/jepa-batches build 14 4 128 2048 1 5 cold auto
 ```
 
-| Host, grid, input | Steps/read | Auto / resident | Share | Wait µs |
+| Host · grid · input | Steps/read | Auto / resident | Share | Wait µs |
 | --- | ---: | ---: | ---: | ---: |
-| A 8 single | 8 | 21,333 / 21,452 | 99.44% | 1420.3 / 1423.7 / 1428.5 |
-| A 8 loose | 8 | 21,414 / 21,454 | 99.81% | 1419.1 / 1420.3 / 1420.7 |
-| A 8 indexed | 8 | 21,409 / 21,465 | 99.74% | 1418.6 / 1472.1 / 1475.2 |
-| A 14 single | 1 | 14,578 / 15,139 | 96.30% | 265.7 / 267.3 / 267.7 |
-| A 14 loose | 1 | 15,091 / 15,099 | 99.95% | 253.5 / 277.8 / 283.1 |
-| A 14 indexed | 1 | 15,023 / 15,024 | 99.99% | 252.2 / 296.0 / 302.6 |
-| B 8 single | 8 | 21,530 / 21,686 | 99.28% | 1404.0 / 1410.2 / 1417.3 |
-| B 8 loose | 8 | 21,647 / 21,689 | 99.81% | 1398.7 / 1407.5 / 1408.1 |
-| B 8 indexed | 8 | 21,605 / 21,674 | 99.68% | 1405.8 / 1462.5 / 1465.1 |
-| B 14 single | 1 | 14,875 / 15,301 | 97.22% | 257.4 / 265.4 / 266.9 |
-| B 14 loose | 1 | 15,254 / 15,255 | 99.99% | 251.6 / 275.5 / 279.5 |
-| B 14 indexed | 1 | 15,232 / 15,194 | 100.25% | 249.3 / 295.1 / 299.7 |
-| Ryzen 8 single | 8 | 21,748 / 22,118 | 98.33% | 1328.3 / 1540.0 / 1615.4 |
-| Ryzen 8 loose | 8 | 21,797 / 21,815 | 99.92% | 1320.3 / 1550.0 / 1649.8 |
-| Ryzen 8 indexed | 8 | 21,222 / 21,793 | 97.38% | 1324.9 / 1586.9 / 1674.7 |
-| Ryzen 14 single | 1 | 14,965 / 15,811 | 94.65% | 239.7 / 312.5 / 487.3 |
-| Ryzen 14 loose | 1 | 14,737 / 15,935 | 92.48% | 239.0 / 343.1 / 538.4 |
-| Ryzen 14 indexed | 1 | 15,695 / 15,829 | 99.15% | 234.4 / 244.2 / 437.6 |
+| A · 8 · single | 1 | 21,525 / 21,565 | 99.89% | 176.5 / 176.9 / 177.3 |
+| A · 8 · single | 8 | 21,412 / 21,450 | 99.82% | 1417.0 / 1417.6 / 1418.8 |
+| A · 8 · loose | 1 | 21,327 / 21,528 | 99.02% | 180.6 / 181.1 / 181.3 |
+| A · 8 · loose | 8 | 21,409 / 21,453 | 99.79% | 1419.7 / 1420.7 / 1421.2 |
+| A · 8 · indexed | 1 | 21,346 / 21,635 | 98.60% | 180.7 / 181.8 / 234.1 |
+| A · 8 · indexed | 8 | 21,407 / 21,464 | 99.74% | 1418.7 / 1475.0 / 1477.8 |
+| A · 14 · single | 1 | 15,017 / 15,138 | 99.20% | 256.5 / 256.9 / 257.6 |
+| A · 14 · single | 16 | 15,086 / 15,182 | 99.37% | 4082.3 / 4086.3 / 4088.8 |
+| A · 14 · loose | 1 | 15,026 / 15,043 | 99.89% | 253.3 / 281.1 / 286.2 |
+| A · 14 · loose | 16 | 15,103 / 15,133 | 99.81% | 4078.2 / 4177.9 / 4193.8 |
+| A · 14 · indexed | 1 | 15,018 / 15,087 | 99.54% | 253.3 / 297.1 / 309.1 |
+| A · 14 · indexed | 16 | 15,077 / 15,141 | 99.58% | 4085.6 / 4140.1 / 4154.2 |
+| B · 8 · single | 1 | 21,710 / 21,715 | 99.98% | 174.5 / 174.8 / 175.2 |
+| B · 8 · single | 8 | 21,628 / 21,673 | 99.79% | 1400.6 / 1402.8 / 1403.9 |
+| B · 8 · loose | 1 | 21,476 / 21,712 | 98.91% | 177.4 / 181.0 / 181.1 |
+| B · 8 · loose | 8 | 21,644 / 21,688 | 99.79% | 1398.7 / 1407.3 / 1407.7 |
+| B · 8 · indexed | 1 | 21,470 / 21,750 | 98.73% | 178.9 / 181.5 / 228.5 |
+| B · 8 · indexed | 8 | 21,606 / 21,677 | 99.68% | 1405.6 / 1461.4 / 1462.8 |
+| B · 14 · single | 1 | 15,225 / 15,291 | 99.56% | 252.4 / 254.3 / 254.6 |
+| B · 14 · single | 16 | 15,230 / 15,333 | 99.29% | 4040.0 / 4041.8 / 4043.3 |
+| B · 14 · loose | 1 | 15,246 / 15,254 | 99.95% | 250.5 / 275.6 / 279.2 |
+| B · 14 · loose | 16 | 15,248 / 15,257 | 99.94% | 4037.5 / 4148.3 / 4163.6 |
+| B · 14 · indexed | 1 | 15,215 / 15,259 | 99.71% | 249.6 / 295.7 / 300.2 |
+| B · 14 · indexed | 16 | 15,225 / 15,264 | 99.74% | 4044.4 / 4097.1 / 4108.6 |
+| Ryzen · 8 · single | 1 | 22,274 / 22,320 | 99.57% | 164.8 / 165.6 / 169.7 |
+| Ryzen · 8 · single | 8 | 22,101 / 22,357 | 98.84% | 1325.0 / 1327.9 / 1579.0 |
+| Ryzen · 8 · loose | 1 | 21,307 / 22,218 | 96.73% | 164.1 / 169.5 / 209.3 |
+| Ryzen · 8 · loose | 8 | 21,484 / 22,115 | 96.95% | 1316.9 / 1332.6 / 1583.5 |
+| Ryzen · 8 · indexed | 1 | 21,945 / 22,307 | 98.38% | 167.4 / 169.0 / 173.6 |
+| Ryzen · 8 · indexed | 8 | 21,462 / 22,071 | 98.07% | 1324.1 / 1328.7 / 1607.6 |
+| Ryzen · 14 · single | 1 | 15,818 / 16,091 | 98.39% | 234.0 / 235.4 / 241.0 |
+| Ryzen · 14 · single | 16 | 15,915 / 16,103 | 99.08% | 3759.9 / 4033.4 / 4283.1 |
+| Ryzen · 14 · loose | 1 | 15,689 / 16,047 | 97.61% | 232.3 / 300.3 / 361.5 |
+| Ryzen · 14 · loose | 16 | 15,852 / 16,080 | 98.79% | 3767.7 / 4071.9 / 4292.1 |
+| Ryzen · 14 · indexed | 1 | 15,410 / 16,058 | 95.54% | 234.6 / 244.3 / 467.0 |
+| Ryzen · 14 · indexed | 16 | 16,076 / 16,040 | 100.22% | 3758.2 / 3781.3 / 4983.8 |
 
-With one step per read, the single file on Ryzen reached 20,415 images/s
-against 22,127 resident. The best individual method, mmap, reached
-21,467. In the separate device profile, the single-file p99 gap was
-160.3 µs, versus 0.6 µs resident and 2.2 µs for loose images. This
-leaves room to improve small FileWindows transfers. With eight steps
-per read, the single file reached 21,748 images/s against 22,118
-resident (98.33%). This also delays the first callback until eight
-steps of input are ready. Each optimizer update still uses four images.
+### Short steps and cold starts
+
+With one 8 × 8 step per read, the single file on Ryzen previously
+ran at 20,415 images/s versus 22,127 resident (Flywheel `afb5f12`,
+MicroMojo `21b908a`). Its p99 device gap was 160.3 µs against 0.6
+resident. In the current run it reached **22,274 versus 22,320** and
+both p99 gaps were **0.6 µs**. `FileWindows` now rotates two device
+destinations for long pinned scans. A copy completion releases host
+storage while an event after each callback protects the corresponding
+device destination. This lets the next transfer overlap training.
+
+An earlier interleaved comparison on the same machine isolated the
+change. Over 15 cold passes per schedule, the median paired share
+rose from 92.61% to 98.76% and the p99 device gap fell from 186.8
+to 0.6 µs. The corresponding change on A was 95.73% to 99.95% and
+12.8 to 0.7 µs. Those comparisons used a single file only.
+
+The table below repeats the 8 × 8 workload with the source and
+precompiled readers. Each throughput run used seven measured passes
+on local files, with separate five-pass profiles. Cold and warm
+columns give images/s and paired share. Each timing column gives
+**cold / warm** in µs. First wait ends at the first host callback.
+The gap is measured between device steps, so it excludes startup.
+
+| Host · build · input | Steps/read | Cold | Warm | First wait | Gap p99 | Resident gap p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A · src · single | 1 | 21,460 (99.96%) | 21,449 (99.99%) | 110 / 20 | 0.7 / 0.7 | 0.7 / 0.7 |
+| A · src · loose | 1 | 21,231 (98.89%) | 21,236 (98.93%) | 123 / 11 | 1.8 / 1.8 | 0.7 / 0.7 |
+| A · src · indexed | 1 | 21,233 (98.84%) | 21,234 (98.91%) | 83 / 9 | 1.8 / 1.8 | 0.7 / 0.7 |
+| A · src · single | 8 | 21,428 (99.81%) | 21,437 (99.84%) | 212 / 49 | 1.8 / 1.8 | 0.7 / 0.7 |
+| A · src · loose | 8 | 21,456 (99.93%) | 21,434 (99.86%) | 230 / 47 | 1.8 / 1.8 | 0.7 / 0.7 |
+| A · src · indexed | 8 | 21,427 (99.79%) | 21,434 (99.85%) | 273 / 16 | 1.8 / 1.8 | 0.7 / 0.7 |
+| A · pkg · single | 1 | 21,461 (99.96%) | 21,469 (99.99%) | 129 / 23 | 0.7 / 0.7 | 0.7 / 0.7 |
+| A · pkg · loose | 1 | 21,332 (99.37%) | 21,233 (98.93%) | 137 / 12 | 1.8 / 1.8 | 0.7 / 0.7 |
+| A · pkg · indexed | 1 | 21,233 (98.78%) | 21,234 (98.91%) | 84 / 9 | 1.8 / 1.8 | 0.7 / 0.7 |
+| A · pkg · single | 8 | 21,431 (99.81%) | 21,438 (99.86%) | 166 / 45 | 1.8 / 1.8 | 0.7 / 0.7 |
+| A · pkg · loose | 8 | 21,464 (99.97%) | 21,436 (99.85%) | 239 / 41 | 1.8 / 1.8 | 0.7 / 0.7 |
+| A · pkg · indexed | 8 | 21,424 (99.69%) | 21,440 (99.78%) | 280 / 15 | 1.8 / 1.8 | 0.7 / 0.7 |
+| B · src · single | 1 | 21,662 (99.99%) | 21,679 (100.05%) | 119 / 27 | 0.7 / 0.7 | 0.7 / 0.7 |
+| B · src · loose | 1 | 21,462 (98.86%) | 21,446 (98.92%) | 131 / 13 | 1.8 / 1.8 | 0.7 / 0.7 |
+| B · src · indexed | 1 | 21,459 (98.86%) | 21,442 (98.87%) | 99 / 11 | 1.9 / 1.9 | 0.7 / 0.7 |
+| B · src · single | 8 | 21,663 (99.81%) | 21,674 (99.85%) | 159 / 38 | 1.8 / 1.8 | 0.7 / 0.7 |
+| B · src · loose | 8 | 21,665 (99.81%) | 21,675 (99.86%) | 242 / 46 | 1.8 / 1.8 | 0.7 / 0.7 |
+| B · src · indexed | 8 | 21,657 (99.77%) | 21,677 (99.82%) | 277 / 15 | 1.8 / 1.8 | 0.7 / 0.7 |
+| B · pkg · single | 1 | 21,693 (99.97%) | 21,704 (99.99%) | 120 / 17 | 0.7 / 0.7 | 0.7 / 0.7 |
+| B · pkg · loose | 1 | 21,466 (98.88%) | 21,466 (98.92%) | 88 / 14 | 1.8 / 1.8 | 0.7 / 0.7 |
+| B · pkg · indexed | 1 | 21,461 (98.86%) | 21,464 (98.89%) | 92 / 10 | 1.9 / 1.9 | 0.7 / 0.7 |
+| B · pkg · single | 8 | 21,663 (99.82%) | 21,675 (99.86%) | 186 / 38 | 1.8 / 1.8 | 0.7 / 0.7 |
+| B · pkg · loose | 8 | 21,666 (99.80%) | 21,675 (99.86%) | 241 / 39 | 1.8 / 1.8 | 0.7 / 0.7 |
+| B · pkg · indexed | 8 | 21,658 (99.75%) | 21,674 (99.85%) | 296 / 14 | 1.8 / 1.8 | 0.7 / 0.7 |
+| Ryzen · src · single | 1 | 22,206 (99.52%) | 22,341 (99.84%) | 899 / 41 | 0.6 / 0.6 | 0.6 / 0.6 |
+| Ryzen · src · loose | 1 | 21,914 (99.27%) | 22,072 (100.14%) | 488 / 32 | 1.9 / 1.9 | 0.6 / 0.6 |
+| Ryzen · src · indexed | 1 | 21,170 (96.66%) | 22,069 (99.74%) | 14236 / 22 | 1.9 / 1.9 | 0.6 / 0.6 |
+| Ryzen · src · single | 8 | 22,074 (99.31%) | 22,267 (99.88%) | 1576 / 50 | 1.9 / 1.9 | 0.6 / 0.6 |
+| Ryzen · src · loose | 8 | 21,541 (97.41%) | 22,291 (100.91%) | 14215 / 125 | 1.9 / 1.9 | 0.6 / 0.6 |
+| Ryzen · src · indexed | 8 | 21,435 (96.99%) | 22,277 (101.11%) | 14478 / 33 | 1.9 / 1.9 | 0.6 / 0.6 |
+| Ryzen · pkg · single | 1 | 22,104 (98.83%) | 22,298 (99.97%) | 2287 / 35 | 0.6 / 0.6 | 0.6 / 0.6 |
+| Ryzen · pkg · loose | 1 | 21,288 (96.56%) | 22,096 (99.93%) | 14062 / 31 | 1.9 / 1.9 | 0.6 / 0.6 |
+| Ryzen · pkg · indexed | 1 | 21,301 (96.49%) | 22,053 (99.56%) | 14170 / 30 | 1.9 / 1.9 | 0.6 / 0.6 |
+| Ryzen · pkg · single | 8 | 22,167 (99.38%) | 22,257 (99.55%) | 1904 / 51 | 1.9 / 1.9 | 0.6 / 0.6 |
+| Ryzen · pkg · loose | 8 | 22,040 (99.81%) | 22,307 (101.33%) | 3186 / 121 | 1.9 / 1.9 | 0.6 / 0.6 |
+| Ryzen · pkg · indexed | 8 | 21,415 (96.30%) | 22,157 (100.48%) | 15405 / 37 | 1.9 / 1.9 | 0.6 / 0.6 |
+
+On Ryzen a cold run could spend roughly 14 ms waiting for its first
+input and then run close to the resident rate. In the main loose-file
+test the median excess elapsed time was 12.60 ms per pass. The median
+excess first wait was 14.00 ms. Subtracting the initial wait **within
+each pair** left a median difference of 1.96 ms. Medians need not add.
+For the same workload with direct I/O the median first wait difference
+was 0.16 ms, and the total difference was 2.66 ms.
+
+A separate CPU-only test on this filesystem read the first 12 KiB
+of a 24 MiB file after requesting eviction. The median first read
+took 0.30 ms immediately and 14.28 ms after 425 ms of idle time,
+with the same 0.33 MB of storage reads. Forced pread and direct
+I/O showed similar delays after the pause. That isolates a
+storage-path delay without establishing its hardware cause.
 
 ### When to request the next files
 
-On Ryzen the short step left about 179 µs for a group of four loose
-images. The resident run needed only 69 MB/s. Waiting for the previous
-upload to release the host slot before asking the kernel for the next
-files still left the GPU idle. The feed can request those pages earlier
-without writing to the busy slot. For a known sequence of whole files
-it can also advise the next group, within the same depth and file limits.
+A four-image step on Ryzen leaves about 180 µs for the next group.
+Waiting for the previous upload to release the host slot before
+requesting pages can expose extra delay. The feed can request those
+pages earlier, including one following group of whole files, without
+writing to the busy slot.
 
-We isolated that change with three rotations of the three schedules,
-five measured cold passes per block, on the 8 × 8 grid with one step per
-read. Each streamed pass read 33.55 MB for 25.17 MB of useful RGB.
-The wait columns show the medians of the 15 per-pass percentiles.
+The following **earlier** test measured the loose path alone. It
+rotated three schedules three times with five cold passes per block
+on the 8 × 8 grid and one step per read. Each streamed pass read
+33.55 MB for 25.17 MB of useful RGB. The wait columns give the
+medians of 15 per-pass percentiles.
 
 | When the feed advises the kernel | Images/s | Resident | Wait p50 / p95 / p99 µs |
 | --- | ---: | ---: | ---: |
@@ -180,253 +290,224 @@ The wait columns show the medians of the 15 per-pass percentiles.
 | Before the wait, current group only | 21,441 | 22,335 | 166.0 / 198.3 / 251.6 |
 | Before the wait, including one following group | 21,918 | 22,339 | 165.6 / 169.7 / 196.2 |
 
-The median wait changed little. The slower steps improved. In a separate
-three-pass profile the median p99 gap between device steps fell from
-79.8 to 1.9 µs between the first and last schedules. This particular test
-isolates the loose path. Its rates are independent of the full sweep
-above.
+The median wait changed little. The slower steps improved. In a
+separate three-pass profile, the median p99 gap between device steps
+fell from 79.8 to 1.9 µs between the first and last schedules.
 
 ### Host wait and step distributions
 
-These use the original group sizes of 1, 16 and 8 steps. Wait runs from
-the preceding host submission to entry in the callback. A full pipeline
-can spend nearly a whole group waiting for a slot. Host step includes that wait in the
-first submission of the group. Δ is the signed time per step relative
-to resident, derived from the two fully drained rates. CPU is process
-time in core equivalents. Setup is the original reader and transfer setup.
+These measurements use the main group sizes of 1, 16 and 8 steps.
+Wait runs from the preceding host submission to entry in the callback.
+A full pipeline can spend nearly a whole group waiting for a slot.
+Host step includes that wait in the first submission of the group.
+Δ is the median streamed minus resident elapsed time per optimizer step,
+including the final drain. CPU is process time in core equivalents.
+Setup is the original reader and transfer setup.
 
 All distribution cells are medians of per-pass p50 / p95 / p99, in µs.
 For groups with fewer than 100 observations per pass we omit p99.
-This also applies to the preparation times for the two replicas below.
 
-| Host, grid, input | Setup ms | Wait µs | Host step µs | Δ µs | CPU |
+| Host · grid · input | Setup ms | Wait µs | Host step µs | Δ µs | CPU |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| A 8 single | 0.23 | 184 / 197 / 200 | 194 / 207 / 211 | +8.3 | 1.00 |
-| A 8 loose | 2.70 | 181 / 181 / 181 | 190 / 191 / 191 | +1.3 | 1.00 |
-| A 8 indexed | 2.44 | 181 / 182 / 230 | 190 / 191 / 240 | +2.4 | 1.00 |
-| A 14 single | 0.43 | 4106 / 4116 / 4117 | 10 / 4108 / 4125 | +3.2 | 1.03 |
-| A 14 loose | 2.55 | 4075 / 4178 / 4192 | 9 / 4071 / 4099 | +0.3 | 0.96 |
-| A 14 indexed | 2.30 | 4087 / 4137 / 4149 | 9 / 4061 / 4128 | +1.0 | 0.90 |
-| A 24 single | 0.42 | 10508 / 10517 | 10 / 10521 / 10527 | +7.4 | 1.02 |
-| A 24 loose | 2.40 | 10455 / 10521 | 9 / 10475 / 10513 | -1.7 | 0.98 |
-| A 24 indexed | 2.23 | 10456 / 10487 | 9 / 10471 / 10491 | +3.3 | 0.98 |
-| B 8 single | 0.23 | 182 / 197 / 197 | 192 / 207 / 208 | +8.3 | 1.00 |
-| B 8 loose | 2.86 | 178 / 181 / 181 | 188 / 191 / 191 | +2.0 | 1.00 |
-| B 8 indexed | 2.60 | 179 / 182 / 229 | 189 / 191 / 239 | +2.1 | 1.00 |
-| B 14 single | 0.43 | 4064 / 4078 / 4079 | 10 / 4067 / 4080 | +3.0 | 1.03 |
-| B 14 loose | 2.82 | 4041 / 4134 / 4155 | 9 / 4036 / 4066 | +0.3 | 0.96 |
-| B 14 indexed | 2.52 | 4044 / 4101 / 4116 | 9 / 4028 / 4095 | +0.9 | 0.90 |
-| B 24 single | 0.41 | 10392 / 10405 | 10 / 10404 / 10411 | +6.0 | 1.02 |
-| B 24 loose | 2.92 | 10313 / 10388 | 9 / 10340 / 10386 | -2.5 | 0.98 |
-| B 24 indexed | 2.50 | 10387 / 10414 | 9 / 10401 / 10422 | -0.8 | 0.98 |
-| Ryzen 8 single | 0.22 | 170 / 180 / 388 | 185 / 196 / 403 | +15.2 | 0.96 |
-| Ryzen 8 loose | 5.39 | 165 / 170 / 198 | 182 / 190 / 219 | -0.2 | 0.96 |
-| Ryzen 8 indexed | 4.80 | 167 / 169 / 378 | 181 / 186 / 391 | +8.7 | 0.96 |
-| Ryzen 14 single | 0.62 | 3785 / 4255 / 4335 | 14 / 3790 / 3826 | +7.1 | 1.01 |
-| Ryzen 14 loose | 5.40 | 3765 / 4356 / 4529 | 13 / 3669 / 4003 | +1.2 | 0.94 |
-| Ryzen 14 indexed | 4.64 | 3736 / 4336 / 5120 | 13 / 3740 / 3961 | +6.4 | 0.97 |
-| Ryzen 24 single | 0.78 | 7163 / 8010 | 14 / 7190 / 7782 | +0.7 | 0.98 |
-| Ryzen 24 loose | 5.19 | 7163 / 8054 | 13 / 7228 / 7826 | +8.0 | 0.91 |
-| Ryzen 24 indexed | 4.96 | 7188 / 8221 | 13 / 7213 / 8169 | +32.7 | 0.97 |
+| A · 8 · single | 0.23 | 176.5 / 176.9 / 177.3 | 186.1 / 186.7 / 187.3 | +0.21 | 1.00 |
+| A · 8 · loose | 1.86 | 180.6 / 181.1 / 181.3 | 190.3 / 190.8 / 191.3 | +1.84 | 1.00 |
+| A · 8 · indexed | 1.43 | 180.7 / 181.8 / 234.1 | 190.3 / 191.5 / 244.2 | +2.62 | 1.00 |
+| A · 14 · single | 0.57 | 4082.3 / 4086.3 / 4088.8 | 9.3 / 4092.3 / 4097.6 | +1.67 | 1.03 |
+| A · 14 · loose | 1.60 | 4078.2 / 4177.9 / 4193.8 | 9.4 / 4074.6 / 4102.1 | +0.51 | 0.96 |
+| A · 14 · indexed | 1.42 | 4085.6 / 4140.1 / 4154.2 | 9.4 / 4067.7 / 4133.4 | +1.12 | 0.90 |
+| A · 24 · single | 0.38 | 10458.8 / 10469.6 | 9.4 / 10474.0 / 10479.8 | +2.91 | 1.02 |
+| A · 24 · loose | 1.58 | 10446.3 / 10513.7 | 9.4 / 10465.0 / 10508.8 | +0.74 | 0.98 |
+| A · 24 · indexed | 1.40 | 10464.9 / 10501.2 | 9.3 / 10481.8 / 10501.2 | +5.11 | 0.98 |
+| B · 8 · single | 0.23 | 174.5 / 174.8 / 175.2 | 184.3 / 184.7 / 185.4 | +0.03 | 1.00 |
+| B · 8 · loose | 1.67 | 177.4 / 181.0 / 181.1 | 188.2 / 190.8 / 191.1 | +2.03 | 1.00 |
+| B · 8 · indexed | 1.52 | 178.9 / 181.5 / 228.5 | 188.8 / 191.2 / 238.7 | +2.36 | 1.00 |
+| B · 14 · single | 0.41 | 4040.0 / 4041.8 / 4043.3 | 9.5 / 4050.9 / 4054.2 | +1.87 | 1.03 |
+| B · 14 · loose | 1.65 | 4037.5 / 4148.3 / 4163.6 | 9.5 / 4028.7 / 4065.2 | +0.16 | 0.96 |
+| B · 14 · indexed | 1.41 | 4044.4 / 4097.1 / 4108.6 | 9.5 / 4019.6 / 4091.5 | +0.67 | 0.90 |
+| B · 24 · single | 0.41 | 10345.4 / 10355.6 | 9.5 / 10359.5 / 10367.1 | +1.70 | 1.02 |
+| B · 24 · loose | 1.63 | 10333.3 / 10398.3 | 9.4 / 10355.3 / 10398.6 | +0.79 | 0.98 |
+| B · 24 · indexed | 1.47 | 10385.5 / 10418.6 | 9.5 / 10399.3 / 10426.6 | +4.08 | 0.98 |
+| Ryzen · 8 · single | 0.31 | 164.8 / 165.6 / 169.7 | 178.1 / 180.9 / 185.7 | +0.77 | 0.99 |
+| Ryzen · 8 · loose | 1.30 | 164.1 / 169.5 / 209.3 | 181.6 / 189.5 / 230.1 | +6.15 | 0.93 |
+| Ryzen · 8 · indexed | 1.09 | 167.4 / 169.0 / 173.6 | 180.9 / 184.4 / 190.5 | +2.95 | 0.99 |
+| Ryzen · 14 · single | 0.62 | 3759.9 / 4033.4 / 4283.1 | 12.4 / 3772.1 / 3783.1 | +2.31 | 1.01 |
+| Ryzen · 14 · loose | 1.44 | 3767.7 / 4071.9 / 4292.1 | 12.4 / 3685.4 / 3956.6 | +3.06 | 0.94 |
+| Ryzen · 14 · indexed | 1.11 | 3758.2 / 3781.3 / 4983.8 | 12.3 / 3763.1 / 3787.2 | -0.55 | 0.99 |
+| Ryzen · 24 · single | 0.72 | 7137.8 / 7652.0 | 12.5 / 7158.1 / 7175.6 | +7.03 | 1.00 |
+| Ryzen · 24 · loose | 1.25 | 7183.9 / 7644.5 | 12.5 / 7248.5 / 7624.5 | +3.71 | 0.90 |
+| Ryzen · 24 · indexed | 1.09 | 7165.5 / 7774.5 | 12.5 / 7185.8 / 7702.6 | +9.09 | 0.98 |
+
+First submit includes first wait and the first update submission.
+Drain starts at the last update submission and ends when the
+synchronized loop returns. All four columns are medians in µs.
+A resident run can enqueue many steps before the GPU finishes them.
+A longer drain on that side is consistent with the shorter waits
+between its host submissions.
+
+| Host · grid · input | First wait | First submit | Drain | Resident drain |
+| --- | ---: | ---: | ---: | ---: |
+| A · 8 · single | 130.6 | 151.0 | 375.2 | 31533.6 |
+| A · 8 · loose | 115.1 | 131.5 | 734.7 | 31564.3 |
+| A · 8 · indexed | 90.6 | 106.2 | 729.2 | 31447.6 |
+| A · 14 · single | 472.4 | 494.3 | 8333.5 | 44798.3 |
+| A · 14 · loose | 740.9 | 758.7 | 16349.5 | 44940.9 |
+| A · 14 · indexed | 630.2 | 643.9 | 16240.5 | 44914.1 |
+| A · 24 · single | 734.1 | 764.4 | 21017.6 | 223690.5 |
+| A · 24 · loose | 286.9 | 301.0 | 41757.3 | 223620.5 |
+| A · 24 · indexed | 277.5 | 292.2 | 41830.5 | 223281.3 |
+| B · 8 · single | 104.6 | 121.1 | 371.5 | 31318.4 |
+| B · 8 · loose | 119.7 | 138.7 | 726.3 | 31320.5 |
+| B · 8 · indexed | 90.5 | 105.2 | 729.8 | 31259.3 |
+| B · 14 · single | 507.3 | 538.7 | 8248.5 | 44355.4 |
+| B · 14 · loose | 441.9 | 459.3 | 16195.9 | 44572.3 |
+| B · 14 · indexed | 565.6 | 581.0 | 16060.8 | 44547.8 |
+| B · 24 · single | 744.4 | 776.6 | 20795.2 | 221579.5 |
+| B · 24 · loose | 350.5 | 374.0 | 41352.9 | 221464.8 |
+| B · 24 · indexed | 293.8 | 310.9 | 41534.3 | 221840.5 |
+| Ryzen · 8 · single | 1651.1 | 1680.4 | 362.9 | 30278.9 |
+| Ryzen · 8 · loose | 14000.5 | 14040.1 | 695.6 | 30495.5 |
+| Ryzen · 8 · indexed | 1233.4 | 1261.9 | 693.6 | 30826.8 |
+| Ryzen · 14 · single | 2824.7 | 2859.6 | 7751.9 | 42507.6 |
+| Ryzen · 14 · loose | 2580.0 | 2620.9 | 14456.8 | 42622.5 |
+| Ryzen · 14 · indexed | 2149.8 | 2195.8 | 15548.0 | 42673.2 |
+| Ryzen · 24 · single | 2772.5 | 2809.2 | 14428.8 | 155231.1 |
+| Ryzen · 24 · loose | 2129.3 | 2181.6 | 27370.8 | 155445.2 |
+| Ryzen · 24 · indexed | 4827.0 | 4862.2 | 29520.6 | 155198.3 |
 
 ### Device time and gaps
 
-These are separate three-pass profile runs with the same inputs.
-The device step is the interval between consecutive step completions.
-Gap is from the preceding end stamp to the next start, including
+These are separate three-pass profiles of the same workloads.
+Device step measures the interval between consecutive completions.
+Gap runs from the preceding end stamp to the next start. It includes
 transfer dependencies, host launch delays and the probes themselves.
-Compare to the corresponding resident gap. The difference is a measure
-of exposed delay, with no attempt to attribute all of it to storage.
+Compare to the corresponding resident gap. The difference measures
+exposed delay and cannot attribute all of it to storage.
 
-| Host, grid, input | Step | Resident step | Gap | Resident gap |
+| Host · grid · input | Step | Resident step | Gap | Resident gap |
 | --- | ---: | ---: | ---: | ---: |
-| A 8 single | 194.6 / 200.7 / 200.8 | 188.4 / 188.5 / 188.5 | 8.1 / 12.8 / 12.9 | 0.6 / 0.7 / 0.7 |
-| A 8 loose | 188.4 / 188.5 / 189.4 | 188.4 / 188.5 / 189.4 | 1.7 / 1.8 / 1.8 | 0.6 / 0.7 / 0.7 |
-| A 8 indexed | 188.4 / 188.5 / 189.4 | 188.4 / 188.5 / 188.5 | 1.8 / 1.8 / 1.8 | 0.6 / 0.7 / 0.7 |
-| A 14 single | 264.3 / 291.0 / 300.1 | 264.1 / 264.3 / 266.1 | 0.6 / 26.3 / 34.5 | 0.6 / 0.7 / 0.7 |
-| A 14 loose | 264.2 / 266.1 / 275.3 | 264.2 / 266.2 / 267.1 | 0.6 / 1.0 / 6.3 | 0.6 / 0.7 / 0.7 |
-| A 14 indexed | 264.2 / 266.2 / 275.3 | 266.2 / 266.3 / 268.3 | 0.6 / 1.0 / 6.4 | 0.6 / 0.7 / 0.7 |
-| A 24 single | 1324.3 / 1366.3 / 1371.9 | 1322.5 / 1326.1 / 1327.4 | 1.1 / 39.2 / 45.6 | 1.0 / 1.1 / 1.2 |
-| A 24 loose | 1321.7 / 1325.9 / 1328.1 | 1322.0 / 1325.1 / 1326.4 | 1.1 / 3.0 / 3.5 | 1.0 / 1.1 / 1.2 |
-| A 24 indexed | 1325.4 / 1329.8 / 1332.2 | 1324.8 / 1328.7 / 1330.3 | 1.1 / 2.6 / 3.3 | 1.0 / 1.1 / 1.2 |
-| B 8 single | 192.5 / 194.6 / 196.6 | 186.4 / 186.5 / 187.4 | 8.1 / 8.8 / 10.8 | 0.6 / 0.6 / 0.7 |
-| B 8 loose | 186.4 / 186.4 / 187.4 | 186.4 / 186.4 / 186.5 | 1.8 / 1.8 / 1.8 | 0.6 / 0.6 / 0.7 |
-| B 8 indexed | 186.4 / 186.5 / 187.4 | 186.4 / 186.4 / 186.5 | 1.8 / 1.8 / 1.9 | 0.6 / 0.6 / 0.7 |
-| B 14 single | 262.2 / 290.7 / 298.0 | 262.0 / 262.2 / 263.0 | 0.6 / 26.4 / 34.7 | 0.6 / 0.6 / 0.6 |
-| B 14 loose | 262.1 / 263.2 / 265.3 | 262.1 / 263.2 / 264.2 | 0.6 / 1.0 / 1.0 | 0.6 / 0.6 / 0.6 |
-| B 14 indexed | 262.1 / 263.2 / 266.3 | 264.1 / 264.3 / 265.1 | 0.6 / 1.0 / 1.0 | 0.6 / 0.6 / 0.6 |
-| B 24 single | 1311.9 / 1351.9 / 1356.6 | 1310.6 / 1313.5 / 1314.1 | 1.1 / 38.0 / 45.6 | 1.0 / 1.1 / 1.2 |
-| B 24 loose | 1309.6 / 1313.8 / 1315.1 | 1312.0 / 1314.7 / 1315.8 | 1.1 / 1.6 / 2.1 | 1.0 / 1.1 / 1.2 |
-| B 24 indexed | 1310.2 / 1313.1 / 1314.7 | 1307.8 / 1310.7 / 1311.6 | 1.0 / 1.9 / 2.1 | 1.0 / 1.1 / 1.2 |
-| Ryzen 8 single | 188.4 / 192.5 / 341.1 | 180.2 / 181.2 / 181.3 | 8.8 / 12.9 / 160.3 | 0.6 / 0.6 / 0.6 |
-| Ryzen 8 loose | 180.2 / 180.3 / 452.3 | 181.8 / 182.3 / 337.4 | 1.8 / 1.9 / 2.2 | 0.6 / 0.6 / 0.6 |
-| Ryzen 8 indexed | 180.2 / 180.3 / 181.3 | 180.3 / 181.3 / 370.0 | 1.8 / 1.9 / 1.9 | 0.6 / 0.6 / 0.6 |
-| Ryzen 14 single | 249.9 / 285.6 / 289.7 | 249.9 / 250.9 / 469.5 | 0.6 / 35.4 / 38.1 | 0.6 / 0.6 / 0.6 |
-| Ryzen 14 loose | 249.9 / 252.9 / 515.1 | 249.9 / 250.0 / 511.6 | 0.6 / 1.5 / 1.6 | 0.6 / 0.6 / 0.6 |
-| Ryzen 14 indexed | 249.9 / 253.0 / 555.6 | 249.9 / 250.9 / 520.6 | 0.6 / 1.5 / 1.6 | 0.6 / 0.6 / 0.6 |
-| Ryzen 24 single | 908.9 / 958.2 / 1235.9 | 908.6 / 1240.6 / 1298.1 | 1.0 / 45.8 / 47.7 | 1.0 / 1.1 / 1.3 |
-| Ryzen 24 loose | 908.2 / 1237.0 / 1293.3 | 906.0 / 1159.7 / 1264.1 | 1.0 / 2.5 / 4.8 | 1.0 / 1.1 / 1.2 |
-| Ryzen 24 indexed | 909.5 / 1250.7 / 1299.8 | 908.0 / 1161.0 / 1286.3 | 1.0 / 2.7 / 3.2 | 1.0 / 1.1 / 1.2 |
+| A · 8 · single | 188.4 / 188.5 / 188.5 | 188.4 / 188.5 / 188.5 | 0.6 / 0.7 / 0.7 | 0.6 / 0.7 / 0.7 |
+| A · 8 · loose | 188.4 / 188.5 / 189.4 | 188.4 / 188.5 / 189.4 | 1.7 / 1.8 / 1.8 | 0.6 / 0.7 / 0.7 |
+| A · 8 · indexed | 188.4 / 188.5 / 188.5 | 188.4 / 188.5 / 188.5 | 1.8 / 1.8 / 1.8 | 0.6 / 0.7 / 0.7 |
+| A · 14 · single | 264.4 / 268.3 / 271.3 | 264.2 / 264.3 / 266.1 | 0.6 / 1.0 / 3.0 | 0.6 / 0.7 / 0.7 |
+| A · 14 · loose | 264.2 / 266.2 / 276.4 | 264.2 / 266.2 / 267.1 | 0.6 / 1.0 / 6.3 | 0.6 / 0.7 / 0.7 |
+| A · 14 · indexed | 264.2 / 266.3 / 277.4 | 266.2 / 266.3 / 268.1 | 0.6 / 1.0 / 6.2 | 0.6 / 0.7 / 0.7 |
+| A · 24 · single | 1324.5 / 1329.5 / 1331.8 | 1322.9 / 1326.2 / 1327.3 | 1.1 / 2.8 / 3.1 | 1.0 / 1.1 / 1.2 |
+| A · 24 · loose | 1323.3 / 1327.4 / 1328.9 | 1323.2 / 1326.8 / 1328.3 | 1.0 / 2.9 / 3.8 | 1.0 / 1.1 / 1.2 |
+| A · 24 · indexed | 1324.8 / 1329.0 / 1330.5 | 1322.1 / 1324.8 / 1326.1 | 1.0 / 2.2 / 3.3 | 1.0 / 1.1 / 1.2 |
+| B · 8 · single | 186.4 / 186.5 / 187.4 | 186.4 / 186.4 / 187.4 | 0.6 / 0.6 / 0.7 | 0.6 / 0.6 / 0.7 |
+| B · 8 · loose | 186.4 / 186.4 / 187.4 | 186.4 / 186.4 / 187.4 | 1.8 / 1.8 / 1.8 | 0.6 / 0.6 / 0.7 |
+| B · 8 · indexed | 186.4 / 186.5 / 187.4 | 186.4 / 186.4 / 187.4 | 1.8 / 1.8 / 1.9 | 0.6 / 0.6 / 0.7 |
+| B · 14 · single | 262.2 / 264.2 / 267.3 | 261.1 / 262.2 / 263.0 | 0.6 / 1.0 / 1.9 | 0.6 / 0.6 / 0.6 |
+| B · 14 · loose | 262.1 / 263.2 / 265.3 | 262.1 / 263.2 / 264.2 | 0.6 / 1.0 / 1.0 | 0.6 / 0.6 / 0.6 |
+| B · 14 · indexed | 262.1 / 263.3 / 266.3 | 264.1 / 264.3 / 264.3 | 0.6 / 1.0 / 1.0 | 0.6 / 0.6 / 0.6 |
+| B · 24 · single | 1311.5 / 1316.4 / 1318.0 | 1310.7 / 1313.5 / 1314.2 | 1.1 / 2.9 / 3.1 | 1.0 / 1.1 / 1.2 |
+| B · 24 · loose | 1310.1 / 1314.1 / 1315.6 | 1310.0 / 1312.7 / 1313.7 | 1.0 / 3.0 / 3.8 | 1.0 / 1.1 / 1.2 |
+| B · 24 · indexed | 1311.6 / 1315.4 / 1316.4 | 1308.9 / 1311.4 / 1312.6 | 1.0 / 2.2 / 3.1 | 1.0 / 1.1 / 1.2 |
+| Ryzen · 8 · single | 180.2 / 181.2 / 181.3 | 180.2 / 180.3 / 181.3 | 0.6 / 0.6 / 0.6 | 0.6 / 0.6 / 0.6 |
+| Ryzen · 8 · loose | 180.2 / 180.3 / 180.4 | 181.1 / 182.3 / 182.4 | 1.8 / 1.9 / 1.9 | 0.6 / 0.6 / 0.6 |
+| Ryzen · 8 · indexed | 180.2 / 180.3 / 181.3 | 180.3 / 181.2 / 402.4 | 1.8 / 1.9 / 1.9 | 0.6 / 0.6 / 0.6 |
+| Ryzen · 14 · single | 249.9 / 249.9 / 250.0 | 249.9 / 249.9 / 250.9 | 0.6 / 1.5 / 1.6 | 0.6 / 0.6 / 0.6 |
+| Ryzen · 14 · loose | 249.9 / 250.0 / 251.9 | 249.9 / 249.9 / 250.0 | 0.6 / 1.5 / 1.6 | 0.6 / 0.6 / 0.6 |
+| Ryzen · 14 · indexed | 249.9 / 250.8 / 253.0 | 249.9 / 249.9 / 250.8 | 0.6 / 1.5 / 1.6 | 0.6 / 0.6 / 0.6 |
+| Ryzen · 24 · single | 909.6 / 913.8 / 915.9 | 910.6 / 914.0 / 1214.7 | 1.0 / 2.0 / 2.4 | 1.0 / 1.1 / 1.2 |
+| Ryzen · 24 · loose | 907.9 / 918.5 / 1226.2 | 909.8 / 912.5 / 1211.7 | 1.0 / 1.9 / 2.9 | 1.0 / 1.1 / 1.2 |
+| Ryzen · 24 · indexed | 907.0 / 914.6 / 1224.1 | 908.9 / 911.7 / 1211.6 | 1.0 / 1.8 / 3.2 | 1.0 / 1.1 / 1.3 |
 
-In an earlier 14 × 14 test on A with four steps per read, ordering a
-second upload stream with events reduced the indexed p95 gap from
-20.16 to 3.02 µs. The streamed rate rose from 14,907 to 15,090 images/s
-against 15,142 resident. Even the slower single-GPU link in these tests
-moved 27.8 GB/s from registered memory in a bulk copy. A 142 MB/s
-stream uses about 0.5% of that rate. Individual copy and launch
-latencies, the cost of file opens and when the CPU can start the next
-group matter more here than peak link bandwidth.
+Even the slowest of the three bulk registered-memory controls moved
+27.34 GB/s from host to GPU. The 142 MB/s sustained input requirement
+uses about 0.5% of that rate. The cost of opening files, when a copy
+can start, and the time before the next group is ready matter more
+here than peak link bandwidth.
 
-## Two physical devices
+### Precompiled readers
 
-Two GPULab allocations used eight CPU threads and 32 GiB of RAM
-each. Both had distinct devices with host-staged gradient exchange.
-Neither exercised a peer link. Kernel io_uring setup returned EPERM.
-Auto used pread with bounded read-ahead on cold scattered inputs.
-Requiring a queue reported the failure.
+We precompiled Flywheel and io_uring on A and transferred the same
+`.mojoc` files to all three machines. Each host compiled the consumer
+against those packages in a directory with no Flywheel or io_uring
+source. We repeated the main auto cases, five passes per row. IQR
+here refers to the paired share in percentage points. The last column
+compares streamed medians from the two builds. As in the short-step
+comparison these are separate processes, subject to different cold
+starts and clocks.
 
-The 4500 runs used two RTX PRO 4500 Blackwell cards, Flywheel `0e4da1f`
-and MicroMojo `21b908a`. The A100 runs used two A100 80 GB PCIe cards
-and the earlier `08692aa` / `0ce1a80` pair. All used io_uring `64aeba9`.
-The 4500 package rows use both precompiled Mojo packages on the worker.
-Both physical pairs predate Flywheel `afb5f12`. Only the one-GPU runs,
-including the two-context controls below, cover the later read-ahead
-change. The replica code uses `prepare` for one group at a time.
-
-Each GPU checks its own disjoint input bytes against global positions
-and matches its resident replica after weighted gradient averaging.
-Both replicas also agree on updated parameters. A separate 37-step
-global batch of five exercised the uneven split of two and three
-images with a short last group. Both sides matched through 111 updates
-including warmup.
-
-The 8 × 8 test uses a global batch of four for 1,024 steps. The
-14 × 14 and 24 × 24 tests use eight images for 512 and 192 steps.
-**2×** repeats the 14 × 14 test at 1,024 steps. On the 4500 we read four steps
-at a time on the small grid and two on the larger grids. G8 and the earlier
-A100 throughput tests use eight steps per read. All rates count images across
-both devices.
-
-```sh
-build/jepa-batch-pair build 8 4 64 1024 5 cold auto
-build/jepa-batch-pair build 14 8 128 512 5 cold auto
-build/jepa-batch-pair build 14 8 128 512 5 cold auto --group=8
-build/jepa-batch-pair /dev/shm 14 8 128 512 5 warm auto
-build/jepa-batch-pair build 24 8 384 192 5 cold auto
-build/jepa-batch-pair build 14 8 128 1024 5 cold auto
-build/jepa-batch-pair build 14 8 128 512 3 cold auto --profile
-```
-
-### Evicted worker files
-
-These are five measured passes on **overlay storage** with process
-storage counters. The backing device was not independently identified.
-Only the single-GPU tests above establish local NVMe performance.
-
-| Device, grid, input | Auto | Resident | Share | IQR | Need MB/s | Read MB |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4500 14 loose | 24,065 | 24,401 | 98.62% | 190 | 229.6 | 50.33 |
-| 4500 14 indexed | 24,150 | 24,371 | 99.09% | 53 | 229.3 | 38.54 |
-| 4500 8 loose | 16,108 | 16,329 | 98.65% | 18 | 50.2 | 16.78 |
-| 4500 8 indexed | 16,133 | 16,365 | 98.58% | 17 | 50.3 | 12.58 |
-| 4500 24 loose | 4,750 | 4,729 | 100.46% | 4 | 130.7 | 44.04 |
-| 4500 24 indexed | 4,726 | 4,704 | 100.46% | 24 | 130.0 | 42.47 |
-| 4500 14 loose 2× | 23,688 | 24,221 | 97.80% | 67 | 227.9 | 100.66 |
-| 4500 14 indexed 2× | 24,073 | 24,213 | 99.42% | 62 | 227.8 | 77.07 |
-| A100 14 loose | 11,103 | 11,241 | 98.77% | 116 | 105.8 | 50.33 |
-| A100 14 indexed | 11,181 | 11,264 | 99.26% | 6 | 106.0 | 38.54 |
-| 4500 pkg 14 loose G2 | 23,832 | 24,420 | 97.59% | 52 | 229.7 | 50.33 |
-| 4500 pkg 14 indexed G2 | 24,087 | 24,326 | 99.02% | 10 | 228.9 | 38.54 |
-| 4500 pkg 14 loose G8 | 22,895 | 24,353 | 94.02% | 172 | 229.1 | 50.33 |
-| 4500 pkg 14 indexed G8 | 23,867 | 24,347 | 98.03% | 43 | 229.1 | 38.54 |
-
-On the 4500, preparing too large a read during backward can delay
-the exchange. In the 24 × 24 trial, a preparation took about 3.17 ms
-against a step budget near 1.68 ms. Limiting the default to eight
-images per replica per group brought typical preparation below 0.1 ms.
-The package rows above compare group sizes of two and eight for the
-14 × 14 model on the same worker.
-
-### Cached worker files
-
-These 14 × 14 controls used tmpfs. The disk counter stayed at zero.
-
-| Device, grid, input | Auto / resident | Share | Read MB |
-| --- | ---: | ---: | ---: |
-| 4500 14 loose | 24,139 / 24,333 | 99.20% | 0.00 |
-| 4500 14 indexed | 24,134 / 24,331 | 99.19% | 0.00 |
-| A100 14 loose | 11,262 / 11,198 | 100.57% | 0.00 |
-| A100 14 indexed | 11,317 / 11,239 | 100.69% | 0.00 |
-
-### Explicit controls on the 4500
-
-The entries give aggregate images/s. A dash means the method was not
-timed. The available methods in this container exclude queued reads.
-
-| Grid, input, cache | Auto | pread | mmap |
-| --- | ---: | ---: | ---: |
-| 4500 14 loose cold | 24,065 | 23,463 | 22,793 |
-| 4500 14 indexed cold | 24,150 | 24,098 | 23,997 |
-| 4500 14 loose warm | 24,139 | 24,092 | 24,118 |
-| 4500 14 indexed warm | 24,134 | 24,093 | 24,042 |
-| 4500 8 loose cold | 16,108 | 15,857 | — |
-| 4500 8 indexed cold | 16,133 | 16,125 | — |
-| 4500 24 loose cold | 4,750 | 4,722 | — |
-| 4500 24 indexed cold | 4,726 | 4,702 | — |
-
-### Replica stalls
-
-Preparation times include any storage wait that could run while the
-previous group was executing. The host step includes the exchange and
-optimizer launches. Each device profile uses the GPU’s own clock. All times are µs.
-
-| Device, grid, input | Host step | Prep 0 | Prep 1 |
-| --- | ---: | ---: | ---: |
-| 4500 14 loose | 330.5 / 336.3 / 391.3 | 58.6 / 69.9 / 298.3 | 58.5 / 71.9 / 170.0 |
-| 4500 14 indexed | 330.4 / 335.1 / 336.5 | 8.4 / 85.7 / 92.8 | 9.8 / 79.4 / 88.1 |
-| 4500 8 loose | 246.4 / 254.6 / 260.1 | 37.7 / 46.0 / 117.6 | 37.7 / 44.1 / 92.1 |
-| 4500 8 indexed | 246.0 / 253.6 / 256.0 | 4.0 / 32.6 / 33.8 | 3.9 / 31.7 / 34.8 |
-| 4500 24 loose | 1685.7 / 1707.7 / 1715.4 | 96.4 / 323.8 | 93.6 / 276.1 |
-| 4500 24 indexed | 1691.6 / 1714.0 / 1719.7 | 23.5 / 118.4 | 23.7 / 114.6 |
-| 4500 14 loose 2× | 333.4 / 353.6 / 423.6 | 64.7 / 270.3 / 335.9 | 63.9 / 154.1 / 306.5 |
-| 4500 14 indexed 2× | 332.1 / 336.6 / 339.2 | 8.7 / 108.1 / 113.1 | 10.0 / 103.6 / 111.9 |
-| A100 14 loose | 710.6 / 754.2 / 801.3 | 487.5 / 533.8 | 477.9 / 512.3 |
-| A100 14 indexed | 710.8 / 743.1 / 748.8 | 323.2 / 364.0 | 232.5 / 267.8 |
-| 4500 pkg 14 loose G2 | 331.5 / 366.4 / 403.3 | 60.1 / 296.5 / 308.9 | 59.4 / 236.9 / 295.9 |
-| 4500 pkg 14 indexed G2 | 331.6 / 336.2 / 339.6 | 8.7 / 88.8 / 94.0 | 9.9 / 79.6 / 89.3 |
-| 4500 pkg 14 loose G8 | 328.5 / 411.0 / 864.5 | 258.1 / 740.5 | 235.8 / 636.2 |
-| 4500 pkg 14 indexed G8 | 328.5 / 344.2 / 348.0 | 105.4 / 193.7 | 39.9 / 121.2 |
-
-| Device, grid, input, rank | Step | Resident step | Gap | Resident gap |
-| --- | ---: | ---: | ---: | ---: |
-| 4500 14 loose 0 | 337.4 / 343.9 / 393.3 | 334.6 / 337.2 / 339.4 | 7.9 / 10.3 / 10.9 | 3.6 / 4.8 / 5.0 |
-| 4500 14 loose 1 | 337.2 / 343.9 / 393.8 | 334.6 / 337.3 / 340.4 | 11.0 / 14.0 / 15.4 | 6.9 / 8.5 / 8.7 |
-| 4500 14 indexed 0 | 337.0 / 341.7 / 344.2 | 335.0 / 337.4 / 340.0 | 5.2 / 10.1 / 10.4 | 3.6 / 4.8 / 4.9 |
-| 4500 14 indexed 1 | 337.0 / 341.5 / 344.7 | 335.0 / 337.7 / 340.5 | 9.2 / 13.6 / 14.4 | 7.0 / 8.5 / 8.7 |
-| 4500 8 loose 0 | 251.9 / 259.5 / 264.2 | 250.7 / 252.8 / 255.5 | 3.5 / 10.4 / 12.1 | 3.3 / 3.6 / 4.0 |
-| 4500 8 loose 1 | 252.0 / 259.8 / 264.4 | 250.7 / 252.9 / 255.8 | 7.6 / 14.4 / 15.9 | 7.4 / 7.7 / 8.0 |
-| 4500 8 indexed 0 | 252.6 / 259.2 / 261.4 | 251.0 / 254.5 / 256.1 | 3.4 / 10.0 / 11.0 | 3.3 / 3.7 / 4.6 |
-| 4500 8 indexed 1 | 252.6 / 259.1 / 261.4 | 251.0 / 254.6 / 256.1 | 7.5 / 13.9 / 14.7 | 7.4 / 7.8 / 8.3 |
-| 4500 24 loose 0 | 1697.8 / 1718.6 / 1721.2 | 1705.4 / 1710.4 / 1712.6 | 1.4 / 17.8 / 20.8 | 1.1 / 1.2 / 1.3 |
-| 4500 24 loose 1 | 1698.0 / 1718.8 / 1721.0 | 1705.4 / 1710.3 / 1712.7 | 1.2 / 18.6 / 19.3 | 1.1 / 1.2 / 1.2 |
-| 4500 24 indexed 0 | 1700.5 / 1719.6 / 1728.3 | 1712.6 / 1718.0 / 1720.0 | 1.3 / 16.7 / 18.0 | 1.1 / 1.2 / 1.3 |
-| 4500 24 indexed 1 | 1700.8 / 1719.3 / 1726.6 | 1712.8 / 1717.6 / 1721.0 | 1.4 / 18.8 / 25.5 | 1.1 / 1.2 / 1.2 |
-| A100 14 loose 0 | 722.9 / 771.1 / 825.3 | 724.0 / 730.1 / 738.3 | 6.1 / 50.2 / 53.2 | 6.1 / 15.4 / 16.4 |
-| A100 14 loose 1 | 724.0 / 769.0 / 830.5 | 724.0 / 732.2 / 737.3 | 19.5 / 53.2 / 55.3 | 18.4 / 20.5 / 21.5 |
-| A100 14 indexed 0 | 722.9 / 745.5 / 750.6 | 724.0 / 727.0 / 738.3 | 6.1 / 48.1 / 50.2 | 6.1 / 15.4 / 16.4 |
-| A100 14 indexed 1 | 724.0 / 744.4 / 750.6 | 724.0 / 731.1 / 737.3 | 19.5 / 47.1 / 49.2 | 18.4 / 20.5 / 21.5 |
+| Host · grid · input | Method | Package / resident | Share | IQR (pp) | Package / source |
+| --- | --- | ---: | ---: | ---: | ---: |
+| A · 8 · single | uring | 21,565 / 21,587 | 99.98% | 0.09 | 100.19% |
+| A · 8 · loose | pread | 21,269 / 21,469 | 99.07% | 0.02 | 99.73% |
+| A · 8 · indexed | uring | 21,233 / 21,472 | 98.88% | 0.01 | 99.47% |
+| A · 14 · single | uring | 15,083 / 15,178 | 99.35% | 0.03 | 99.98% |
+| A · 14 · loose | direct | 15,102 / 15,132 | 99.81% | 0.06 | 100.00% |
+| A · 14 · indexed | direct | 15,072 / 15,141 | 99.54% | 0.10 | 99.97% |
+| A · 24 · single | uring | 3,032 / 3,039 | 99.76% | 0.08 | 99.97% |
+| A · 24 · loose | direct | 3,040 / 3,042 | 99.94% | 0.10 | 100.00% |
+| A · 24 · indexed | direct | 3,033 / 3,045 | 99.61% | 0.01 | 100.01% |
+| B · 8 · single | uring | 21,696 / 21,701 | 99.98% | 0.00 | 99.94% |
+| B · 8 · loose | pread | 21,465 / 21,709 | 98.87% | 0.01 | 99.95% |
+| B · 8 · indexed | uring | 21,459 / 21,708 | 98.86% | 0.01 | 99.95% |
+| B · 14 · single | uring | 15,223 / 15,323 | 99.35% | 0.04 | 99.95% |
+| B · 14 · loose | direct | 15,230 / 15,254 | 99.84% | 0.08 | 99.88% |
+| B · 14 · indexed | direct | 15,214 / 15,262 | 99.68% | 0.07 | 99.92% |
+| B · 24 · single | uring | 3,064 / 3,071 | 99.70% | 0.03 | 99.94% |
+| B · 24 · loose | direct | 3,077 / 3,076 | 99.92% | 0.02 | 100.19% |
+| B · 24 · indexed | direct | 3,062 / 3,076 | 99.51% | 0.42 | 100.07% |
+| Ryzen · 8 · single | uring | 21,774 / 22,318 | 98.08% | 3.19 | 97.76% |
+| Ryzen · 8 · loose | pread | 21,336 / 22,257 | 95.80% | 3.80 | 100.14% |
+| Ryzen · 8 · indexed | pread | 21,283 / 22,280 | 95.52% | 2.55 | 96.98% |
+| Ryzen · 14 · single | uring | 15,651 / 16,056 | 97.20% | 2.40 | 98.34% |
+| Ryzen · 14 · loose | direct | 16,019 / 16,072 | 99.23% | 2.06 | 101.05% |
+| Ryzen · 14 · indexed | uring | 15,998 / 15,935 | 100.32% | 2.49 | 99.52% |
+| Ryzen · 24 · single | uring | 4,269 / 4,378 | 98.08% | 1.71 | 98.54% |
+| Ryzen · 24 · loose | direct | 4,388 / 4,373 | 100.22% | 0.55 | 101.51% |
+| Ryzen · 24 · indexed | uring,pread | 4,357 / 4,378 | 99.45% | 0.46 | 100.71% |
 
 ### Two contexts on one GPU
 
-These 14 × 14, global batch eight tests use one physical GPU per host,
-with five measured cold passes of 512 steps and a separate three-pass
-profile. They check the host schedule and staged exchange locally.
+To check the replica schedule locally we also ran the 14 × 14 pair
+with `--same-device`. The batch of eight was split 4+4. Each group
+covered two steps. The first three timings per replica give p50,
+p95 and p99 of host preparation for 512 steps, five measured passes.
+Device gaps come from separate three-pass profiles.
 
-| Host, input | Auto / resident | Share | Prep 0 µs | Prep 1 µs | Gap p95 GPU contexts 0 / 1 µs |
+| Host · input | Auto / resident | Share | Prep 0 µs | Prep 1 µs | Gap p95, contexts 0 / 1 µs |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| A loose | 18,822 / 18,909 | 99.54% | 131.6 / 134.7 / 135.8 | 130.9 / 133.6 / 135.4 | 11.2 / 11.9 |
-| A indexed | 18,804 / 18,866 | 99.67% | 116.4 / 150.9 / 159.1 | 118.6 / 152.4 / 158.3 | 11.3 / 11.4 |
-| B loose | 18,940 / 19,052 | 99.41% | 131.2 / 136.9 / 138.9 | 130.9 / 136.9 / 138.0 | 11.3 / 11.6 |
-| B indexed | 18,973 / 19,077 | 99.46% | 117.5 / 151.3 / 159.4 | 119.0 / 156.1 / 159.4 | 11.1 / 11.4 |
-| Ryzen loose | 16,953 / 17,964 | 94.37% | 194.6 / 251.6 / 377.4 | 194.5 / 249.8 / 378.3 | 15.9 / 19.4 |
-| Ryzen indexed | 17,182 / 17,882 | 96.09% | 8.1 / 18.0 / 418.3 | 7.7 / 9.4 / 13.7 | 14.7 / 17.3 |
+| A · loose | 18,786 / 18,936 | 99.11% | 131.4 / 136.8 / 140.1 | 131.0 / 136.7 / 137.1 | 11.4 / 11.6 |
+| A · indexed | 18,813 / 18,928 | 99.38% | 117.0 / 152.3 / 159.2 | 118.3 / 152.8 / 159.7 | 11.3 / 11.4 |
+| B · loose | 18,906 / 19,049 | 99.16% | 130.7 / 136.5 / 138.7 | 130.3 / 136.1 / 137.2 | 11.4 / 11.6 |
+| B · indexed | 18,887 / 19,013 | 99.39% | 117.3 / 153.2 / 162.3 | 120.0 / 152.7 / 159.8 | 11.3 / 11.4 |
+| Ryzen · loose | 17,184 / 18,124 | 94.81% | 250.3 / 320.2 / 364.1 | 250.0 / 318.1 / 366.3 | 16.0 / 18.8 |
+| Ryzen · indexed | 16,610 / 18,107 | 92.07% | 8.8 / 18.6 / 426.5 | 8.2 / 10.0 / 13.5 | 14.7 / 17.2 |
+
+On Ryzen, preparing the first two indexed inputs took a median of
+14.59 ms. The total difference from resident was 19.54 ms per pass.
+We repeated the comparison in two opposite launch orders, five
+timed pairs each. Every launch used the same executable and generated
+fresh fixtures on the same local mount for both warm and cold tests.
+Use `build/jepa-batch-pair build 14 8 128 512 5 cold auto --same-device`
+and substitute `warm` or the desired explicit method.
+
+Warm and cold give the median share of resident across ten pairs,
+with the cold IQR in percentage points. For cold runs we also show
+images/s with auto and with the fastest explicit method. The last
+three columns give medians in ms. First is the sum of the initial
+two preparations. Δ is the elapsed difference from resident. Rest
+subtracts First from Δ within each pair before taking the median.
+
+| Host | Input | Warm | Cold (IQR) | Auto | Best explicit | Auto / best | First | Δ | Rest |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | loose | 99.49% | 99.15% (0.29) | 18,768 | 18,815 direct | 99.75% | 0.49 | 1.85 | 1.17 |
+| A | indexed | 99.60% | 99.70% (0.24) | 18,897 | 18,905 uring | 99.96% | 0.26 | 0.65 | 0.35 |
+| B | loose | 99.46% | 99.10% (0.33) | 18,937 | 18,952 uring | 99.92% | 0.70 | 1.94 | 1.23 |
+| B | indexed | 99.95% | 99.62% (0.36) | 19,028 | 19,024 uring | 100.02% | 0.26 | 0.83 | 0.50 |
+| Ryzen | loose | 98.19% | 96.76% (2.94) | 17,479 | 17,572 direct | 99.47% | 1.04 | 7.57 | 6.72 |
+| Ryzen | indexed | 99.09% | 95.84% (1.57) | 17,343 | 17,640 direct | 98.32% | 2.46 | 9.84 | 7.34 |
+
+On Ryzen the indexed default used positioned reads and charged
+38.54 MB per pass. Explicit direct I/O was slightly faster and
+charged 55.05 MB. For loose files, grouping had a larger effect.
+One step per read forced the host to prepare both replicas during
+the same backward pass and reached 76.65% of resident. Two steps
+split the preparations and reached 96.76%. Four and eight steps
+increased the work per preparation and reached 92.17% and 86.06%.
+
+The [physical-device measurements](jepa-pair-results.md) use distinct
+GPUs and include the 2+3 split, exchange tests and per-device stalls.

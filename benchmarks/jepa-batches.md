@@ -1,12 +1,13 @@
 # JEPA training from local files
 
-Use the locked Linux GPU environment and Flywheel `afb5f12` with its pinned
-io_uring 0.3.0 submodule. The default paths assume the two sibling checkouts
+Use the locked Linux GPU environment and Flywheel `0e3bea1` with its
+pinned io_uring 0.3.0 submodule. The default paths assume the two checkouts
 used by [the replica examples](data_parallel.md#build-and-validate).
 Set `FLYWHEEL_SRC` to Flywheel's `src` directory to use a different checkout.
 The core MicroMojo package does not import either transport.
-See [JEPA input measurements](jepa-batch-results.md) for the comparison
-with resident training, including separate results for two physical GPUs.
+See the measurements for [one GPU](jepa-batch-results.md) and
+[two physical GPUs](jepa-pair-results.md) for the comparisons with
+resident training.
 
 ## One device
 
@@ -38,7 +39,8 @@ and four interleaved shards. The index recovers the original global image
 order. FileWindows reads the single file in groups. BatchReader and
 BatchFeed use their default budgets unless the requested group needs more
 than 8 MiB. The harness stores the finite sample plans for identical
-replays. The reader needs only the current group.
+replays. The reader processes bounded groups. It can hint the next
+files before writing to a free slot.
 
 Every transferred byte, sample boundary and source range is checked
 before timing. The fused GPU decoder is compared with host normalization
@@ -49,12 +51,36 @@ pass, including warmup, checks RNG state, masks, patches, targets,
 predictions, loss, gradients, both AdamW moments, parameters and frozen
 teacher exactly. See [the single-file control](jepa-stream.md).
 
-## Two devices
+### Compile against precompiled readers
+
+Run these commands in a clean checkout with the same environment
+variables as above. The two `mojo build` commands look up Flywheel and
+io_uring in `build/reader-lib`. The model still builds from source.
 
 ```bash
-pixi run --locked bench-jepa-batch-pair -- build 8 5 64 37 2 warm auto --profile
-build/jepa-batch-pair build 14 8 128 512 5 warm auto
-build/jepa-batch-pair build 14 8 128 512 3 warm auto --profile
+mkdir -p build/reader-lib
+src=${FLYWHEEL_SRC:-../../flywheel/src}
+uring=${IO_URING_SRC:-"$src/../deps/io_uring"}
+pixi run --locked mojo precompile "$uring/io_uring" -o build/reader-lib/io_uring.mojoc
+pixi run --locked mojo precompile -I build/reader-lib "$src/flywheel" -o build/reader-lib/flywheel.mojoc
+pixi run --locked mojo build -O3 -I build/reader-lib -I . -I examples benchmarks/jepa_batches.mojo -o build/batches-pkg
+pixi run --locked mojo build -O3 -I build/reader-lib -I . -I examples benchmarks/jepa_batch_pair.mojo -o build/pair-pkg
+build/batches-pkg build 8 4 64 37 4 2 cold auto
+build/pair-pkg build 8 5 64 37 2 cold auto --same-device --profile
+```
+
+Both short runs above use one GPU. Expect 111 updates per model.
+
+## Two devices
+
+These commands use distinct GPUs. The first is a tail check on
+tmpfs. The last two request eviction of the generated files.
+
+```bash
+pixi run --locked bench-jepa-batch-pair -- /dev/shm 8 5 64 37 2 warm auto --profile
+build/jepa-batch-pair /dev/shm 14 8 128 512 5 warm auto
+build/jepa-batch-pair build 14 8 128 512 5 cold auto
+build/jepa-batch-pair build 14 8 128 512 3 cold auto --profile
 ```
 
 Here the pass count immediately follows the step count. Select GPUs 0 and
