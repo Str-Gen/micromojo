@@ -131,8 +131,11 @@ def measure(
             ) raises {mut reader, imm}:
                 var end = min(begin + group, rgb.steps)
                 var t = perf_counter_ns()
+                var ahead = min(end + group, rgb.steps)
                 feed.prepare(
-                    reader, Span(requests)[begin * count : end * count]
+                    reader,
+                    Span(requests)[begin * count : end * count],
+                    following=Span(requests)[end * count : ahead * count],
                 )
                 waits.append(perf_counter_ns() - t)
 

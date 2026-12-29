@@ -71,7 +71,11 @@ The two devices share one reader. Two alternating one-slot feeds per
 device hold at most one current and one upcoming group. Both callbacks
 remain live while each step decodes its own slices. After launching the
 graphs, prepare the next inputs while backward runs, before waiting for
-the gradient exchange. Grouping changes only I/O. The default groups
+the gradient exchange. Each replica also passes its following request
+slice to `prepare`. If Linux refused the ring, Flywheel can hint that
+replica's next loose files without another slot. The timed preparation
+includes the hint. Indexed shards keep their ordinary read policy.
+Grouping changes only I/O. The default groups
 whole steps up to eight images and 8 MiB per side, with a minimum of
 one step. A batch of eight gives each GPU four images per step. This
 leaves two backward passes per group to prepare the next inputs, one
