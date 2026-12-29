@@ -4,13 +4,14 @@ from std.ffi import external_call
 from std.io import RawFileDescriptor
 from std.sys import argv
 from std.tempfile import TemporaryDirectory
-from std.testing import assert_equal
+from std.testing import assert_equal, assert_true
 from std.time import perf_counter_ns
 
 from flywheel import (
     BatchFeed,
     BatchReader,
     FileWindows,
+    HostWindow,
     ReadMethod,
     Sample,
     SampleInfo,
@@ -33,9 +34,9 @@ def mark(ctx: DeviceContext[], times: DeviceBuffer[.int64], index: Int) raises:
 
 
 def trace(ctx: DeviceContext[], times: DeviceBuffer[.int64], steps: Int) raises:
-    var host = List[Int64](length=2 * steps, fill=0)
-    ctx.enqueue_copy(host.unsafe_ptr(), times)
-    ctx.synchronize()
+    var window = HostWindow[.int64](ctx, 2 * steps)
+    var result = window^.download(ctx, times).wait()
+    var host = result.span()
     var duration = List[Int](capacity=steps)
     var gaps = List[Int](capacity=steps)
     for i in range(1, steps):
@@ -213,6 +214,7 @@ def verify_feed(
         data: DeviceBuffer[.uint8],
     ) raises {mut seen, mut results, imm}:
         var start = seen * rgb.stride
+        assert_true(len(parts) <= len(requests) - seen)
         assert_equal(len(data), len(parts) * rgb.stride)
         for i in range(len(parts)):
             var part = parts[i]
@@ -221,8 +223,8 @@ def verify_feed(
             assert_equal(part.start, i * rgb.stride)
             assert_equal(part.count, rgb.stride)
             seen += 1
-        # SAFETY: disjoint destinations. The feed drains before results are read.
-        ctx.enqueue_copy(results.unsafe_ptr().unsafe_offset(start), data)
+        # Each callback has a disjoint destination until the final drain.
+        ctx.enqueue_copy(Span(results)[start : start + len(data)], data)
 
     feed.for_each(reader, requests, count * group, check)
     assert_equal(seen, count * rgb.steps)
@@ -305,15 +307,19 @@ def measure(
             )
     else:
         var host = List[Byte](length=len(rgb.data), fill=0)
+        var received = 0
 
         def verify(
             ctx: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
-        ) raises {mut host}:
-            # SAFETY: FileWindows delivers consecutive ranges and drains.
-            ctx.enqueue_copy(host.unsafe_ptr().unsafe_offset(offset), data)
+        ) raises {mut host, mut received}:
+            assert_equal(offset, received)
+            assert_true(len(data) <= len(host) - received)
+            ctx.enqueue_copy(Span(host)[offset : offset + len(data)], data)
+            received += len(data)
 
         if case .some(ref windows) = source:
             windows.for_each(ctx, verify)
+        assert_equal(received, len(host))
         assert_equal(host, rgb.data)
     print(
         "verified",
