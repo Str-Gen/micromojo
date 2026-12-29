@@ -10,11 +10,12 @@ from std.time import perf_counter_ns
 from flywheel import (
     BatchFeed,
     BatchReader,
+    DeviceBatch,
+    DeviceWindow,
     FileWindows,
     HostWindow,
     ReadMethod,
     Sample,
-    SampleInfo,
 )
 from max.gpu.host import DeviceBuffer, DeviceContext
 from micromojo import AdamW, Device, RNG
@@ -103,7 +104,7 @@ def open_reader(
 ) raises -> BatchReader:
     # Exercise the out-of-the-box path unless the requested group needs more.
     if payload > 8 << 20:
-        return BatchReader(paths.copy(), method=method, max_bytes=payload)
+        return BatchReader(paths.copy(), method=method, batch_bytes=payload)
     if method == .auto:
         return BatchReader(paths.copy())
     return BatchReader(paths.copy(), method=method)
@@ -209,10 +210,10 @@ def verify_feed(
     var seen = 0
 
     def check(
-        ctx: DeviceContext[],
-        parts: List[SampleInfo],
-        data: DeviceBuffer[.uint8],
+        ctx: DeviceContext[], batch: DeviceBatch[_]
     ) raises {mut seen, mut results, imm}:
+        ref parts = batch.samples
+        ref data = batch.bytes
         var start = seen * rgb.stride
         assert_true(len(parts) <= len(requests) - seen)
         assert_equal(len(data), len(parts) * rgb.stride)
@@ -303,15 +304,17 @@ def measure(
                 "overlap",
                 gpu.overlaps(),
                 "slot_bytes",
-                files.max_bytes(),
+                files.batch_bytes(),
             )
     else:
         var host = List[Byte](length=len(rgb.data), fill=0)
         var received = 0
 
         def verify(
-            ctx: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
+            ctx: DeviceContext[], window: DeviceWindow
         ) raises {mut host, mut received}:
+            var offset = window.offset
+            ref data = window.bytes
             assert_equal(offset, received)
             assert_true(len(data) <= len(host) - received)
             ctx.enqueue_copy(Span(host)[offset : offset + len(data)], data)
@@ -347,7 +350,7 @@ def measure(
             var kind = String("device")
 
             def consume(
-                device: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
+                device: DeviceContext[], window: DeviceWindow
             ) raises {
                 mut pos,
                 mut waits,
@@ -359,7 +362,8 @@ def measure(
                 mut right_draws,
                 imm,
             }:
-                if offset != pos or not len(data) or len(data) % size:
+                ref data = window.bytes
+                if window.offset != pos or not len(data) or len(data) % size:
                     raise Error("expected consecutive complete batches")
                 waits.append(perf_counter_ns() - last)
                 pos += len(data)
@@ -404,7 +408,7 @@ def measure(
             var t = perf_counter_ns()
             last = t
             if not stream:
-                consume(ctx, 0, resident)
+                consume(ctx, DeviceWindow(0, resident))
                 d.synchronize()
             elif case .some(ref windows) = source:
                 windows.for_each(ctx, consume)
@@ -416,12 +420,10 @@ def measure(
                 var sent = 0
 
                 def send(
-                    device: DeviceContext[],
-                    parts: List[SampleInfo],
-                    data: DeviceBuffer[.uint8],
+                    device: DeviceContext[], batch: DeviceBatch[_]
                 ) raises {mut sent, imm consume}:
-                    consume(device, sent, data)
-                    sent += len(data)
+                    consume(device, DeviceWindow(sent, batch.bytes))
+                    sent += len(batch.bytes)
 
                 gpu.for_each(files, requests, rgb.batch * group, send)
                 actual = String(files.method())

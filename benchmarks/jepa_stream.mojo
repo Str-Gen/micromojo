@@ -5,7 +5,7 @@ from std.sys import argv
 from std.testing import assert_equal
 from std.time import perf_counter_ns
 
-from flywheel import FileWindows, ReadMethod
+from flywheel import DeviceWindow, FileWindows, ReadMethod
 from max.gpu import global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
 from micromojo import AdamW, Device, LAMB, RNG
@@ -94,9 +94,10 @@ def measure(
             var pos = 0
 
             def consume(
-                device: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
+                device: DeviceContext[], window: DeviceWindow
             ) raises {mut pos, mut first, mut second, mut left_draws, mut right_draws, imm}:
-                if offset != pos or not len(data) or len(data) % size:
+                ref data = window.bytes
+                if window.offset != pos or not len(data) or len(data) % size:
                     raise Error("expected consecutive whole RGB batches")
                 pos += len(data)
                 for start in range(0, len(data), size):
@@ -121,7 +122,7 @@ def measure(
             if stream:
                 source.for_each(ctx, consume)
             else:
-                consume(ctx, 0, resident)
+                consume(ctx, DeviceWindow(0, resident))
                 d.synchronize()
             var elapsed = perf_counter_ns() - start
             assert_equal(pos, len(resident))
@@ -169,8 +170,10 @@ def main() raises:
     var resident = d.upload(bytes)
 
     def verify(
-        device: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
+        device: DeviceContext[], window: DeviceWindow
     ) raises {imm}:
+        var offset = window.offset
+        ref data = window.bytes
         assert_equal(len(data), min(size * batches, len(bytes) - offset))
         var images = len(data) // size * batch
         var x = F32.full([images, side * side, 48], 0, d)

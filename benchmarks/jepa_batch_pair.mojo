@@ -5,7 +5,7 @@ from std.tempfile import TemporaryDirectory
 from std.testing import assert_equal
 from std.time import perf_counter_ns
 
-from flywheel import BatchFeed, ReadMethod, Sample, SampleInfo
+from flywheel import BatchFeed, DeviceBatch, ReadMethod, Sample
 from max.gpu.host import DeviceBuffer, DeviceContext
 from micromojo import AdamW, Device
 from gradient_pair import GradientPair
@@ -212,27 +212,23 @@ def measure(
                     var end = min(begin + group, rgb.steps)
 
                     def receive_a(
-                        ctx: DeviceContext[],
-                        parts: List[SampleInfo],
-                        data_a: DeviceBuffer[.uint8],
+                        ctx: DeviceContext[], batch_a: DeviceBatch[_]
                     ) raises {mut feed_b, imm}:
-                        assert_equal(len(parts), (end - begin) * n)
+                        assert_equal(len(batch_a), (end - begin) * n)
                         assert_equal(ctx == ca, True)
 
                         def receive_b(
-                            other: DeviceContext[],
-                            samples: List[SampleInfo],
-                            data_b: DeviceBuffer[.uint8],
+                            other: DeviceContext[], batch_b: DeviceBatch[_]
                         ) raises {imm}:
-                            assert_equal(len(samples), (end - begin) * m)
+                            assert_equal(len(batch_b), (end - begin) * m)
                             assert_equal(other == cb, True)
                             # Both buffers are live throughout this callback.
                             # Only the I/O is grouped, never an optimizer step.
                             for i in range(end - begin):
-                                var x = data_a.create_sub_buffer[.uint8](
+                                var x = batch_a.bytes.create_sub_buffer[.uint8](
                                     i * n * rgb.stride, n * rgb.stride
                                 )
-                                var y = data_b.create_sub_buffer[.uint8](
+                                var y = batch_b.bytes.create_sub_buffer[.uint8](
                                     i * m * rgb.stride, m * rgb.stride
                                 )
                                 update(x, y)
