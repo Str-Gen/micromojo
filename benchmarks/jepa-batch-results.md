@@ -15,7 +15,8 @@ See [two physical GPUs](jepa-pair-results.md) for the separate
 container runs, including their different storage and I/O limits.
 
 - [Disk-backed training](#disk-backed-training-on-one-gpu) and
-  [the sustained run](#sustained-run-on-a)
+  [sustained runs on all three GPUs](#sustained-runs-on-all-three-gpus)
+- [Memory and descriptors](#memory-and-descriptors)
 - [Grouping](#grouping) and [the short training step](#short-steps-and-cold-starts)
 - [Host waits](#host-wait-and-step-distributions) and
   [device gaps](#device-time-and-gaps)
@@ -42,11 +43,12 @@ and the frozen teacher. There is no tolerance in these checks.
 Each GPU ran 69 configurations including the two-context and profiling
 controls, with 308 timed streamed/resident pairs. The precompiled
 comparison added 27 configurations and 98 pairs per GPU. These totals
-exclude the sustained run and the extra short-step repetitions. Within
+exclude the sustained runs and the extra short-step repetitions. Within
 a host, the printed final losses also agreed for the 22 configurations
 common to both builds. We compare a model against its own resident
-control on the same device. Of 12 matched end points, four printed
-losses differed slightly between A and Ryzen, by at most 0.000000684.
+control on the same device. In the shorter controls, we also compared
+12 final losses between A and Ryzen. Four differed in the printed
+digits, by at most 0.000000684.
 
 ### Machines
 
@@ -139,6 +141,82 @@ and p99 in µs. It includes backpressure when both slots are busy.
 ```sh
 build/jepa-batches build 14 4 128 12288 16 3 cold auto
 ```
+
+### Sustained runs on all three GPUs
+
+We repeated the 49,152-image workload above in seven fresh processes
+per host. Each process regenerated all three layouts, then ran one
+warmup and three timed pairs per layout. We ran auto from source
+first and last. In between, we tried all four explicit methods from
+source, varying the order across machines. The middle process used
+the precompiled readers from A with automatic selection.
+
+The auto and resident columns pool six passes each. IQR and Read MB
+refer to auto. Best explicit gives the highest three-pass median
+among the four controls. Auto / best compares streamed rates. The
+last column gives images/s and paired share for the precompiled run.
+
+| Host | Input | Auto | Resident | Share | IQR | Read MB | Best explicit | Auto / best | Precompiled |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | single | 15,121 | 15,228 | 99.26% | 15 | 462.42 | 15,130 direct | 99.94% | 15,105 (99.18%) |
+| A | loose | 15,126 | 15,045 | 100.55% | 4 | 478.15 | 15,126 direct | 100.00% | 15,124 (100.56%) |
+| A | indexed | 15,016 | 15,090 | 99.51% | 5 | 484.44 | 15,019 pread | 99.98% | 15,013 (99.48%) |
+| B | single | 15,247 | 15,371 | 99.19% | 15 | 462.42 | 15,255 direct | 99.94% | 15,246 (99.18%) |
+| B | loose | 15,254 | 15,178 | 100.49% | 2 | 478.15 | 15,254 direct | 100.00% | 15,252 (100.51%) |
+| B | indexed | 15,139 | 15,244 | 99.32% | 1 | 484.44 | 15,140 direct | 99.99% | 15,140 (99.32%) |
+| Ryzen | single | 15,958 | 16,014 | 99.62% | 50 | 462.42 | 16,013 direct | 99.65% | 15,965 (99.49%) |
+| Ryzen | loose | 15,915 | 15,911 | 100.03% | 58 | 603.98 | 16,000 direct | 99.47% | 15,929 (100.05%) |
+| Ryzen | indexed | 15,943 | 15,897 | 100.22% | 39 | 462.42 | 16,025 direct | 99.49% | 15,997 (100.76%) |
+
+Auto reached at least 99.47% of the fastest explicit rate on every
+layout and host. Method choice mattered most for loose files on
+Ryzen. All methods read 603.98 MB per pass. The resident model
+needed about 4 ms to process a group of 64 images. Median host
+waits were 7.01 ms with pread and 7.51 ms with mmap, limiting
+throughput to 9,160 and 8,590 images/s. Auto finished on direct
+I/O with a median wait of about 3.77 ms.
+
+With indexed input on Ryzen, auto finished on buffered io_uring.
+Forcing direct I/O increased storage traffic from 462.42 to 660.60 MB
+for a 0.5% increase in throughput.
+
+On each host every layout, method and build finished with the same
+printed loss after 49,152 updates per model. The two 5080s both
+reported 0.17962202. The 5090 reported 0.17949602. Every streamed
+model matched its resident control exactly on its own device.
+
+### Memory and descriptors
+
+Separate runs of the source benchmark measured resource use with
+one warmup and three cold passes. The cells show **peak host MiB /
+sampled GPU MiB / open descriptors / open RGB descriptors**. The first
+number is Linux `ru_maxrss` for the process. We sampled that process's
+GPU memory with `nvidia-smi` every 250 ms and inspected `/proc/PID/fd`
+about every 25 ms. These samples can miss short peaks.
+
+| Grid, images per pass | A | B | Ryzen |
+| --- | ---: | ---: | ---: |
+| 8 × 8, 8,192 | 292 / 318 / 110 / 65 | 292 / 318 / 110 / 65 | 291 / 556 / 110 / 64 |
+| 14 × 14, 8,192 | 415 / 398 / 111 / 65 | 415 / 398 / 111 / 65 | 415 / 636 / 111 / 64 |
+| 14 × 14, 4,096, two contexts | 341 / 506 / 111 / 65 | 341 / 498 / 111 / 65 | 337 / 740 / 110 / 64 |
+| 14 × 14, 49,152 | 1,154 / 766 / 111 / 65 | 1,154 / 766 / 111 / 65 | 1,154 / 1,004 / 111 / 65 |
+
+These figures cover fixture generation, verification, both models,
+their optimizers, the full resident input and the runtime. The two
+contexts share one GPU. Increasing the 14 × 14 input sixfold raised
+the sampled device peak by 368 MiB on each machine. The extra RGB
+alone occupies 367.5 MiB. The loose and indexed feeds each kept two
+8 MiB host slots and two 8 MiB device slots, used in separate runs.
+The two-context test used four one-slot feeds and one reader.
+
+The reader caches at most 64 file handles by default. The benchmark
+also opens files during eviction. We observed at most 65 RGB
+descriptors and one queue descriptor. On the sustained run the
+reader reported 64 outstanding requests at peak for both layouts.
+Counting the verification pass, warmup and three timed passes,
+it issued 245,760 reads and opened files 245,763 times for loose
+input. The indexed workload issued the same number of reads with
+six opens on A and B and 14 on Ryzen.
 
 ### Grouping
 
