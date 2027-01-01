@@ -920,3 +920,7 @@ describe how the latent cache relates to larger models.
 `pixi run --locked test-gemm` checks batched GEMM against scalar products for all four transpose combinations, including partial tiles and nonzero beta. On Linux with NVIDIA, `pixi run --locked -e bench bench-sgemm` compares SGEMM with cuBLAS in seven alternating windows. For a quick check on one rectangular product, run `pixi run --locked -e bench bench-sgemm -- 1 odd-NN`.
 
 micromojo was extracted from mojograd. The fuller tinygrad-parity implementation (ONNX, GGUF, LLM decode, sharding, TinyJit, checkpoints, the parity gate) is in this repository's history at `1a7ba4c`.
+
+## License
+
+micromojo is licensed under the [MIT License](LICENSE).
