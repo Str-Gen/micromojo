@@ -1,5 +1,7 @@
 """Tensors, autograd, layers and optimizers on any MAX device."""
 
+comptime __version__ = "0.1.0"
+
 from .device import Device, gpu_target_available
 from .fusion import Dual, fused
 from .tensor import Tensor

@@ -82,3 +82,13 @@ bench-sgemm = "mkdir -p build && mojo build -O3 -I . benchmarks/sgemm.mojo -o bu
 
 [environments]
 bench = ["bench"]
+packaging = { features = ["packaging"], no-default-feature = true }
+
+[feature.packaging]
+platforms = ["linux-64"]
+
+[feature.packaging.dependencies]
+rattler-build = "==0.76.1"
+
+[feature.packaging.tasks]
+conda-build = "rattler-build build --recipe conda.recipe/recipe.yaml --output-dir build/conda -c https://conda.modular.com/max -c conda-forge"

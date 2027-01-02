@@ -1,6 +1,6 @@
 """Check CPU and accelerator consumers using a compiled package."""
 
-from micromojo import Device, Tensor, gpu_target_available
+from micromojo import __version__, Device, Tensor, gpu_target_available
 from std.testing import assert_equal, assert_raises, assert_true
 
 
@@ -26,6 +26,7 @@ def check(device: Device) raises:
 
 
 def main() raises:
+    assert_equal(__version__, "0.1.0")
     check(Device())
     comptime if gpu_target_available():
         with assert_raises():

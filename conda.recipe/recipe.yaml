@@ -1,0 +1,53 @@
+context:
+  version: "0.1.0"
+
+package:
+  name: micromojo
+  version: ${{ version }}
+
+# Build the checked-out revision in CI and the current source locally.
+# Community submission replaces this with git + a full release commit SHA.
+source:
+  path: ..
+  filter:
+    - micromojo/**
+    - tests/consumer.mojo
+    - LICENSE
+
+build:
+  number: 0
+  skip: not linux or not x86_64
+  # Package only the library; MAX activation writes share/max/firstActivation into the prefix.
+  files:
+    - lib/mojo/micromojo.mojoc
+  script:
+    - mkdir -p "$PREFIX/lib/mojo"
+    - mojo precompile -I "$PREFIX/lib/mojo" micromojo -o "$PREFIX/lib/mojo/micromojo.mojoc"
+
+requirements:
+  build:
+    - mojo-compiler ==1.3.0
+  host:
+    - mojo-compiler ==1.3.0
+    - max-core ==26.8.0
+  run:
+    - mojo-compiler ==1.3.0
+    - max-core ==26.8.0
+
+tests:
+  - script:
+      - mojo run tests/consumer.mojo
+    requirements:
+      run:
+        - gcc_linux-64
+    files:
+      source:
+        - tests/consumer.mojo
+
+about:
+  homepage: https://github.com/Str-Gen/micromojo
+  repository: https://github.com/Str-Gen/micromojo
+  summary: Mojo tensors, autodiff and neural networks for CPU and GPU
+  license: MIT
+  license_file:
+    - LICENSE

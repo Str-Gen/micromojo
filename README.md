@@ -30,6 +30,22 @@ and [five-device scorecard](benchmarks/steps.md)
 for full-step times, correctness checks and bottlenecks. The
 [persistent engineering prompt](docs/astra.md) sets the performance targets.
 
+## Use the Linux x86-64 package
+
+See the [0.1.0 public API and release notes](docs/release-0.1.0.md) for
+the supported interfaces and experimental features. Build and test the
+Conda package from the checkout with these commands.
+
+```sh
+pixi run --locked -e packaging conda-build
+bash scripts/check_conda.sh      # fresh CPU project
+bash scripts/check_conda.sh gpu  # require GPU and compare with CPU
+```
+
+The script creates a temporary Pixi project using the local `build/conda`
+channel. In that project the classifier runs with `pixi run mojo run demo.mojo`
+without any source include path.
+
 ## Train a classifier
 
 Save this program as `demo.mojo` and run
